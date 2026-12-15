@@ -112,18 +112,19 @@ struct VideoPreset {
     pix: PixelFormat,
 }
 
-const VIDEO_CAP_COUNT: usize = 16;
+const VIDEO_CAP_COUNT: usize = 20;
 
 fn get_video_preset(index: usize) -> Option<VideoPreset> {
-    const RES_FPS: [(u32, u32, u32); 4] = [
+    const RES_FPS: [(u32, u32, u32); 5] = [
         (1920, 1080, 60),
-        (2560, 1440, 60),
+        (1600, 900, 60),
         (1280, 720, 60),
+        (2560, 1440, 60),
         (1920, 1080, 30),
     ];
     const PIXS: [PixelFormat; 4] = [
-        PixelFormat::Yuy2,
         PixelFormat::Nv12,
+        PixelFormat::Yuy2,
         PixelFormat::Mjpg,
         PixelFormat::Rgb32,
     ];
@@ -738,11 +739,11 @@ unsafe fn run_video_push_loop(
     let shm = ShmVideoReader::open_default().ok();
     let frame_ev = FrameReadyEvent::open_or_create_default().ok();
     let standby_nv12 = build_standby_nv12_640x360();
-    let mut scratch_nv12 = Vec::new();
     let mut last_live_nv12 = Vec::new();
     let mut last_w: u32 = 0;
     let mut last_h: u32 = 0;
     let mut last_live_qpc: i64 = 0;
+    let mut freeze_cached_seq: u64 = 0;
     let mut ycbcr_scratch = Vec::new();
     let frame_bytes = fmt.byte_len();
     let interval_100ns = fmt.interval_100ns();
@@ -820,31 +821,45 @@ unsafe fn run_video_push_loop(
         let cap = sample_get_size(sample).max(0) as usize;
         if sample_get_pointer(sample, &mut ptr) >= 0 && !ptr.is_null() && cap >= frame_bytes {
             let dst = std::slice::from_raw_parts_mut(ptr, frame_bytes);
-            let live_frame = shm.as_ref().and_then(|r| r.read_latest_nv12(&mut scratch_nv12));
-            let is_live = live_frame.is_some();
             let now_q = qpc_now();
             last_push_qpc = now_q;
-            let actual_len = if let Some((sw, sh, seq)) = live_frame {
+            let live_write = shm.as_ref().and_then(|r| {
+                r.with_latest_nv12(|nv12_slice, sw, sh| {
+                    write_nv12_into_output(nv12_slice, sw, sh, &fmt, dst, &mut ycbcr_scratch)
+                })
+            });
+            let is_live = live_write.is_some();
+            let actual_len = if let Some((sw, sh, seq, written)) = live_write {
                 last_w = sw;
                 last_h = sh;
                 last_seq = seq;
                 last_live_qpc = now_q;
-                last_live_nv12.resize(scratch_nv12.len(), 0);
-                last_live_nv12.copy_from_slice(&scratch_nv12);
-                write_nv12_into_output(&scratch_nv12, sw, sh, &fmt, dst, &mut ycbcr_scratch)
+                freeze_cached_seq = 0;
+                written
             } else if last_w >= 2
                 && last_h >= 2
-                && !last_live_nv12.is_empty()
+                && last_seq > 0
                 && now_q.saturating_sub(last_live_qpc) <= freq * 8
             {
-                write_nv12_into_output(
-                    &last_live_nv12,
-                    last_w,
-                    last_h,
-                    &fmt,
-                    dst,
-                    &mut ycbcr_scratch,
-                )
+                if freeze_cached_seq != last_seq {
+                    if let Some(ref r) = shm {
+                        if r.read_slot_by_seq(last_seq, last_w, last_h, &mut last_live_nv12) {
+                            freeze_cached_seq = last_seq;
+                        }
+                    }
+                }
+                if freeze_cached_seq == last_seq && !last_live_nv12.is_empty() {
+                    write_nv12_into_output(
+                        &last_live_nv12,
+                        last_w,
+                        last_h,
+                        &fmt,
+                        dst,
+                        &mut ycbcr_scratch,
+                    )
+                } else {
+                    write_nv12_into_output(&standby_nv12, 640, 360, &fmt, dst, &mut ycbcr_scratch)
+                }
             } else {
                 write_nv12_into_output(&standby_nv12, 640, 360, &fmt, dst, &mut ycbcr_scratch)
             };
@@ -2825,15 +2840,15 @@ unsafe fn mapper_register_filter(mapper: *mut c_void, is_audio: bool) -> i32 {
         let pin_types = [
             REGPINTYPES {
                 clsMajorType: &MEDIATYPE_VIDEO,
+                clsMinorType: &MEDIASUBTYPE_NV12,
+            },
+            REGPINTYPES {
+                clsMajorType: &MEDIATYPE_VIDEO,
                 clsMinorType: &MEDIASUBTYPE_YUY2,
             },
             REGPINTYPES {
                 clsMajorType: &MEDIATYPE_VIDEO,
                 clsMinorType: &MEDIASUBTYPE_MJPG,
-            },
-            REGPINTYPES {
-                clsMajorType: &MEDIATYPE_VIDEO,
-                clsMinorType: &MEDIASUBTYPE_NV12,
             },
             REGPINTYPES {
                 clsMajorType: &MEDIATYPE_VIDEO,
@@ -3180,6 +3195,47 @@ mod tests {
             assert_eq!(com_release(pins[0]), 2);
             assert_eq!(com_release(pins[1]), 1);
             assert_eq!(com_release(bf_ptr), 0);
+        }
+        assert_eq!(active_lock_count(), locks_before);
+    }
+
+    #[test]
+    fn video_presets_prioritize_nv12_and_expose_1600x900_60fps() {
+        assert_eq!(VIDEO_CAP_COUNT, 20);
+        let p0 = get_video_preset(0).expect("preset 0 exists");
+        assert_eq!((p0.width, p0.height, p0.fps, p0.pix), (1920, 1080, 60, PixelFormat::Nv12));
+
+        let p4 = get_video_preset(4).expect("preset 4 exists");
+        assert_eq!((p4.width, p4.height, p4.fps, p4.pix), (1600, 900, 60, PixelFormat::Nv12));
+
+        let _guard = COM_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let locks_before = active_lock_count();
+
+        let filter = CaptureFilter::new_boxed(false);
+        let pin0 = unsafe { (*filter).pins[0] };
+        let p0_vt = unsafe { &**(&(*pin0).ipin_vtbl as *const *const IPinVtbl) };
+        let mut sc_ptr: *mut c_void = null_mut();
+        assert_eq!(
+            unsafe { (p0_vt.QueryInterface)(pin0 as *mut c_void, &IID_IAM_STREAM_CONFIG, &mut sc_ptr) },
+            S_OK
+        );
+        let sc_vt = unsafe { &**(sc_ptr as *const *const IAMStreamConfigVtbl) };
+
+        let (mut count, mut cap_sz) = (0i32, 0i32);
+        assert_eq!(unsafe { (sc_vt.GetNumberOfCapabilities)(sc_ptr, &mut count, &mut cap_sz) }, S_OK);
+        assert_eq!(count, 20);
+        assert_eq!(cap_sz, size_of::<VIDEO_STREAM_CONFIG_CAPS>() as i32);
+
+        let mut mt: *mut AM_MEDIA_TYPE = null_mut();
+        let mut scc_buf = [0u8; size_of::<VIDEO_STREAM_CONFIG_CAPS>()];
+        assert_eq!(unsafe { (sc_vt.GetStreamCaps)(sc_ptr, 4, &mut mt, scc_buf.as_mut_ptr()) }, S_OK);
+        let parsed = parse_video_media_type(unsafe { &*mt }).expect("1600x900@60 NV12 parses");
+        assert_eq!((parsed.width, parsed.height, parsed.fps, parsed.pix), (1600, 900, 60, PixelFormat::Nv12));
+
+        unsafe {
+            delete_media_type(mt);
+            assert_eq!(com_release(sc_ptr), 1);
+            assert_eq!(com_release(filter as *mut c_void), 0);
         }
         assert_eq!(active_lock_count(), locks_before);
     }

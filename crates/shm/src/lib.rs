@@ -530,9 +530,13 @@ impl ShmVideoReader {
         }
     }
 
-    /// Reads the latest active NV12 frame into `out_buf` (resized automatically).
-    /// Returns `Some((width, height, seq))` if an active frame is available.
-    pub fn read_latest_nv12(&self, out_buf: &mut Vec<u8>) -> Option<(u32, u32, u64)> {
+    /// Zero-copy read of the latest active NV12 frame directly from the 8-slot shared-memory ring.
+    /// Passes `&[u8]` (`(width * height * 3) / 2` bytes) to `f` and verifies via sequence counter
+    /// that the slot was not overwritten mid-read.
+    pub fn with_latest_nv12<R, F>(&self, mut f: F) -> Option<(u32, u32, u64, R)>
+    where
+        F: FnMut(&[u8], u32, u32) -> R,
+    {
         let hdr = self.header();
         if hdr.magic.load(Ordering::Acquire) != VIDEO_MAGIC {
             return None;
@@ -573,11 +577,10 @@ impl ShmVideoReader {
                 return None;
             }
 
-            out_buf.resize(bytes, 0);
-            unsafe {
-                let src = self.map.base().add(slot_offset);
-                copy_nonoverlapping(src, out_buf.as_mut_ptr(), bytes);
-            }
+            let res = unsafe {
+                let slice = std::slice::from_raw_parts(self.map.base().add(slot_offset), bytes);
+                f(slice, w, h)
+            };
             fence(Ordering::Acquire);
             let seq_after = hdr.write_seq.load(Ordering::Acquire);
             if hdr.state.load(Ordering::Acquire) == STATE_STREAMING
@@ -585,10 +588,71 @@ impl ShmVideoReader {
                 && hdr.width.load(Ordering::Acquire) == w
                 && hdr.height.load(Ordering::Acquire) == h
             {
-                return Some((w, h, seq_before));
+                return Some((w, h, seq_before, res));
             }
         }
         None
+    }
+
+    /// Snapshots a specific `seq` slot into `out_buf` once when entering freeze-on-disconnect
+    /// fallback, avoiding continuous per-frame heap copies during live streaming.
+    pub fn read_slot_by_seq(
+        &self,
+        seq: u64,
+        expected_w: u32,
+        expected_h: u32,
+        out_buf: &mut Vec<u8>,
+    ) -> bool {
+        if seq == 0
+            || expected_w < 2
+            || expected_h < 2
+            || (expected_w & 1) != 0
+            || (expected_h & 1) != 0
+            || expected_w > MAX_VIDEO_WIDTH
+            || expected_h > MAX_VIDEO_HEIGHT
+        {
+            return false;
+        }
+        let hdr = self.header();
+        if hdr.magic.load(Ordering::Acquire) != VIDEO_MAGIC {
+            return false;
+        }
+        let bytes = (expected_w as usize * expected_h as usize * 3) / 2;
+        if bytes > MAX_SLOT_BYTES {
+            return false;
+        }
+        let slot_idx = (seq as usize) % VIDEO_SLOT_COUNT;
+        let slot_offset = HEADER_BYTES + slot_idx * MAX_SLOT_BYTES;
+        if slot_offset + bytes > self.map.size {
+            return false;
+        }
+        let cur_seq = hdr.write_seq.load(Ordering::Acquire);
+        if cur_seq < seq
+            || cur_seq.saturating_sub(seq) > (VIDEO_SLOT_COUNT.saturating_sub(2) as u64)
+        {
+            return false;
+        }
+        out_buf.resize(bytes, 0);
+        unsafe {
+            let src = self.map.base().add(slot_offset);
+            copy_nonoverlapping(src, out_buf.as_mut_ptr(), bytes);
+        }
+        fence(Ordering::Acquire);
+        let post_seq = hdr.write_seq.load(Ordering::Acquire);
+        post_seq >= seq
+            && post_seq.saturating_sub(seq) <= (VIDEO_SLOT_COUNT.saturating_sub(2) as u64)
+    }
+
+    /// Reads the latest active NV12 frame into `out_buf` (resized automatically).
+    /// Returns `Some((width, height, seq))` if an active frame is available.
+    pub fn read_latest_nv12(&self, out_buf: &mut Vec<u8>) -> Option<(u32, u32, u64)> {
+        let (w, h, seq, ()) = self.with_latest_nv12(|slice, _w, _h| {
+            out_buf.resize(slice.len(), 0);
+            unsafe {
+                copy_nonoverlapping(slice.as_ptr(), out_buf.as_mut_ptr(), slice.len());
+            }
+        })?;
+        Some((w, h, seq))
     }
 }
 
@@ -1448,9 +1512,24 @@ mod tests {
         assert_eq!(out[64 * 32], 110);
         assert_eq!(out[64 * 32 + 1], 145);
 
+        let zc = reader
+            .with_latest_nv12(|slice, zw, zh| {
+                assert_eq!((zw, zh), (64, 32));
+                assert_eq!(slice.len(), out.len());
+                assert_eq!(slice, out.as_slice());
+                slice[0]
+            })
+            .expect("Zero-copy NV12 reader should succeed");
+        assert_eq!(zc, (64, 32, 1, 0));
+
         writer.mark_stopped();
         assert!(!reader.peek_telemetry().active);
         assert!(reader.read_latest_nv12(&mut out).is_none());
+
+        let mut freeze = Vec::new();
+        assert!(reader.read_slot_by_seq(seq, 64, 32, &mut freeze));
+        assert_eq!(freeze, out);
+        assert!(!reader.read_slot_by_seq(seq + 10, 64, 32, &mut freeze));
     }
 
     #[test]

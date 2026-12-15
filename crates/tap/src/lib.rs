@@ -185,6 +185,12 @@ static ORIG_SDL_SET_MAIN_READY: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SDL_INIT_SUBSYSTEM: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SDL_OPEN_AUDIO_DEVICE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SDL_QUEUE_AUDIO: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SDL_UPDATE_YUV_TEXTURE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SDL_UPDATE_NV_TEXTURE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SDL_CONVERT_PIXELS: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SDL_RENDER_CLEAR: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SDL_RENDER_COPY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SDL_RENDER_PRESENT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_AVCODEC_RECEIVE_FRAME: AtomicUsize = AtomicUsize::new(0);
 static ORIG_AVCODEC_RECEIVE_FRAME_FLAGS: AtomicUsize = AtomicUsize::new(0);
 static ORIG_AVCODEC_SEND_PACKET: AtomicUsize = AtomicUsize::new(0);
@@ -735,6 +741,50 @@ fn ensure_runtime_hooks_installed() {
                     &ORIG_SET_WINDOW_POS,
                 );
             }
+
+            let main_cloak_mod = GetModuleHandleW(null());
+            patch_and_store(
+                main_cloak_mod,
+                b"SDL2.dll",
+                b"SDL_UpdateYUVTexture",
+                hook_SDL_UpdateYUVTexture as *const () as usize,
+                &ORIG_SDL_UPDATE_YUV_TEXTURE,
+            );
+            patch_and_store(
+                main_cloak_mod,
+                b"SDL2.dll",
+                b"SDL_UpdateNVTexture",
+                hook_SDL_UpdateNVTexture as *const () as usize,
+                &ORIG_SDL_UPDATE_NV_TEXTURE,
+            );
+            patch_and_store(
+                main_cloak_mod,
+                b"SDL2.dll",
+                b"SDL_ConvertPixels",
+                hook_SDL_ConvertPixels as *const () as usize,
+                &ORIG_SDL_CONVERT_PIXELS,
+            );
+            patch_and_store(
+                main_cloak_mod,
+                b"SDL2.dll",
+                b"SDL_RenderClear",
+                hook_SDL_RenderClear as *const () as usize,
+                &ORIG_SDL_RENDER_CLEAR,
+            );
+            patch_and_store(
+                main_cloak_mod,
+                b"SDL2.dll",
+                b"SDL_RenderCopy",
+                hook_SDL_RenderCopy as *const () as usize,
+                &ORIG_SDL_RENDER_COPY,
+            );
+            patch_and_store(
+                main_cloak_mod,
+                b"SDL2.dll",
+                b"SDL_RenderPresent",
+                hook_SDL_RenderPresent as *const () as usize,
+                &ORIG_SDL_RENDER_PRESENT,
+            );
         }
 
         let main_mod = GetModuleHandleW(null());
@@ -933,6 +983,58 @@ unsafe extern "system" fn hook_SetWindowPos(
     }
     1
 }
+
+unsafe extern "C" fn hook_SDL_UpdateYUVTexture(
+    _texture: *mut c_void,
+    _rect: *const c_void,
+    _y_plane: *const u8,
+    _y_pitch: i32,
+    _u_plane: *const u8,
+    _u_pitch: i32,
+    _v_plane: *const u8,
+    _v_pitch: i32,
+) -> i32 {
+    0
+}
+
+unsafe extern "C" fn hook_SDL_UpdateNVTexture(
+    _texture: *mut c_void,
+    _rect: *const c_void,
+    _y_plane: *const u8,
+    _y_pitch: i32,
+    _uv_plane: *const u8,
+    _uv_pitch: i32,
+) -> i32 {
+    0
+}
+
+unsafe extern "C" fn hook_SDL_ConvertPixels(
+    _width: i32,
+    _height: i32,
+    _src_format: u32,
+    _src: *const c_void,
+    _src_pitch: i32,
+    _dst_format: u32,
+    _dst: *mut c_void,
+    _dst_pitch: i32,
+) -> i32 {
+    0
+}
+
+unsafe extern "C" fn hook_SDL_RenderClear(_renderer: *mut c_void) -> i32 {
+    0
+}
+
+unsafe extern "C" fn hook_SDL_RenderCopy(
+    _renderer: *mut c_void,
+    _texture: *mut c_void,
+    _srcrect: *const c_void,
+    _dstrect: *const c_void,
+) -> i32 {
+    0
+}
+
+unsafe extern "C" fn hook_SDL_RenderPresent(_renderer: *mut c_void) {}
 
 fn convert_yuv420p_to_nv12(
     w: usize,
@@ -1627,5 +1729,29 @@ mod tests {
             )
         };
         assert_eq!(missing, None);
+    }
+
+    #[test]
+    fn cloaked_sdl_render_noop_hooks_succeed_without_touching_null_pointers() {
+        unsafe {
+            assert_eq!(
+                hook_SDL_UpdateYUVTexture(null_mut(), null(), null(), 0, null(), 0, null(), 0),
+                0
+            );
+            assert_eq!(
+                hook_SDL_UpdateNVTexture(null_mut(), null(), null(), 0, null(), 0),
+                0
+            );
+            assert_eq!(
+                hook_SDL_ConvertPixels(1920, 1080, 0, null(), 0, 0, null_mut(), 0),
+                0
+            );
+            assert_eq!(hook_SDL_RenderClear(null_mut()), 0);
+            assert_eq!(
+                hook_SDL_RenderCopy(null_mut(), null_mut(), null(), null()),
+                0
+            );
+            hook_SDL_RenderPresent(null_mut());
+        }
     }
 }

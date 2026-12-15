@@ -62,8 +62,8 @@ impl VideoOutFormat {
             width: 1920,
             height: 1080,
             fps: 60,
-            pix: PixelFormat::Yuy2,
-            bottom_up_rgb: true,
+            pix: PixelFormat::Nv12,
+            bottom_up_rgb: false,
         }
     }
 

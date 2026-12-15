@@ -945,15 +945,10 @@ impl ReceiverSession {
                 cmd.env("LANSTREAM_VCAM_FPS", opts.fps.to_string());
                 if opts.virtual_capture_card {
                     cmd.env("QT_QUICK_BACKEND", "software");
-                    if use_sw_decode {
-                        cmd.env("SDL_RENDER_DRIVER", "software");
-                    } else {
-                        cmd.env_remove("SDL_RENDER_DRIVER");
-                    }
                 } else {
-                    cmd.env_remove("SDL_RENDER_DRIVER");
                     cmd.env_remove("QT_QUICK_BACKEND");
                 }
+                cmd.env_remove("SDL_RENDER_DRIVER");
                 if active_audio == "vcam" {
                     cmd.env("LANSTREAM_MUTE_LOCAL_SPEAKERS", "1");
                     cmd.env_remove("SDL_AUDIO_DEVICE_NAME");

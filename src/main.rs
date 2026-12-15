@@ -61,7 +61,7 @@ fn default_fps() -> u32 {
 }
 
 fn default_bitrate_mbps() -> u32 {
-    100
+    35
 }
 
 fn default_video_codec() -> String {
@@ -302,7 +302,7 @@ fn load_or_default_settings(caps: &SystemSnapshot, mode_override: Option<TabMode
         output_name: String::new(),
         resolution: default_resolution(),
         fps: default_fps(),
-        bitrate_mbps: if has_wired { 150 } else { 100 },
+        bitrate_mbps: if has_wired { 50 } else { 35 },
         video_codec: default_video_codec(),
         gpu_hardware_decode: false,
         audio_device: default_audio_device(),
@@ -711,6 +711,21 @@ impl LanStreamApp {
 
     fn is_wifi_only_receiver(&self) -> bool {
         is_wifi_only_nics(&self.caps.nics)
+    }
+
+    fn apply_tiktok_preset(&mut self, resolution: &str, bitrate_mbps: u32, label: &str) {
+        self.settings.resolution = resolution.to_owned();
+        self.settings.fps = 60;
+        self.settings.bitrate_mbps = bitrate_mbps;
+        self.settings.video_codec = "H.264".to_owned();
+        self.settings.virtual_capture_card = true;
+        self.settings.auto_record_fhd = true;
+        self.settings.wifi_zero_lag_spool = self.is_wifi_only_receiver();
+        save_settings(&self.settings);
+        let gb_per_hr = ((bitrate_mbps as f64) * 3600.0) / 8192.0;
+        self.push_log(format!(
+            "Đã bật cấu hình {label}: {resolution} @ 60 FPS | {bitrate_mbps} Mbps | H.264 | Tự lưu MP4 (~{gb_per_hr:.0} GB/giờ)."
+        ));
     }
 
     fn selected_host(&self) -> Option<DiscoveredHost> {
@@ -2114,10 +2129,30 @@ impl LanStreamApp {
             pane_frame().show(&mut cols[0], |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.set_max_width(ui.available_width());
-                ui.label(RichText::new("Thiết lập Thu").color(FG).strong().size(12.5));
+                let locked = self.receiver_session.is_some() || self.receiver_busy;
+                let mut preset_action: Option<(&'static str, u32, &'static str)> = None;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Thiết lập Thu").color(FG).strong().size(12.5));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if compact_button(ui, "TikTok 1080p", false, !locked)
+                            .on_hover_text("1920x1080 @ 60 FPS | 35 Mbps | H.264 | Tự lưu MP4")
+                            .clicked()
+                        {
+                            preset_action = Some(("1920x1080", 35, "TikTok FHD Nét"));
+                        }
+                        if compact_button(ui, "Máy yếu 900p", false, !locked)
+                            .on_hover_text("1600x900 @ 60 FPS | 30 Mbps | H.264 | Tự lưu MP4 (~13 GB/giờ)")
+                            .clicked()
+                        {
+                            preset_action = Some(("1600x900", 30, "Máy yếu TikTok Nét"));
+                        }
+                    });
+                });
+                if let Some((res, mbps, lbl)) = preset_action {
+                    self.apply_tiktok_preset(res, mbps, lbl);
+                }
                 ui.add_space(6.0);
 
-                let locked = self.receiver_session.is_some() || self.receiver_busy;
                 ui.add_enabled_ui(!locked, |ui| {
                     ui.columns(2, |c| {
                         c[0].label(RichText::new("Độ phân giải & FPS").color(FG_DIM).size(11.5));
@@ -2127,9 +2162,10 @@ impl LanStreamApp {
                             .selected_text(rf_lbl)
                             .show_ui(&mut c[0], |ui| {
                                 for (res, fps, lbl) in [
-                                    ("1920x1080", 60u32, "1920x1080 @ 60 FPS"),
+                                    ("1920x1080", 60u32, "1920x1080 @ 60 FPS (FHD Chuẩn)"),
+                                    ("1600x900", 60, "1600x900 @ 60 FPS (TikTok Nhẹ)"),
+                                    ("1280x720", 60, "1280x720 @ 60 FPS (Siêu Nhẹ)"),
                                     ("1920x1080", 120, "1920x1080 @ 120 FPS"),
-                                    ("1280x720", 60, "1280x720 @ 60 FPS"),
                                     ("2560x1440", 60, "2560x1440 @ 60 FPS"),
                                 ] {
                                     if ui
@@ -2142,20 +2178,21 @@ impl LanStreamApp {
                                     {
                                         self.settings.resolution = res.to_owned();
                                         self.settings.fps = fps;
+                                        save_settings(&self.settings);
                                     }
                                 }
                             });
 
                         c[1].label(RichText::new("Băng thông (10-500 Mbps)").color(FG_DIM).size(11.5));
                         const BITRATE_PRESETS: [(u32, &str); 9] = [
-                            (35, "35 Mbps (Wi-Fi Nhẹ)"),
+                            (25, "25 Mbps (Máy yếu / TikTok)"),
+                            (30, "30 Mbps (1600x900 Nét)"),
+                            (35, "35 Mbps (1080p TikTok Nét)"),
                             (60, "60 Mbps (Ổn định)"),
-                            (100, "100 Mbps (Siêu mượt 0 trễ)"),
-                            (120, "120 Mbps (Wi-Fi 6E / LAN)"),
+                            (100, "100 Mbps (LAN / Wi-Fi Cao)"),
                             (150, "150 Mbps (LAN Cao)"),
                             (200, "200 Mbps (LAN Siêu nét)"),
                             (300, "300 Mbps (LAN Extreme)"),
-                            (400, "400 Mbps (LAN Super)"),
                             (500, "500 Mbps (LAN Max)"),
                         ];
                         let br_label = BITRATE_PRESETS
@@ -2411,7 +2448,7 @@ impl LanStreamApp {
                 let (sig_txt, sig_led) = if self.vcam_telemetry.active {
                     (
                         format!(
-                            "{}x{} @ {} FPS (YUY2 / MJPEG / NV12)",
+                            "{}x{} @ {} FPS (NV12 / YUY2 / MJPEG)",
                             self.vcam_telemetry.width,
                             self.vcam_telemetry.height,
                             self.vcam_telemetry.fps
@@ -2472,7 +2509,7 @@ impl LanStreamApp {
                     .checkbox(
                         &mut self.settings.auto_record_fhd,
                         RichText::new(
-                            "Tự động lưu FHD khi bắt đầu thu (Tự chốt MP4 khi Máy 1 ngắt)",
+                            "Tự động lưu MP4 gốc khi thu (0% nén lại, tự chốt khi Máy 1 ngắt)",
                         )
                         .color(FG)
                         .strong()
@@ -3078,13 +3115,21 @@ impl eframe::App for LanStreamApp {
 
         self.handle_automation(ctx);
 
-        if self.settings.mode == TabMode::Receiver
+        let active_streaming = (self.sender_session.is_some()
+            || self.receiver_session.is_some()
+            || self.recorder_session.is_some())
+            && !self.sender_busy
+            && !self.receiver_busy
+            && matches!(
+                self.update_state,
+                UpdateUiState::Idle | UpdateUiState::UpToDate | UpdateUiState::Available(_)
+            );
+        if active_streaming {
+            ctx.request_repaint_after(Duration::from_millis(1000));
+        } else if self.settings.mode == TabMode::Receiver
             || self.settings.mode == TabMode::NasVault
             || self.sender_busy
             || self.receiver_busy
-            || self.sender_session.is_some()
-            || self.receiver_session.is_some()
-            || self.recorder_session.is_some()
             || self.nas_server.is_some()
             || !matches!(
                 self.update_state,

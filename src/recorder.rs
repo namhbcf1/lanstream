@@ -22,9 +22,10 @@ use crate::win_native::{connect_smb_share_if_needed, list_lan_interfaces, query_
 const FAT32_MAX_SEGMENT_BYTES: u64 = 3_800_000_000;
 const WRITER_CHANNEL_DEPTH: usize = 96;
 const MAX_WRITER_QUEUE_BYTES: usize = 64 * 1024 * 1024;
-const FMP4_TARGET_FRAG_DUR_90K: u64 = 22_500;
-const FMP4_KEYFRAME_EARLY_DUR_90K: u64 = 13_500;
-const FMP4_MAX_FRAG_FRAMES: usize = 24;
+const WRITER_BUF_BYTES: usize = 1024 * 1024;
+const FMP4_TARGET_FRAG_DUR_90K: u64 = 90_000;
+const FMP4_KEYFRAME_EARLY_DUR_90K: u64 = 45_000;
+const FMP4_MAX_FRAG_FRAMES: usize = 64;
 const NAS_TCP_CHUNK_BYTES: usize = 32 * 1024;
 const NAS_TCP_FLUSH_BYTES: usize = 64 * 1024;
 const NAS_TCP_PACE_BYTES: usize = 512 * 1024;
@@ -796,7 +797,7 @@ fn open_primary_sink(
             let file = File::create(&dest)
                 .map_err(|e| format!("Không tạo được tệp ghi ({}): {e}", dest.display()))?;
             Ok(ActiveSink::File {
-                writer: BufWriter::with_capacity(256 * 1024, file),
+                writer: BufWriter::with_capacity(WRITER_BUF_BYTES, file),
                 path: dest,
                 is_spool: false,
             })
@@ -832,7 +833,7 @@ fn open_spool_sink(spool_dir: &Path, file_name: &str) -> Result<ActiveSink, Stri
     let file = File::create(&dest)
         .map_err(|e| format!("Không tạo được tệp đệm Spool ({}): {e}", dest.display()))?;
     Ok(ActiveSink::File {
-        writer: BufWriter::with_capacity(256 * 1024, file),
+        writer: BufWriter::with_capacity(WRITER_BUF_BYTES, file),
         path: dest,
         is_spool: true,
     })
@@ -1241,7 +1242,7 @@ fn run_writer_thread(
                     match write_bytes_to_sink(s, &frag.bytes) {
                         Ok(()) => {
                             write_ok = true;
-                            if last_flush.elapsed() >= Duration::from_millis(400) {
+                            if last_flush.elapsed() >= Duration::from_millis(1000) {
                                 match s {
                                     ActiveSink::File { writer, .. } => {
                                         let _ = writer.flush();
@@ -1496,6 +1497,7 @@ fn run_mux_thread(
     let mut active_seg: Option<ActiveSegmentState> = None;
     let mut segment_counter: u32 = 0;
     let mut pcm_chunk = [0i16; AAC_FRAME_SAMPLES * 2];
+    let mut last_elapsed_sync = Instant::now();
 
     while !stop_flag.load(Ordering::Relaxed) {
         if pkt_reader.is_none() {
@@ -1511,19 +1513,34 @@ fn run_mux_thread(
         };
 
         let mut got_packet = false;
+        let mut batch_video_frames = 0u64;
         while let Some(meta) = reader.read_next(&mut pkt_cursor, &mut raw_buf) {
             got_packet = true;
             let Some(codec) = BitstreamCodec::from_shm_codec(meta.codec) else {
                 continue;
             };
-            cache_parameter_sets_from_annexb(
-                codec,
-                &raw_buf,
-                &mut cached_vps,
-                &mut cached_sps,
-                &mut cached_pps,
-            );
-            let Some(mut au) = parse_access_unit(codec, &raw_buf) else {
+            let parsed_au = parse_access_unit(codec, &raw_buf);
+            if let Some(ref au) = parsed_au {
+                if let Some(ref v) = au.vps {
+                    cached_vps = Some(v.clone());
+                }
+                if let Some(ref s) = au.sps {
+                    cached_sps = Some(s.clone());
+                }
+                if let Some(ref p) = au.pps {
+                    cached_pps = Some(p.clone());
+                }
+            } else {
+                cache_parameter_sets_from_annexb(
+                    codec,
+                    &raw_buf,
+                    &mut cached_vps,
+                    &mut cached_sps,
+                    &mut cached_pps,
+                );
+                continue;
+            }
+            let Some(mut au) = parsed_au else {
                 continue;
             };
             if au.vps.is_none() {
@@ -1674,11 +1691,7 @@ fn run_mux_thread(
                         duration_90k: dur,
                         is_keyframe: au.is_keyframe,
                     });
-
-                    if let Ok(mut g) = status.lock() {
-                        g.video_frames += 1;
-                        g.elapsed_secs = seg.started_at.elapsed().as_secs();
-                    }
+                    batch_video_frames += 1;
 
                     // Drain live 48kHz audio into AAC encoder.
                     if let (Some(ref ar), Some(ref mut enc)) = (&aud_reader, &mut aac) {
@@ -1860,8 +1873,12 @@ fn run_mux_thread(
         // Auto-finalize cleanly when Máy 1 disconnects (SHM inactive or stalled > 2.5s while inactive).
         let stream_active = reader.is_active();
         if let Some(ref mut seg) = active_seg {
-            if let Ok(mut g) = status.lock() {
-                g.elapsed_secs = seg.started_at.elapsed().as_secs();
+            if batch_video_frames > 0 || last_elapsed_sync.elapsed() >= Duration::from_millis(500) {
+                last_elapsed_sync = Instant::now();
+                if let Ok(mut g) = status.lock() {
+                    g.video_frames += batch_video_frames;
+                    g.elapsed_secs = seg.started_at.elapsed().as_secs();
+                }
             }
             if !stream_active
                 && (!got_packet || seg.last_packet_rx.elapsed() >= Duration::from_millis(2500))
@@ -1891,7 +1908,7 @@ fn run_mux_thread(
         }
 
         if !got_packet {
-            thread::sleep(Duration::from_millis(12));
+            thread::sleep(Duration::from_millis(if stream_active { 16 } else { 40 }));
         }
     }
 

@@ -46,13 +46,20 @@ pub struct ParsedAccessUnit {
 
 /// Splits an Annex-B byte stream (`00 00 01` or `00 00 00 01`) into NAL slices (without start codes).
 pub fn split_annexb_nals(data: &[u8]) -> Vec<&[u8]> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(8);
     let n = data.len();
     let mut i = 0usize;
     let mut nal_start: Option<usize> = None;
 
     while i + 2 < n {
-        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+        if data[i] != 0 {
+            if let Some(rel) = data[i + 1..n - 2].iter().position(|&b| b == 0) {
+                i += 1 + rel;
+                continue;
+            }
+            break;
+        }
+        if data[i + 1] == 0 && data[i + 2] == 1 {
             if let Some(prev) = nal_start {
                 let mut end = i;
                 while end > prev && data[end - 1] == 0 && (i - end) < 1 {
@@ -66,7 +73,7 @@ pub fn split_annexb_nals(data: &[u8]) -> Vec<&[u8]> {
             nal_start = Some(i);
             continue;
         }
-        if i + 3 < n && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1 {
+        if i + 3 < n && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1 {
             if let Some(prev) = nal_start {
                 if i > prev {
                     out.push(&data[prev..i]);

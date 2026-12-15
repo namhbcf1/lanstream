@@ -74,9 +74,10 @@ Set-Location "C:\Users\Administrator\Desktop\lanstream"
   - **Nang cap mang & CPU:** Moc `WS2_32.dll` ordinal `21` (`setsockopt`) de nang `SO_RCVBUF` UDP len `16 MiB` (`UDP_SO_RCVBUF_TARGET = 16 * 1024 * 1024`), nang uu tien `HIGH_PRIORITY_CLASS` + `timeBeginPeriod(1)`, tat `ProcessPowerThrottling` (`EcoQoS`) de ep decode chay tren P-core.
   - **An cua so:** Moc `USER32.dll` (`CreateWindowExW`, `ShowWindow`, `SetForegroundWindow`, `ClipCursor`, `SetCapture`, `SetWindowPos`) + cloaker thread (`alpha = 0`, `WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`).
   - **Tap luong nen, video & am thanh vao SHM (`crates/shm/src/lib.rs`):**
-    - `avcodec_send_packet` -> `PacketShmHeader` (`PACKET_SHM_NAME = "Local\\LANStream_VCam_Packet_v2"`, magic `0x4C53_504B` `"LSPK"`, `PACKET_RING_BYTES = 128 MiB`, `MAX_COMPRESSED_PACKET_BYTES = 16 MiB`, timeout `3500 ms`) phuc vu ghi hinh FHD 0% nen lai.
-    - `avcodec_receive_frame` / `avcodec_receive_frame_flags` -> chuyen doi nhanh `AV_PIX_FMT_NV12` (`23`), `AV_PIX_FMT_YUV420P` (`0`), `AV_PIX_FMT_YUVJ420P` (`12`), `AV_PIX_FMT_P010LE` (`158`), `AV_PIX_FMT_YUV420P10LE` (`62`), `AV_PIX_FMT_YUV444P`/`YUVJ444P` (`5`/`14`), hoac fallback `av_hwframe_transfer_data` -> ghi vao `VideoShmHeader` 8 khe (`VIDEO_SHM_NAME = "Local\\LANStream_VCam_Video_v2"`, magic `0x4C53_5631` `"LSV1"`, `VIDEO_SLOT_COUNT = 8`, dong bo sang `_v1` 3 khe) va kich su kien kernel **`Local\LANStream_VCam_FrameReady_v1`** (`FrameReadyEvent`) de danh thuc DirectShow trong `< 0.3 ms`.
+    - `avcodec_send_packet` -> `PacketShmHeader` (`PACKET_SHM_NAME = "Local\\LANStream_VCam_Packet_v2"`, magic `0x4C53_504B` `"LSPK"`, `PACKET_RING_BYTES = 128 MiB`, `MAX_COMPRESSED_PACKET_BYTES = 16 MiB`, timeout `3500 ms`) phuc vu ghi hinh MP4 0% nen lai.
+    - `avcodec_receive_frame` / `avcodec_receive_frame_flags` -> chuyen doi nhanh `AV_PIX_FMT_NV12` (`23`), `AV_PIX_FMT_YUV420P` (`0`), `AV_PIX_FMT_YUVJ420P` (`12`), `AV_PIX_FMT_P010LE` (`158`), `AV_PIX_FMT_YUV420P10LE` (`62`), `AV_PIX_FMT_YUV444P`/`YUVJ444P` (`5`/`14`), hoac fallback `av_hwframe_transfer_data` -> ghi vao `VideoShmHeader` 8 khe (`VIDEO_SHM_NAME = "Local\\LANStream_VCam_Video_v2"`, magic `0x4C53_5631` `"LSV1"`, `VIDEO_SLOT_COUNT = 8`, dong bo sang `_v1` 3 khe, ho tro doc zero-copy `with_latest_nv12` + `read_slot_by_seq`) va kich su kien kernel **`Local\LANStream_VCam_FrameReady_v1`** (`FrameReadyEvent`) de danh thuc DirectShow trong `< 0.3 ms`.
     - `SDL_OpenAudioDevice` / `SDL_QueueAudio` -> `AudioShmHeader` (`AUDIO_SHM_NAME = "Local\\LANStream_VCam_Audio_v1"`, magic `0x4C53_4131` `"LSA1"`, `AUDIO_SAMPLE_RATE = 48_000`, `AUDIO_CHANNELS = 2`, ring `AUDIO_RING_FRAMES = 65_536`).
+    - Khi `LANSTREAM_CLOAK_WINDOW=1` (Capture Card Ao an cua so), moc bo 6 ham render SDL2 (`SDL_UpdateYUVTexture`, `SDL_UpdateNVTexture`, `SDL_ConvertPixels`, `SDL_RenderClear`, `SDL_RenderCopy`, `SDL_RenderPresent`) tra no-op de bo hoan toan GPU/CPU blit cua so an.
   - `build_moonlight_stream_args` trong `src/engine.rs` truyen `--audio-on-host`, `--no-mute-on-focus-loss`, `--no-vsync`, `--no-frame-pacing`, `--packet-size 1392`, `--capture-system-keys never`, `--no-quit-after`, `--keep-awake`.
 - **Cho cam sua sai:**
   - Tuyet doi khong goi `LoadLibrary` trong `DllMain`.
@@ -87,10 +88,10 @@ Set-Location "C:\Users\Administrator\Desktop\lanstream"
 
 - **Chuc nang chinh (`lanstream_vcam64.dll`):**
   - **`CLSID_LANSTREAM_VIDEO` (`{B842F6E1-9D31-4E5C-A7F0-19C8E3405001}`):** Filter hon hop giong Capture Card HDMI/USB that, `VIDEO_FRIENDLY_NAME = "LANStream Capture Card"`, dang ky ca `CLSID_VIDEO_INPUT_CATEGORY` voi 2 pin `PIN_CATEGORY_CAPTURE`:
-    - `Pin 0 (Video)`: Ho tro 16 preset (`VIDEO_CAP_COUNT = 16`: `1920x1080@60`, `2560x1440@60`, `1280x720@60`, `1920x1080@30` x `YUY2`, `NV12`, `MJPG`, `RGB32`), `IAMStreamConfig`, `IAMVideoProcAmp`, `IKsPropertySet`, `cBuffers = 2` (do tre thap nhat).
+    - `Pin 0 (Video)`: Ho tro 20 preset (`VIDEO_CAP_COUNT = 20`: `1920x1080@60`, `1600x900@60`, `1280x720@60`, `2560x1440@60`, `1920x1080@30` x `NV12`, `YUY2`, `MJPG`, `RGB32` - uu tien `NV12` so 1), `IAMStreamConfig`, `IAMVideoProcAmp`, `IKsPropertySet`, `cBuffers = 2` (do tre thap nhat).
     - `Pin 1 (Audio)`: `PIN_CATEGORY_CAPTURE` PCM `16-bit`, `44.1 / 48 kHz`, `1 / 2 kenh` (`AUDIO_CAP_PRESETS`), `IAMStreamConfig`, `IAMBufferNegotiation`. Giup OBS va TikTok LIVE Studio tu nhan ghep am thanh cung thiet bi Capture Card.
   - **`CLSID_LANSTREAM_AUDIO` (`{B842F6E1-9D31-4E5C-A7F0-19C8E3405002}`):** Filter am thanh doc lap dang ky trong `CLSID_AUDIO_INPUT_CATEGORY`.
-  - **Vong day Video (`run_video_push_loop`):** Cho bang `FrameReadyEvent`, neu SHM dung thi giu khung hinh live cuoi trong `8s` roi moi ve man hinh cho `640x360` NV12. `convert.rs` co nhanh `1:1` khong phep chia cho `YUY2`, `MJPG`, `RGB32`.
+  - **Vong day Video (`run_video_push_loop`):** Cho bang `FrameReadyEvent`, doc zero-copy truc tiep tu SHM qua `with_latest_nv12` vao buffer `IMediaSample` (chi snapshot 1 lan qua `read_slot_by_seq` khi bat dau giu khung hinh live cuoi `8s` luc mat ket noi), roi ve man hinh cho `640x360` NV12. `convert.rs` co nhanh `1:1` khong phep chia cho `YUY2`, `MJPG`, `RGB32`.
   - **Vong day Audio (`run_audio_push_loop`):** Doc `AudioSmoothState` (dem muc tieu `frames_needed + 960` = `~20 ms`, nguong prime `720` frame = `15 ms`, tu suy giam em khi thieu du lieu) + `adaptive_audio_in_rate` (`47_904..48_096 Hz`) chong troi dong ho, resample sang `44.1 / 48 kHz`.
 - **Cho cam sua sai:**
   - **Khong bao gio** xoa Pin 1 (`Audio` `PIN_CATEGORY_CAPTURE`) tren `CLSID_LANSTREAM_VIDEO` vi OBS / TikTok LIVE Studio can pin nay de chon `Audio capture -> LANStream Capture Card`.
@@ -99,11 +100,11 @@ Set-Location "C:\Users\Administrator\Desktop\lanstream"
 ### He thong con 4: Ghi Hinh FHD Khong Gioi Han & Kho Luu Tru NAS (`src/recorder.rs`, `src/fmp4.rs`, `src/aac_mft.rs`, `nas-linux/`)
 
 - **Ghi hinh `0%` nen lai (`Recorder`):**
-  - Doc bitstream H.264/HEVC Annex-B tu `Packet_v2` SHM (`src/fmp4.rs`) + nen am thanh bang Media Foundation hardware `AacEncoder` `CLSID_AAC_MFT_ENCODER` (`192 kbps`, `48 kHz`, AAC-LC, `src/aac_mft.rs`), dong goi thanh `fMP4` phan manh min `~250 ms` (`FMP4_TARGET_FRAG_DUR_90K = 22_500`, toi da `24` frame/frag).
+  - Doc bitstream H.264/HEVC Annex-B tu `Packet_v2` SHM (`src/fmp4.rs` 1 pass + quet byte zero nhanh) + nen am thanh bang Media Foundation hardware `AacEncoder` `CLSID_AAC_MFT_ENCODER` (`192 kbps`, `48 kHz`, AAC-LC, `src/aac_mft.rs`), dong goi thanh `fMP4` phan manh min `~1.0s` (`FMP4_TARGET_FRAG_DUR_90K = 90_000`, `WRITER_BUF_BYTES = 1 MiB`, toi da `64` frame/frag).
   - Tu dong chia file moi o moc `3.8 GB` (`FAT32_MAX_SEGMENT_BYTES = 3_800_000_000`) -> ghi vo han thoi luong; tu dong chot file hoan chinh khi May 1 ngat hoac bam dung.
   - Gioi han cung RAM hang doi ghi `MAX_WRITER_QUEUE_BYTES = 64 MiB` (`QueuedFrag` RAII); neu mang cham se failover sang `%LOCALAPPDATA%\LANStream\Spool`.
   - **Chong tre Wi-Fi (`wifi_zero_lag_spool = true` mac dinh):** Khi dang Live qua Wi-Fi, ghi manh vao SSD cuc bo (`0%` chiem bang thong TX Wi-Fi), chi day len NAS khi ngat ket noi hoac bam nut `"Dong bo NAS"`.
-  - Bang thong thu Wi-Fi mac dinh `100 Mbps` (dai tuy chon `10-500 Mbps` khong khoa, hien canh bao AMBER khi `> 150 Mbps`).
+  - Bang thong thu mac dinh `35 Mbps` Wi-Fi / `50 Mbps` LAN (dai tuy chon `10-500 Mbps` khong khoa, co 2 preset 1-click `"May yeu 900p"` (`1600x900@60 | 30 Mbps`) va `"TikTok 1080p"` (`1920x1080@60 | 35 Mbps`), hien canh bao AMBER khi `> 150 Mbps`). UI giam repaint xuong `1 Hz` khi dang stream/ghi hinh.
 - **Kho NAS Linux (`192.168.1.200`, `ssh nas`, dich vu `lanstream-nas.service`):**
   - `nas-linux/lanstream_nas_daemon.py` chay thu muc `/DATA/LANStream` (anh xa sang Windows `Z:\LANStream`):
     - TCP ingest `48197` (`PING` va `LSNAS1 <filename>`), queue ghi bat dong bo tren DDR RAM `64 MB` (`INGEST_RAM_MAX_BYTES`), TCP BBR.
