@@ -61,7 +61,7 @@ fn default_fps() -> u32 {
 }
 
 fn default_bitrate_mbps() -> u32 {
-    30
+    70
 }
 
 fn default_video_codec() -> String {
@@ -151,6 +151,8 @@ struct AppSettings {
     nas_min_free_gb: u64,
     #[serde(default)]
     migrated_900p60_default: bool,
+    #[serde(default)]
+    migrated_70mbps_default: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -288,27 +290,35 @@ fn is_wifi_only_nics(nics: &[LanInterface]) -> bool {
     !nics.is_empty() && nics.iter().all(|n| n.kind == win_native::NicKind::Wifi)
 }
 
-fn normalize_loaded_settings(cfg: &mut AppSettings, wifi_only: bool) {
+fn normalize_loaded_settings(cfg: &mut AppSettings) -> bool {
+    let mut changed = false;
     if !cfg.migrated_900p60_default {
         cfg.resolution = default_resolution();
-        if cfg.bitrate_mbps == 100 || cfg.bitrate_mbps == 150 {
-            cfg.bitrate_mbps = if wifi_only { 30 } else { 35 };
-        }
         cfg.migrated_900p60_default = true;
+        changed = true;
+    }
+    if !cfg.migrated_70mbps_default {
+        cfg.bitrate_mbps = 70;
+        cfg.migrated_70mbps_default = true;
+        changed = true;
     }
     if cfg.resolution != "1600x900" && cfg.resolution != "1920x1080" {
         cfg.resolution = default_resolution();
+        changed = true;
     }
-    cfg.fps = 60;
+    if cfg.fps != 60 {
+        cfg.fps = 60;
+        changed = true;
+    }
     cfg.bitrate_mbps = cfg.bitrate_mbps.clamp(10, 500);
     if cfg.video_codec.trim().is_empty() {
         cfg.video_codec = default_video_codec();
     }
+    changed
 }
 
-fn load_or_default_settings(caps: &SystemSnapshot, mode_override: Option<TabMode>) -> AppSettings {
+fn load_or_default_settings(caps: &SystemSnapshot, mode_override: Option<TabMode>) -> (AppSettings, bool) {
     let path = get_app_data_dir().join("settings.json");
-    let has_wired = caps.nics.iter().any(|n| n.kind != win_native::NicKind::Wifi);
     let wifi_only = is_wifi_only_nics(&caps.nics);
     let default_host_id = format!("ls-{}-{:x}", std::process::id(), now_epoch_ms());
 
@@ -322,7 +332,7 @@ fn load_or_default_settings(caps: &SystemSnapshot, mode_override: Option<TabMode
         output_name: String::new(),
         resolution: default_resolution(),
         fps: default_fps(),
-        bitrate_mbps: if has_wired { 35 } else { 30 },
+        bitrate_mbps: default_bitrate_mbps(),
         video_codec: default_video_codec(),
         gpu_hardware_decode: false,
         audio_device: default_audio_device(),
@@ -341,8 +351,10 @@ fn load_or_default_settings(caps: &SystemSnapshot, mode_override: Option<TabMode
         nas_auto_start: false,
         nas_min_free_gb: default_nas_min_free_gb(),
         migrated_900p60_default: true,
+        migrated_70mbps_default: true,
     };
 
+    let mut migrated = false;
     if let Ok(raw) = std::fs::read_to_string(&path) {
         if let Ok(saved) = serde_json::from_str::<AppSettings>(&raw) {
             cfg = saved;
@@ -390,8 +402,10 @@ fn load_or_default_settings(caps: &SystemSnapshot, mode_override: Option<TabMode
     if let Some(m) = mode_override {
         cfg.mode = m;
     }
-    normalize_loaded_settings(&mut cfg, wifi_only);
-    cfg
+    if normalize_loaded_settings(&mut cfg) {
+        migrated = true;
+    }
+    (cfg, migrated)
 }
 
 fn save_settings(cfg: &AppSettings) {
@@ -495,7 +509,10 @@ impl LanStreamApp {
 
         let vendor = resolve_vendor_paths();
         let caps = SystemSnapshot::collect();
-        let settings = load_or_default_settings(&caps, cli.mode_override);
+        let (settings, settings_migrated) = load_or_default_settings(&caps, cli.mode_override);
+        if settings_migrated && !cli.smoke_test && cli.screenshot_dir.is_none() {
+            save_settings(&settings);
+        }
         let (tx, rx) = mpsc::channel();
         let scanner = Arc::new(Mutex::new(None));
         let nas_scanner = Arc::new(Mutex::new(None));
@@ -2149,16 +2166,16 @@ impl LanStreamApp {
                     ui.label(RichText::new("Thiết lập Thu").color(FG).strong().size(12.5));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if compact_button(ui, "Full HD 1080p", false, !locked)
-                            .on_hover_text("1920x1080 @ 60 FPS | 35 Mbps | H.264 | Tự lưu MP4")
+                            .on_hover_text("1920x1080 @ 60 FPS | 70 Mbps | H.264 | Tự lưu MP4 (~31 GB/giờ)")
                             .clicked()
                         {
-                            preset_action = Some(("1920x1080", 35, "Full HD 1080p 60 FPS"));
+                            preset_action = Some(("1920x1080", 70, "Full HD 1080p 60 FPS"));
                         }
                         if compact_button(ui, "Mặc định 900p", false, !locked)
-                            .on_hover_text("1600x900 @ 60 FPS | 30 Mbps | H.264 | Tự lưu MP4 (~13 GB/giờ)")
+                            .on_hover_text("1600x900 @ 60 FPS | 70 Mbps | H.264 | Tự lưu MP4 (~31 GB/giờ)")
                             .clicked()
                         {
-                            preset_action = Some(("1600x900", 30, "Mặc định 900p 60 FPS"));
+                            preset_action = Some(("1600x900", 70, "Mặc định 900p 60 FPS"));
                         }
                     });
                 });
@@ -2197,14 +2214,14 @@ impl LanStreamApp {
 
                         c[1].label(RichText::new("Băng thông (10-500 Mbps)").color(FG_DIM).size(11.5));
                         const BITRATE_PRESETS: [(u32, &str); 9] = [
-                            (25, "25 Mbps (Máy yếu / TikTok)"),
-                            (30, "30 Mbps (1600x900 Nét)"),
-                            (35, "35 Mbps (1080p TikTok Nét)"),
-                            (60, "60 Mbps (Ổn định)"),
-                            (100, "100 Mbps (LAN / Wi-Fi Cao)"),
+                            (30, "30 Mbps (Tiết kiệm ổ)"),
+                            (50, "50 Mbps (Nhẹ mượt)"),
+                            (70, "70 Mbps (Mặc định Chuẩn)"),
+                            (100, "100 Mbps (Wi-Fi / LAN Cao)"),
                             (150, "150 Mbps (LAN Cao)"),
                             (200, "200 Mbps (LAN Siêu nét)"),
                             (300, "300 Mbps (LAN Extreme)"),
+                            (400, "400 Mbps (LAN Super)"),
                             (500, "500 Mbps (LAN Max)"),
                         ];
                         let br_label = BITRATE_PRESETS
@@ -2256,7 +2273,7 @@ impl LanStreamApp {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(
-                                                "Wi-Fi bán song công: >150M dễ nghẽn Router. Khuyên 80-120M.",
+                                                "Wi-Fi bán song công: >150M dễ nghẽn Router. Khuyên 70-100M.",
                                             )
                                             .color(AMBER)
                                             .size(10.5),
@@ -2264,8 +2281,8 @@ impl LanStreamApp {
                                         .wrap(),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if compact_button(ui, "Đặt 100M", false, !locked).clicked() {
-                                            self.settings.bitrate_mbps = 100;
+                                        if compact_button(ui, "Đặt 70M", false, !locked).clicked() {
+                                            self.settings.bitrate_mbps = 70;
                                             save_settings(&self.settings);
                                         }
                                     });
@@ -3268,34 +3285,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn loaded_settings_enforce_strict_60fps_and_migrate_legacy_defaults_to_900p() {
-        let legacy_json = r#"{"mode":"receiver","resolution":"1280x720","fps":30,"bitrate_mbps":100}"#;
+    fn loaded_settings_enforce_strict_60fps_and_migrate_legacy_defaults_to_70mbps_900p() {
+        let legacy_json = r#"{"mode":"receiver","resolution":"1280x720","fps":30,"bitrate_mbps":500,"migrated_900p60_default":true}"#;
         let mut legacy_cfg: AppSettings = serde_json::from_str(legacy_json).expect("legacy json parses");
-        assert!(!legacy_cfg.migrated_900p60_default);
-        normalize_loaded_settings(&mut legacy_cfg, true);
+        assert!(!legacy_cfg.migrated_70mbps_default);
+        assert!(normalize_loaded_settings(&mut legacy_cfg));
         assert_eq!(legacy_cfg.resolution, "1600x900");
         assert_eq!(legacy_cfg.fps, 60);
-        assert_eq!(legacy_cfg.bitrate_mbps, 30);
-        assert!(legacy_cfg.migrated_900p60_default);
+        assert_eq!(legacy_cfg.bitrate_mbps, 70);
+        assert!(legacy_cfg.migrated_70mbps_default);
 
         let unmigrated_1080 = r#"{"mode":"receiver","resolution":"1920x1080","fps":120,"bitrate_mbps":150}"#;
         let mut cfg_1080: AppSettings = serde_json::from_str(unmigrated_1080).unwrap();
-        normalize_loaded_settings(&mut cfg_1080, false);
+        assert!(normalize_loaded_settings(&mut cfg_1080));
         assert_eq!(cfg_1080.resolution, "1600x900");
         assert_eq!(cfg_1080.fps, 60);
-        assert_eq!(cfg_1080.bitrate_mbps, 35);
+        assert_eq!(cfg_1080.bitrate_mbps, 70);
 
-        let opted_1080 = r#"{"mode":"receiver","resolution":"1920x1080","fps":30,"bitrate_mbps":40,"migrated_900p60_default":true}"#;
-        let mut cfg_keep: AppSettings = serde_json::from_str(opted_1080).unwrap();
-        normalize_loaded_settings(&mut cfg_keep, true);
+        let opted_custom = r#"{"mode":"receiver","resolution":"1920x1080","fps":30,"bitrate_mbps":45,"migrated_900p60_default":true,"migrated_70mbps_default":true}"#;
+        let mut cfg_keep: AppSettings = serde_json::from_str(opted_custom).unwrap();
+        assert!(normalize_loaded_settings(&mut cfg_keep));
         assert_eq!(cfg_keep.resolution, "1920x1080");
         assert_eq!(cfg_keep.fps, 60);
-        assert_eq!(cfg_keep.bitrate_mbps, 40);
+        assert_eq!(cfg_keep.bitrate_mbps, 45);
 
-        let invalid_migrated = r#"{"mode":"receiver","resolution":"2560x1440","fps":120,"migrated_900p60_default":true}"#;
-        let mut cfg_fix: AppSettings = serde_json::from_str(invalid_migrated).unwrap();
-        normalize_loaded_settings(&mut cfg_fix, true);
-        assert_eq!(cfg_fix.resolution, "1600x900");
-        assert_eq!(cfg_fix.fps, 60);
+        let already_ok = r#"{"mode":"receiver","resolution":"1600x900","fps":60,"bitrate_mbps":70,"migrated_900p60_default":true,"migrated_70mbps_default":true}"#;
+        let mut cfg_clean: AppSettings = serde_json::from_str(already_ok).unwrap();
+        assert!(!normalize_loaded_settings(&mut cfg_clean));
     }
 }
