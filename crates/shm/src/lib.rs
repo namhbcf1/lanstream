@@ -8,6 +8,7 @@ use std::sync::Mutex;
 
 pub const VIDEO_SHM_NAME: &str = "Local\\LANStream_VCam_Video_v2";
 pub const VIDEO_SHM_NAME_V1_LEGACY: &str = "Local\\LANStream_VCam_Video_v1";
+pub const VIDEO_FRAME_EVENT_NAME: &str = "Local\\LANStream_VCam_FrameReady_v1";
 pub const AUDIO_SHM_NAME: &str = "Local\\LANStream_VCam_Audio_v1";
 pub const PACKET_SHM_NAME: &str = "Local\\LANStream_VCam_Packet_v2";
 
@@ -78,9 +79,19 @@ extern "system" {
     ) -> *mut c_void;
     fn UnmapViewOfFile(lpBaseAddress: *const c_void) -> i32;
     fn CloseHandle(hObject: *mut c_void) -> i32;
+    fn CreateEventW(
+        lpEventAttributes: *const c_void,
+        bManualReset: i32,
+        bInitialState: i32,
+        lpName: *const u16,
+    ) -> *mut c_void;
+    fn SetEvent(hEvent: *mut c_void) -> i32;
+    fn WaitForSingleObject(hHandle: *mut c_void, dwMilliseconds: u32) -> u32;
     fn GetTickCount64() -> u64;
     fn GetLastError() -> u32;
 }
+
+const WAIT_OBJECT_0: u32 = 0;
 
 pub fn now_tick_ms() -> u64 {
     unsafe { GetTickCount64() }
@@ -201,6 +212,65 @@ impl Drop for ShmMapping {
     }
 }
 
+/// Named Win32 auto-reset event used to wake the DirectShow video push loop within microseconds
+/// of a newly decoded frame landing in shared memory.
+pub struct FrameReadyEvent {
+    handle: *mut c_void,
+}
+
+unsafe impl Send for FrameReadyEvent {}
+unsafe impl Sync for FrameReadyEvent {}
+
+impl FrameReadyEvent {
+    /// Opens or creates the default global-per-session video frame notification event.
+    pub fn open_or_create_default() -> Result<Self, String> {
+        Self::open_or_create_named(VIDEO_FRAME_EVENT_NAME)
+    }
+
+    /// Opens or creates a named Win32 auto-reset event (`Local\...`).
+    pub fn open_or_create_named(name: &str) -> Result<Self, String> {
+        let mut wide: Vec<u16> = name.encode_utf16().collect();
+        wide.push(0);
+        let handle = unsafe { CreateEventW(null(), 0, 0, wide.as_ptr()) };
+        if handle.is_null() {
+            return Err(format!("CreateEventW({name}) failed: {}", unsafe {
+                GetLastError()
+            }));
+        }
+        Ok(Self { handle })
+    }
+
+    /// Signals waiting DirectShow video consumer threads that a new frame is ready.
+    #[inline]
+    pub fn signal(&self) {
+        if !self.handle.is_null() {
+            unsafe {
+                let _ = SetEvent(self.handle);
+            }
+        }
+    }
+
+    /// Waits up to `timeout_ms` milliseconds for a signal; returns `true` when signaled.
+    #[inline]
+    pub fn wait_ms(&self, timeout_ms: u32) -> bool {
+        if self.handle.is_null() {
+            return false;
+        }
+        unsafe { WaitForSingleObject(self.handle, timeout_ms) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for FrameReadyEvent {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+            self.handle = null_mut();
+        }
+    }
+}
+
 fn init_video_header_if_needed(hdr: &VideoShmHeader) {
     if hdr.magic.load(Ordering::Acquire) != VIDEO_MAGIC {
         hdr.state.store(STATE_IDLE, Ordering::Relaxed);
@@ -296,6 +366,7 @@ struct LegacyMirrorState {
 
 pub struct ShmVideoWriter {
     map: ShmMapping,
+    frame_event: Option<FrameReadyEvent>,
     legacy_mirror_name: Option<&'static str>,
     legacy_v1: Mutex<LegacyMirrorState>,
 }
@@ -316,8 +387,15 @@ impl ShmVideoWriter {
         let map = ShmMapping::open_or_create(name, VIDEO_SHM_TOTAL_BYTES)?;
         let hdr = unsafe { &*(map.base() as *const VideoShmHeader) };
         init_video_header_if_needed(hdr);
+        let frame_event = legacy_mirror_name
+            .is_some()
+            .then(FrameReadyEvent::open_or_create_default)
+            .transpose()
+            .ok()
+            .flatten();
         Ok(Self {
             map,
+            frame_event,
             legacy_mirror_name,
             legacy_v1: Mutex::new(LegacyMirrorState {
                 probe_count: 0,
@@ -382,6 +460,9 @@ impl ShmVideoWriter {
                         );
                     }
                 }
+            }
+            if let Some(ref ev) = self.frame_event {
+                ev.signal();
             }
         }
         ok
@@ -713,7 +794,7 @@ impl ShmAudioReader {
         }
     }
 
-    /// Reads `out_stereo_i16.len() / 2` stereo frames using prime hysteresis (~50ms cushion),
+    /// Reads `out_stereo_i16.len() / 2` stereo frames using prime hysteresis (~20ms cushion),
     /// exponential fade concealment on underrun, and re-priming recovery so audio never clicks or oscillates.
     /// Returns `(is_live, avail_frames_after_read)`.
     pub fn read_s16_stereo_smooth(
@@ -748,9 +829,9 @@ impl ShmAudioReader {
         }
 
         fence(Ordering::Acquire);
-        let target_cushion = (frames_needed + 2_400).min(AUDIO_RING_FRAMES / 2) as u64;
-        let prime_threshold = (frames_needed + 1_920).min(AUDIO_RING_FRAMES / 2) as u64;
-        let max_lag = (frames_needed * 4 + 5_760)
+        let target_cushion = (frames_needed + 960).min(AUDIO_RING_FRAMES / 2) as u64;
+        let prime_threshold = (frames_needed + 720).min(AUDIO_RING_FRAMES / 2) as u64;
+        let max_lag = (frames_needed * 3 + 2_400)
             .clamp(target_cushion as usize + 480, AUDIO_RING_FRAMES - 960) as u64;
 
         if st.cursor == 0 || st.cursor > write_pos || write_pos.saturating_sub(st.cursor) > max_lag
@@ -817,8 +898,8 @@ impl ShmAudioReader {
         }
 
         fence(Ordering::Acquire);
-        let target_cushion = (frames_needed + 2_400).min(AUDIO_RING_FRAMES / 2) as u64;
-        let max_lag = (frames_needed * 4 + 5_760)
+        let target_cushion = (frames_needed + 960).min(AUDIO_RING_FRAMES / 2) as u64;
+        let max_lag = (frames_needed * 3 + 2_400)
             .clamp(target_cushion as usize + 480, AUDIO_RING_FRAMES - 960) as u64;
         if *read_cursor == 0
             || *read_cursor > write_pos
@@ -838,7 +919,7 @@ impl ShmAudioReader {
         }
 
         if take < frames_needed {
-            *read_cursor = write_pos.saturating_sub((frames_needed + 1_920).min(write_pos as usize) as u64);
+            *read_cursor = write_pos.saturating_sub((frames_needed + 720).min(write_pos as usize) as u64);
         } else {
             *read_cursor += take as u64;
         }
@@ -1539,15 +1620,15 @@ mod tests {
             writer.write_s16_stereo(&buf);
         };
 
-        // Initial 70ms fill so first read succeeds cleanly
-        push(3_360);
+        // Initial ~45ms fill so first read succeeds cleanly with 20ms cushion
+        push(2_200);
         let mut st = AudioSmoothState::default();
         let mut out = vec![0i16; 1_024 * 2];
 
         let (live, avail_after) = reader.read_s16_stereo_smooth(&mut st, &mut out);
         assert!(live);
         assert!(st.primed);
-        assert!(avail_after >= 1_900);
+        assert!(avail_after >= 900);
 
         // Drain until forced underrun occurs
         for _ in 0..6 {
@@ -1563,12 +1644,24 @@ mod tests {
         assert!(!st.primed);
 
         // Refill cushion -> re-primes and streams continuously again without incrementing underruns
-        push(3_000);
+        push(1_600);
         let underruns_before = st.underruns;
         let (live_ok, avail_ok) = reader.read_s16_stereo_smooth(&mut st, &mut out);
         assert!(live_ok);
         assert!(st.primed);
-        assert!(avail_ok >= 1_920);
+        assert!(avail_ok >= 900);
         assert_eq!(st.underruns, underruns_before);
+    }
+
+    #[test]
+    fn frame_ready_event_signals_and_auto_resets() {
+        let name = format!("Local\\LANStream_Test_Evt_{}", std::process::id());
+        let tx = FrameReadyEvent::open_or_create_named(&name).unwrap();
+        let rx = FrameReadyEvent::open_or_create_named(&name).unwrap();
+
+        assert!(!rx.wait_ms(0), "initially non-signaled");
+        tx.signal();
+        assert!(rx.wait_ms(100), "signal must wake consumer immediately");
+        assert!(!rx.wait_ms(0), "auto-reset event must reset after wake");
     }
 }

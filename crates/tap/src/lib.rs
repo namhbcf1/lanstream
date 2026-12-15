@@ -950,12 +950,12 @@ fn convert_yuv420p_to_nv12(
     scratch_uv.resize(w * uv_rows, 128);
     unsafe {
         for r in 0..uv_rows {
-            let u_row = u_ptr.add(r * u_stride);
-            let v_row = v_ptr.add(r * v_stride);
-            let dst = scratch_uv.as_mut_ptr().add(r * w);
-            for c in 0..half_w {
-                *dst.add(c * 2) = *u_row.add(c);
-                *dst.add(c * 2 + 1) = *v_row.add(c);
+            let u_row = std::slice::from_raw_parts(u_ptr.add(r * u_stride), half_w);
+            let v_row = std::slice::from_raw_parts(v_ptr.add(r * v_stride), half_w);
+            let dst = std::slice::from_raw_parts_mut(scratch_uv.as_mut_ptr().add(r * w), half_w * 2);
+            for ((&u, &v), out) in u_row.iter().zip(v_row.iter()).zip(dst.chunks_exact_mut(2)) {
+                out[0] = u;
+                out[1] = v;
             }
         }
     }

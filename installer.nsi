@@ -4,7 +4,7 @@ SetCompressor /SOLID lzma
 !include "MUI2.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "1.4.0"
+  !define APP_VERSION "1.4.1"
 !endif
 
 Name "LANStream v${APP_VERSION}"
@@ -35,15 +35,18 @@ Section "LANStream" SecMain
   File "assets\lanstream.ico"
 
   ; Hot-upgrade safe rotation for DirectShow DLL in case OBS or TikTok has previous versions loaded
-  Delete "$INSTDIR\lanstream_vcam64.dll.old3"
+  Delete /REBOOTOK "$INSTDIR\lanstream_vcam64.dll.old4"
+  IfFileExists "$INSTDIR\lanstream_vcam64.dll.old3" 0 +2
+    Rename "$INSTDIR\lanstream_vcam64.dll.old3" "$INSTDIR\lanstream_vcam64.dll.old4"
   IfFileExists "$INSTDIR\lanstream_vcam64.dll.old2" 0 +2
     Rename "$INSTDIR\lanstream_vcam64.dll.old2" "$INSTDIR\lanstream_vcam64.dll.old3"
   IfFileExists "$INSTDIR\lanstream_vcam64.dll.old" 0 +2
     Rename "$INSTDIR\lanstream_vcam64.dll.old" "$INSTDIR\lanstream_vcam64.dll.old2"
   IfFileExists "$INSTDIR\lanstream_vcam64.dll" 0 +2
     Rename "$INSTDIR\lanstream_vcam64.dll" "$INSTDIR\lanstream_vcam64.dll.old"
-  Delete "$INSTDIR\lanstream_vcam64.dll.old3"
-  Delete "$INSTDIR\lanstream_vcam64.dll.old2"
+  Delete /REBOOTOK "$INSTDIR\lanstream_vcam64.dll.old4"
+  Delete /REBOOTOK "$INSTDIR\lanstream_vcam64.dll.old3"
+  Delete /REBOOTOK "$INSTDIR\lanstream_vcam64.dll.old2"
   File "target\release\lanstream_vcam64.dll"
   File "target\release\lanstream_tap.dll"
 
@@ -98,9 +101,10 @@ Section "Uninstall"
   Delete "$INSTDIR\LANStream.exe"
   Delete "$INSTDIR\lanstream.ico"
   Delete "$INSTDIR\lanstream_vcam64.dll"
-  Delete "$INSTDIR\lanstream_vcam64.dll.old"
-  Delete "$INSTDIR\lanstream_vcam64.dll.old2"
-  Delete "$INSTDIR\lanstream_vcam64.dll.old3"
+  Delete /REBOOTOK "$INSTDIR\lanstream_vcam64.dll.old"
+  Delete /REBOOTOK "$INSTDIR\lanstream_vcam64.dll.old2"
+  Delete /REBOOTOK "$INSTDIR\lanstream_vcam64.dll.old3"
+  Delete /REBOOTOK "$INSTDIR\lanstream_vcam64.dll.old4"
   Delete "$INSTDIR\lanstream_tap.dll"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"

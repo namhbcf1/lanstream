@@ -5,7 +5,8 @@ use crate::convert::{
 };
 use crate::dshow::*;
 use lanstream_shm::{
-    append_diag_event, AudioSmoothState, ShmAudioReader, ShmVideoReader, AUDIO_SAMPLE_RATE,
+    append_diag_event, AudioSmoothState, FrameReadyEvent, ShmAudioReader, ShmVideoReader,
+    AUDIO_SAMPLE_RATE,
 };
 use std::ffi::c_void;
 use std::mem::{offset_of, size_of, zeroed};
@@ -712,13 +713,13 @@ fn resample_48k_stereo_chunk(
 }
 
 fn adaptive_audio_in_rate(avail_after: usize) -> u64 {
-    if avail_after < 1_200 {
+    if avail_after < 480 {
         47_904
-    } else if avail_after < 1_800 {
+    } else if avail_after < 720 {
         47_952
-    } else if avail_after <= 3_200 {
+    } else if avail_after <= 1_320 {
         AUDIO_SAMPLE_RATE as u64
-    } else if avail_after <= 4_200 {
+    } else if avail_after <= 1_920 {
         48_048
     } else {
         48_096
@@ -735,6 +736,7 @@ unsafe fn run_video_push_loop(
     timeBeginPeriod(1);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     let shm = ShmVideoReader::open_default().ok();
+    let frame_ev = FrameReadyEvent::open_or_create_default().ok();
     let standby_nv12 = build_standby_nv12_640x360();
     let mut scratch_nv12 = Vec::new();
     let mut last_live_nv12 = Vec::new();
@@ -744,16 +746,68 @@ unsafe fn run_video_push_loop(
     let mut ycbcr_scratch = Vec::new();
     let frame_bytes = fmt.byte_len();
     let interval_100ns = fmt.interval_100ns();
-    let freq = qpc_freq();
+    let freq = qpc_freq().max(1);
+    let interval_qpc = (((interval_100ns as i128) * (freq as i128)) / 10_000_000i128).max(1) as i64;
+    let min_gap_qpc = (interval_qpc * 65) / 100;
+    let live_wait_qpc = (interval_qpc * 115) / 100;
     let mut frame_idx: i64 = 0;
+    let mut last_seq: u64 = 0;
+    let mut last_push_qpc: i64 = 0;
+    let mut last_rt_start: i64 = -interval_100ns;
     let mut logged_first = false;
     let mut logged_push_err = false;
 
     while !stop_flag.load(Ordering::Acquire) {
-        let due_qpc =
-            start_qpc + (((frame_idx as i128) * (interval_100ns as i128) * (freq as i128)) / 10_000_000i128) as i64;
-        if !pace_until_qpc(due_qpc, freq, &stop_flag) {
-            break;
+        if frame_idx > 0 {
+            if let Some(ref ev) = frame_ev {
+                let wait_start = qpc_now();
+                let was_active = shm
+                    .as_ref()
+                    .map(|r| r.peek_telemetry().active)
+                    .unwrap_or(false);
+                let budget_qpc = if was_active { live_wait_qpc } else { interval_qpc };
+                loop {
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if let Some(ref r) = shm {
+                        let tel = r.peek_telemetry();
+                        if tel.active && tel.seq != last_seq {
+                            break;
+                        }
+                    }
+                    let elapsed = qpc_now().saturating_sub(wait_start);
+                    if elapsed >= budget_qpc {
+                        break;
+                    }
+                    let rem_ms = (((budget_qpc - elapsed) * 1000) / freq).clamp(1, 10) as u32;
+                    if ev.wait_ms(rem_ms) {
+                        if let Some(ref r) = shm {
+                            let tel = r.peek_telemetry();
+                            if tel.active && tel.seq != last_seq {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+            } else {
+                let due_qpc = start_qpc
+                    + (((frame_idx as i128) * (interval_100ns as i128) * (freq as i128))
+                        / 10_000_000i128) as i64;
+                if !pace_until_qpc(due_qpc, freq, &stop_flag) {
+                    break;
+                }
+            }
+
+            if last_push_qpc > 0 {
+                let earliest = last_push_qpc + min_gap_qpc;
+                if qpc_now() < earliest && !pace_until_qpc(earliest, freq, &stop_flag) {
+                    break;
+                }
+            }
         }
 
         let mut sample: *mut c_void = null_mut();
@@ -769,9 +823,11 @@ unsafe fn run_video_push_loop(
             let live_frame = shm.as_ref().and_then(|r| r.read_latest_nv12(&mut scratch_nv12));
             let is_live = live_frame.is_some();
             let now_q = qpc_now();
-            let actual_len = if let Some((sw, sh, _seq)) = live_frame {
+            last_push_qpc = now_q;
+            let actual_len = if let Some((sw, sh, seq)) = live_frame {
                 last_w = sw;
                 last_h = sh;
+                last_seq = seq;
                 last_live_qpc = now_q;
                 last_live_nv12.resize(scratch_nv12.len(), 0);
                 last_live_nv12.copy_from_slice(&scratch_nv12);
@@ -795,8 +851,16 @@ unsafe fn run_video_push_loop(
             if actual_len > 0 {
                 sample_set_actual_data_length(sample, actual_len as i32);
                 sample_set_sync_point(sample, 1);
-                let rt_start = frame_idx * interval_100ns;
+                let elapsed_100ns = (((now_q.saturating_sub(start_qpc)).max(0) as i128
+                    * 10_000_000i128)
+                    / (freq as i128)) as i64;
+                let rt_start = if frame_idx == 0 {
+                    0
+                } else {
+                    elapsed_100ns.max(last_rt_start + (interval_100ns / 2).max(1))
+                };
                 let rt_end = rt_start + interval_100ns;
+                last_rt_start = rt_start;
                 sample_set_time(sample, &rt_start, &rt_end);
                 let rx_hr = mem_input_receive(mem_in, sample);
                 if !logged_first {
@@ -1943,7 +2007,7 @@ unsafe extern "system" fn pin_connect(
     } else {
         (
             ALLOCATOR_PROPERTIES {
-                cBuffers: 4,
+                cBuffers: 2,
                 cbBuffer: (chosen_vfmt.byte_len().max(64)) as i32,
                 cbAlign: 1,
                 cbPrefix: 0,

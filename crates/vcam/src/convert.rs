@@ -134,6 +134,24 @@ pub fn write_nv12_into_output(
             dst_needed
         }
         PixelFormat::Yuy2 => {
+            if sw == dw && sh == dh {
+                for y in 0..dh {
+                    let y_row = &src_y[y * sw..(y + 1) * sw];
+                    let uv_row = &src_uv[(y / 2) * sw..((y / 2) + 1) * sw];
+                    let d_row = &mut dst[y * dw * 2..(y + 1) * dw * 2];
+                    for ((yp, uvp), out) in y_row
+                        .chunks_exact(2)
+                        .zip(uv_row.chunks_exact(2))
+                        .zip(d_row.chunks_exact_mut(4))
+                    {
+                        out[0] = yp[0];
+                        out[1] = uvp[0];
+                        out[2] = yp[1];
+                        out[3] = uvp[1];
+                    }
+                }
+                return dst_needed;
+            }
             let dw2 = dw / 2;
             let sw2 = sw / 2;
             for dy in 0..dh {
@@ -160,18 +178,40 @@ pub fn write_nv12_into_output(
             if ycbcr_scratch.len() != ycbcr_len {
                 ycbcr_scratch.resize(ycbcr_len, 0);
             }
-            for dy in 0..dh {
-                let sy = (dy * sh) / dh;
-                let suv_y = (sy / 2) * sw;
-                let sy_row = sy * sw;
-                let drow = &mut ycbcr_scratch[dy * dw * 3..(dy + 1) * dw * 3];
-                for dx in 0..dw {
-                    let sx = (dx * sw) / dw;
-                    let uv_idx = suv_y + (sx & !1);
-                    let o = dx * 3;
-                    drow[o] = src_y[sy_row + sx];
-                    drow[o + 1] = src_uv[uv_idx];
-                    drow[o + 2] = src_uv[uv_idx + 1];
+            if sw == dw && sh == dh {
+                for y in 0..dh {
+                    let y_row = &src_y[y * sw..(y + 1) * sw];
+                    let uv_row = &src_uv[(y / 2) * sw..((y / 2) + 1) * sw];
+                    let d_row = &mut ycbcr_scratch[y * dw * 3..(y + 1) * dw * 3];
+                    for ((yp, uvp), out) in y_row
+                        .chunks_exact(2)
+                        .zip(uv_row.chunks_exact(2))
+                        .zip(d_row.chunks_exact_mut(6))
+                    {
+                        let u = uvp[0];
+                        let v = uvp[1];
+                        out[0] = yp[0];
+                        out[1] = u;
+                        out[2] = v;
+                        out[3] = yp[1];
+                        out[4] = u;
+                        out[5] = v;
+                    }
+                }
+            } else {
+                for dy in 0..dh {
+                    let sy = (dy * sh) / dh;
+                    let suv_y = (sy / 2) * sw;
+                    let sy_row = sy * sw;
+                    let drow = &mut ycbcr_scratch[dy * dw * 3..(dy + 1) * dw * 3];
+                    for dx in 0..dw {
+                        let sx = (dx * sw) / dw;
+                        let uv_idx = suv_y + (sx & !1);
+                        let o = dx * 3;
+                        drow[o] = src_y[sy_row + sx];
+                        drow[o + 1] = src_uv[uv_idx];
+                        drow[o + 2] = src_uv[uv_idx + 1];
+                    }
                 }
             }
             let mut cursor = Cursor::new(&mut dst[..]);
@@ -192,6 +232,33 @@ pub fn write_nv12_into_output(
             }
         }
         PixelFormat::Rgb32 => {
+            if sw == dw && sh == dh {
+                for dy in 0..dh {
+                    let out_y = if fmt.bottom_up_rgb { dh - 1 - dy } else { dy };
+                    let y_row = &src_y[dy * sw..(dy + 1) * sw];
+                    let uv_row = &src_uv[(dy / 2) * sw..((dy / 2) + 1) * sw];
+                    let drow = &mut dst[out_y * dw * 4..(out_y + 1) * dw * 4];
+                    for ((yp, uvp), out) in y_row
+                        .chunks_exact(2)
+                        .zip(uv_row.chunks_exact(2))
+                        .zip(drow.chunks_exact_mut(8))
+                    {
+                        let u = uvp[0] as i32 - 128;
+                        let v = uvp[1] as i32 - 128;
+                        let c0 = (yp[0] as i32 - 16).max(0) * 298;
+                        let c1 = (yp[1] as i32 - 16).max(0) * 298;
+                        out[0] = ((c0 + 541 * u + 128) >> 8).clamp(0, 255) as u8;
+                        out[1] = ((c0 - 55 * u - 136 * v + 128) >> 8).clamp(0, 255) as u8;
+                        out[2] = ((c0 + 459 * v + 128) >> 8).clamp(0, 255) as u8;
+                        out[3] = 255;
+                        out[4] = ((c1 + 541 * u + 128) >> 8).clamp(0, 255) as u8;
+                        out[5] = ((c1 - 55 * u - 136 * v + 128) >> 8).clamp(0, 255) as u8;
+                        out[6] = ((c1 + 459 * v + 128) >> 8).clamp(0, 255) as u8;
+                        out[7] = 255;
+                    }
+                }
+                return dst_needed;
+            }
             for dy in 0..dh {
                 let sy = (dy * sh) / dh;
                 let out_y = if fmt.bottom_up_rgb { dh - 1 - dy } else { dy };
@@ -357,5 +424,42 @@ mod tests {
     fn standby_frame_has_exact_nv12_size() {
         let buf = build_standby_nv12_640x360();
         assert_eq!(buf.len(), (640 * 360 * 3) / 2);
+    }
+
+    #[test]
+    fn fast_yuy2_1to1_matches_pattern_exactly() {
+        let w = 8u32;
+        let h = 4u32;
+        let mut nv12 = Vec::with_capacity((w * h * 3 / 2) as usize);
+        for i in 0..(w * h) {
+            nv12.push(((i * 7 + 16) % 240) as u8);
+        }
+        for i in 0..(w * h / 2) {
+            nv12.push(((i * 11 + 64) % 240) as u8);
+        }
+        let fmt = VideoOutFormat {
+            width: w,
+            height: h,
+            fps: 60,
+            pix: PixelFormat::Yuy2,
+            bottom_up_rgb: false,
+        };
+        let mut scratch = Vec::new();
+        let mut out = vec![0u8; fmt.byte_len()];
+        let n = write_nv12_into_output(&nv12, w, h, &fmt, &mut out, &mut scratch);
+        assert_eq!(n, out.len());
+
+        let wu = w as usize;
+        let y_plane = &nv12[..wu * (h as usize)];
+        let uv_plane = &nv12[wu * (h as usize)..];
+        for r in 0..(h as usize) {
+            for p in 0..(wu / 2) {
+                let off = (r * wu + p * 2) * 2;
+                assert_eq!(out[off], y_plane[r * wu + p * 2]);
+                assert_eq!(out[off + 1], uv_plane[(r / 2) * wu + p * 2]);
+                assert_eq!(out[off + 2], y_plane[r * wu + p * 2 + 1]);
+                assert_eq!(out[off + 3], uv_plane[(r / 2) * wu + p * 2 + 1]);
+            }
+        }
     }
 }

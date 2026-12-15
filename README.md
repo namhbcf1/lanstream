@@ -12,12 +12,12 @@ Cầu nối truyền hình ảnh & âm thanh Dual-PC qua mạng LAN biến toàn
 - **Máy 2: Capture Card Không Dây (PC Stream -> OBS / TikTok LIVE Studio)**
   - Mở tab **Máy 2: Capture Card Không Dây**, LANStream tự quét máy phát trong mạng LAN (hoặc nhập tay **IP Máy 1** rồi bấm **Kết nối IP**).
   - Chọn độ phân giải & FPS (`1920x1080 @ 60 FPS`, `1920x1080 @ 120 FPS`, `1280x720 @ 60 FPS`, `2560x1440 @ 60 FPS`), băng thông tùy chỉnh lên tới **`500 Mbps`** (`35` - `500 Mbps`), chuẩn nén (`H.264 CAVLC` / `HEVC`) và chế độ **Capture Card Ảo (Ẩn cửa sổ)**.
-  - Tối ưu chống xé hình & chống mất tiếng ở băng thông cao: vòng đệm SHM `8` khe (`128 MiB` packet ring), tự nâng `SO_RCVBUF` UDP lên `16 MiB`, khóa tiến trình P-core (`EcoQoS` off), cùng bộ đệm âm thanh thích ứng khóa lệch xung (`AudioSmoothState`) giúp âm thanh `44.1 / 48 kHz` liền mạch không ngắt quãng.
+  - Tối ưu độ trễ siêu thấp (`v1.4.1`): tắt `--no-vsync` / `--no-frame-pacing` khi chạy Capture Card Ảo, hạ `fec_percentage = 10`, đồng bộ khung hình qua Win32 `FrameReadyEvent` (`<0.3 ms` SHM -> DirectShow), SIMD `1:1 YUY2`, đệm âm thanh thích ứng `20 ms`, vòng đệm SHM `8` khe (`128 MiB` packet ring), tự nâng `SO_RCVBUF` UDP lên `16 MiB` và khóa tiến trình P-core (`EcoQoS` off).
   - Bấm **Bắt Đầu Thu**: máy thu hỗ trợ giải mã **CPU đa luồng (An toàn iGPU)** hoặc **GPU phần cứng (`D3D11VA` tự fallback khi xung đột iGPU)**, đẩy khung hình (`YUY2` / `NV12` / `MJPEG`) và âm thanh (`44.1 / 48 kHz PCM`) trực tiếp vào driver ảo DirectShow.
   - Trong **OBS Studio** (`Video Capture Device`) hoặc **TikTok LIVE Studio** (`Add source -> Capture card`):
     - **Video device**: chọn **`LANStream Capture Card`**.
     - **Audio capture**: tự động khớp **`LANStream Capture Card`** (giống Capture Card cắm dây UVC).
-  - **Ghi lưu tự động FHD không giới hạn (`0%` nén lại, Crash-proof `fMP4` phân mảnh mịn `250 ms`)**: chia gói TCP nhỏ chống nghẽn Wi-Fi tới `500 Mbps`, hỗ trợ lưu thư mục Máy 2, đường dẫn `SMB`, hoặc **Máy 3: Kho Lưu Trữ NAS** (`64 MB` đệm ghi DDR RAM + TCP BBR + bộ nhớ đệm phát lại Intel N150 QuickSync VAAPI `6 Mbps`). Nếu Máy 1 ngắt hoặc bấm **Ngắt Thu**, file `.mp4` tự động chốt hoàn chỉnh; nếu NAS/SMB tạm mất mạng, **Spool dự phòng** (`%LOCALAPPDATA%\LANStream\Spool`) tự giữ frame và đồng bộ lại khi NAS trực tuyến.
+  - **Ghi lưu tự động FHD không giới hạn (`0%` nén lại, Crash-proof `fMP4` phân mảnh mịn `250 ms`)**: hỗ trợ chế độ **Chống trễ Wi-Fi (Đệm SSD Máy 2 -> NAS)** giúp `0%` xung đột phát Wi-Fi trong lúc Live rồi tự đẩy sang **Máy 3: Kho Lưu Trữ NAS** ngay khi ngắt, giới hạn cứng hàng đợi RAM `<= 64 MiB`, kết hợp `64 MB` đệm ghi DDR RAM + TCP BBR + bộ nhớ đệm phát lại Intel N150 QuickSync VAAPI `6 Mbps` trên NAS. Nếu Máy 1 ngắt hoặc bấm **Ngắt Thu**, file `.mp4` tự động chốt hoàn chỉnh; nếu NAS/SMB tạm mất mạng, **Spool dự phòng** (`%LOCALAPPDATA%\LANStream\Spool`) tự giữ frame và đồng bộ lại khi NAS trực tuyến.
   - Bấm **`Lỗi Online`** hoặc **`Gửi Lỗi`** ở thanh trên để đẩy và xem nhật ký chẩn đoán đa tiến trình trực tuyến tại **`https://lanstream-logs.bangachieu2.workers.dev`**.
 
 - **Máy 3: Kho Lưu Trữ NAS (Windows 1-Click hoặc Linux Server cổng TCP `48197` / UDP `48198` / Replay Web `48199`)**
@@ -56,7 +56,7 @@ Yêu cầu: Windows, Rust toolchain (`cargo`), PowerShell và NSIS (`makensis.ex
 4. Đóng gói bộ cài NSIS (tạo thư mục `dist\` trước nếu chưa có):
    ```powershell
    New-Item -ItemType Directory -Force -Path dist | Out-Null
-   & "C:\Program Files (x86)\NSIS\makensis.exe" "/DAPP_VERSION=1.4.0" "installer.nsi"
+   & "C:\Program Files (x86)\NSIS\makensis.exe" "/DAPP_VERSION=1.4.1" "installer.nsi"
    ```
 5. Dọn tệp build/tạm (`target\`, tệp `.tmp`/`.log`/`.part` và cache cấu hình Moonlight tạm) mà vẫn giữ `dist\`, `src\`, `crates\`, `assets\` và `vendor\`:
    ```powershell

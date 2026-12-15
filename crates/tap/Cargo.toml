@@ -1,6 +1,6 @@
 [package]
 name = "lanstream_tap"
-version = "1.4.0"
+version = "1.4.1"
 edition = "2021"
 description = "Headless zero-window frame and audio shared-memory tap for Moonlight.exe"
 

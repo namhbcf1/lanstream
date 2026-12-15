@@ -185,7 +185,8 @@ pub fn build_sunshine_config(opts: &SunshineConfigOpts) -> String {
         "lan_encryption_mode = 0".to_owned(),
         "wan_encryption_mode = 0".to_owned(),
         format!("capture = {capture}"),
-        "fec_percentage = 20".to_owned(),
+        "fec_percentage = 10".to_owned(),
+        "av1_mode = 0".to_owned(),
         "min_threads = 4".to_owned(),
     ];
 
@@ -197,7 +198,6 @@ pub fn build_sunshine_config(opts: &SunshineConfigOpts) -> String {
 
     if encoder == "nvenc" {
         lines.push("encoder = nvenc".to_owned());
-        lines.push("av1_mode = 0".to_owned());
         lines.push("nvenc_preset = 1".to_owned());
         lines.push("nvenc_twopass = disabled".to_owned());
         lines.push("nvenc_spatial_aq = disabled".to_owned());
@@ -457,7 +457,7 @@ impl SenderSession {
             });
         }
 
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(55);
         let mut ready = false;
         while Instant::now() < deadline {
             if let Ok(Some(_)) = child.try_wait() {
@@ -594,6 +594,8 @@ pub fn build_moonlight_stream_args(
         codec_arg.to_owned(),
         "--audio-on-host".to_owned(),
         "--no-mute-on-focus-loss".to_owned(),
+        "--no-vsync".to_owned(),
+        "--no-frame-pacing".to_owned(),
         "--capture-system-keys".to_owned(),
         "never".to_owned(),
         "--no-quit-after".to_owned(),
@@ -1189,7 +1191,7 @@ mod tests {
 
         assert!(win10_nv.contains("capture = ddx\n"));
         assert!(win10_nv.contains("encoder = nvenc\n"));
-        assert!(win10_nv.contains("fec_percentage = 20\n"));
+        assert!(win10_nv.contains("fec_percentage = 10\n"));
         assert!(win10_nv.contains("min_threads = 4\n"));
         assert!(win10_nv.contains("nvenc_preset = 1\n"));
         assert!(win10_nv.contains("nvenc_twopass = disabled\n"));
@@ -1220,6 +1222,7 @@ mod tests {
             output_name: String::new(),
         });
         assert!(win11_intel.contains("capture = wgc\n"));
+        assert!(win11_intel.contains("av1_mode = 0\n"));
         assert!(win11_intel.contains("lan_encryption_mode = 0\n"));
         assert!(win11_intel.contains("wan_encryption_mode = 0\n"));
         assert!(!win11_intel.contains("encoder = nvenc"));
@@ -1235,6 +1238,8 @@ mod tests {
             build_moonlight_stream_args(&target, 1920, 1080, 60, 50000, "windowed", "H.264", false);
         assert!(hw_args.contains(&"--audio-on-host".to_owned()));
         assert!(hw_args.contains(&"--no-mute-on-focus-loss".to_owned()));
+        assert!(hw_args.contains(&"--no-vsync".to_owned()));
+        assert!(hw_args.contains(&"--no-frame-pacing".to_owned()));
         assert!(hw_args.contains(&"1392".to_owned()));
         assert!(hw_args.contains(&"hardware".to_owned()));
 
@@ -2310,6 +2315,7 @@ size=0
                 split_minutes: 0,
                 spool_dir: spool_dir.clone(),
                 host_label: "NAS-E2E-PC1".to_owned(),
+                wifi_zero_lag_spool: false,
             },
             Arc::new(|_| {}),
         )
@@ -2341,14 +2347,14 @@ size=0
         .expect("ReceiverSession should start");
 
         let mut captured_live = false;
-        for _ in 0..240 {
+        for _ in 0..300 {
             let rst = recorder.status();
             let nst = nas_srv.stats();
             if rst.recording && rst.video_frames >= 90 && nst.bytes_received >= 100_000 {
                 captured_live = true;
                 break;
             }
-            thread::sleep(Duration::from_millis(120));
+            thread::sleep(Duration::from_millis(150));
         }
         assert!(
             captured_live,
@@ -2504,6 +2510,7 @@ size=0
                 split_minutes: 0,
                 spool_dir,
                 host_label: "REAL-NAS-PC1".to_owned(),
+                wifi_zero_lag_spool: false,
             },
             Arc::new(|_| {}),
         )
@@ -2536,14 +2543,14 @@ size=0
 
         let mut active_file = String::new();
         let mut captured_live = false;
-        for _ in 0..240 {
+        for _ in 0..300 {
             let rst = recorder.status();
             if rst.recording && rst.video_frames >= 90 && rst.bytes_written >= 100_000 {
                 active_file = rst.active_file.clone();
                 captured_live = true;
                 break;
             }
-            thread::sleep(Duration::from_millis(120));
+            thread::sleep(Duration::from_millis(150));
         }
         assert!(captured_live, "Expected >= 90 live frames sent to 192.168.1.200 NAS: {:?}", recorder.status());
         assert!(!recorder.status().using_spool_failover);

@@ -61,7 +61,7 @@ fn default_fps() -> u32 {
 }
 
 fn default_bitrate_mbps() -> u32 {
-    120
+    100
 }
 
 fn default_video_codec() -> String {
@@ -131,6 +131,8 @@ struct AppSettings {
     transport_mode: transport::TransportMode,
     #[serde(default = "default_true")]
     auto_record_fhd: bool,
+    #[serde(default = "default_true")]
+    wifi_zero_lag_spool: bool,
     #[serde(default)]
     record_use_lan_nas: bool,
     #[serde(default = "default_record_path")]
@@ -280,9 +282,14 @@ fn local_computer_name() -> String {
         .unwrap_or_else(|| "LANStream-PC".to_owned())
 }
 
+fn is_wifi_only_nics(nics: &[LanInterface]) -> bool {
+    !nics.is_empty() && nics.iter().all(|n| n.kind == win_native::NicKind::Wifi)
+}
+
 fn load_or_default_settings(caps: &SystemSnapshot, mode_override: Option<TabMode>) -> AppSettings {
     let path = get_app_data_dir().join("settings.json");
     let has_wired = caps.nics.iter().any(|n| n.kind != win_native::NicKind::Wifi);
+    let wifi_only = is_wifi_only_nics(&caps.nics);
     let default_host_id = format!("ls-{}-{:x}", std::process::id(), now_epoch_ms());
 
     let mut cfg = AppSettings {
@@ -295,7 +302,7 @@ fn load_or_default_settings(caps: &SystemSnapshot, mode_override: Option<TabMode
         output_name: String::new(),
         resolution: default_resolution(),
         fps: default_fps(),
-        bitrate_mbps: if has_wired { 150 } else { 120 },
+        bitrate_mbps: if has_wired { 150 } else { 100 },
         video_codec: default_video_codec(),
         gpu_hardware_decode: false,
         audio_device: default_audio_device(),
@@ -304,6 +311,7 @@ fn load_or_default_settings(caps: &SystemSnapshot, mode_override: Option<TabMode
         virtual_capture_card: true,
         transport_mode: transport::TransportMode::default(),
         auto_record_fhd: true,
+        wifi_zero_lag_spool: wifi_only,
         record_use_lan_nas: false,
         record_path: default_record_path(),
         record_smb_user: String::new(),
@@ -320,6 +328,9 @@ fn load_or_default_settings(caps: &SystemSnapshot, mode_override: Option<TabMode
             if !raw.contains("virtual_capture_card") {
                 cfg.virtual_capture_card = true;
                 cfg.audio_device = default_audio_device();
+            }
+            if !raw.contains("wifi_zero_lag_spool") {
+                cfg.wifi_zero_lag_spool = wifi_only;
             }
             if cfg.host_id.trim().is_empty() {
                 cfg.host_id = default_host_id;
@@ -696,6 +707,10 @@ impl LanStreamApp {
                 self.discovered_nas = sc.nodes();
             }
         }
+    }
+
+    fn is_wifi_only_receiver(&self) -> bool {
+        is_wifi_only_nics(&self.caps.nics)
     }
 
     fn selected_host(&self) -> Option<DiscoveredHost> {
@@ -1101,6 +1116,7 @@ impl LanStreamApp {
             split_minutes: 0,
             spool_dir,
             host_label,
+            wifi_zero_lag_spool: self.settings.wifi_zero_lag_spool,
         };
         let tx = self.tx.clone();
         match recorder::RecorderSession::start(
@@ -2097,6 +2113,7 @@ impl LanStreamApp {
         ui.columns(2, |cols| {
             pane_frame().show(&mut cols[0], |ui| {
                 ui.set_min_width(ui.available_width());
+                ui.set_max_width(ui.available_width());
                 ui.label(RichText::new("Thiết lập Thu").color(FG).strong().size(12.5));
                 ui.add_space(6.0);
 
@@ -2131,15 +2148,15 @@ impl LanStreamApp {
 
                         c[1].label(RichText::new("Băng thông (10-500 Mbps)").color(FG_DIM).size(11.5));
                         const BITRATE_PRESETS: [(u32, &str); 9] = [
-                            (35, "35 Mbps (Wi-Fi Tiêu chuẩn)"),
-                            (50, "50 Mbps (Ổn định)"),
-                            (80, "80 Mbps (Wi-Fi 6E)"),
-                            (120, "120 Mbps (Wi-Fi / LAN)"),
-                            (150, "150 Mbps (Ultra)"),
-                            (200, "200 Mbps (Siêu nét)"),
-                            (300, "300 Mbps (Extreme)"),
-                            (400, "400 Mbps (Super)"),
-                            (500, "500 Mbps (Max Không giới hạn)"),
+                            (35, "35 Mbps (Wi-Fi Nhẹ)"),
+                            (60, "60 Mbps (Ổn định)"),
+                            (100, "100 Mbps (Siêu mượt 0 trễ)"),
+                            (120, "120 Mbps (Wi-Fi 6E / LAN)"),
+                            (150, "150 Mbps (LAN Cao)"),
+                            (200, "200 Mbps (LAN Siêu nét)"),
+                            (300, "300 Mbps (LAN Extreme)"),
+                            (400, "400 Mbps (LAN Super)"),
+                            (500, "500 Mbps (LAN Max)"),
                         ];
                         let br_label = BITRATE_PRESETS
                             .iter()
@@ -2175,6 +2192,37 @@ impl LanStreamApp {
                             }
                         });
                     });
+
+                    if self.is_wifi_only_receiver() && self.settings.bitrate_mbps > 150 {
+                        ui.add_space(5.0);
+                        Frame::none()
+                            .fill(WELL)
+                            .stroke(Stroke::new(1.0_f32, AMBER))
+                            .rounding(Rounding::same(RADIUS_CTRL))
+                            .inner_margin(Margin::symmetric(8.0, 4.0))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.set_max_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(
+                                                "Wi-Fi bán song công: >150M dễ nghẽn Router. Khuyên 80-120M.",
+                                            )
+                                            .color(AMBER)
+                                            .size(10.5),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if compact_button(ui, "Đặt 100M", false, !locked).clicked() {
+                                            self.settings.bitrate_mbps = 100;
+                                            save_settings(&self.settings);
+                                        }
+                                    });
+                                });
+                            });
+                    }
 
                     ui.add_space(6.0);
                     ui.columns(2, |c| {
@@ -2346,6 +2394,7 @@ impl LanStreamApp {
 
             pane_frame().show(&mut cols[1], |ui| {
                 ui.set_min_width(ui.available_width());
+                ui.set_max_width(ui.available_width());
                 ui.label(
                     RichText::new("Gắn vào OBS / TikTok LIVE")
                         .color(FG)
@@ -2410,6 +2459,7 @@ impl LanStreamApp {
         ui.add_space(8.0);
         pane_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
+            ui.set_max_width(ui.available_width());
             let rec_active = self.recorder_session.is_some();
             let rec_status = self
                 .recorder_session
@@ -2422,7 +2472,7 @@ impl LanStreamApp {
                     .checkbox(
                         &mut self.settings.auto_record_fhd,
                         RichText::new(
-                            "Tự động lưu FHD ngay khi bắt đầu thu (Không giới hạn, tự chốt file khi Máy 1 ngắt)",
+                            "Tự động lưu FHD khi bắt đầu thu (Tự chốt MP4 khi Máy 1 ngắt)",
                         )
                         .color(FG)
                         .strong()
@@ -2442,6 +2492,16 @@ impl LanStreamApp {
                         && compact_button(ui, "Ghi Ngay", true, true).clicked()
                     {
                         self.start_recorder();
+                    }
+
+                    if let Some(ref rec) = self.recorder_session {
+                        if rec_status.pending_spool_files > 0
+                            && compact_button(ui, "Đồng bộ NAS", false, true)
+                                .on_hover_text("Đẩy ngay các đoạn đã hoàn thành trong Spool sang NAS")
+                                .clicked()
+                        {
+                            rec.trigger_spool_sync();
+                        }
                     }
 
                     if let Some(folder) = self.resolve_explorer_folder() {
@@ -2615,17 +2675,50 @@ impl LanStreamApp {
                         }
                     });
                 }
+
+                let is_net_dest = self.settings.record_use_lan_nas
+                    || self.settings.record_path.trim().starts_with(r"\\");
+                if is_net_dest {
+                    ui.add_space(5.0);
+                    if ui
+                        .checkbox(
+                            &mut self.settings.wifi_zero_lag_spool,
+                            RichText::new(
+                                "Chống trễ Wi-Fi: Đệm SSD Máy 2 (0% tải mạng khi Live, tự đẩy sang NAS khi ngắt)",
+                            )
+                            .color(FG_DIM)
+                            .size(11.0),
+                        )
+                        .changed()
+                    {
+                        save_settings(&self.settings);
+                    }
+                }
             });
 
             ui.add_space(5.0);
             well_frame().show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
+                ui.set_max_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let (rec_led, status_str) = if !rec_active {
                         (
                             FG_MUTE,
                             "Sẵn sàng tự động ghi MP4 chuẩn gốc (0% nén lại) khi thu từ Máy 1."
                                 .to_owned(),
+                        )
+                    } else if rec_status.recording && rec_status.using_wifi_zero_lag_spool {
+                        (
+                            OK,
+                            format!(
+                                "ĐANG GHI (ĐỆM SSD 0MS -> NAS) | {}x{} {} | {} | {} | {}",
+                                rec_status.width,
+                                rec_status.height,
+                                rec_status.codec_label,
+                                rec_status.active_file,
+                                format_bytes_human(rec_status.bytes_written),
+                                format_duration_hms(rec_status.elapsed_secs),
+                            ),
                         )
                     } else if rec_status.using_spool_failover {
                         (
@@ -2662,7 +2755,7 @@ impl LanStreamApp {
                     };
                     draw_led(ui, rec_led);
                     ui.label(
-                        RichText::new(truncate_text(&status_str, 94))
+                        RichText::new(truncate_text(&status_str, 88))
                             .color(if rec_active { FG } else { FG_DIM })
                             .monospace()
                             .size(11.0),
