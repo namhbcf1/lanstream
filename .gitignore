@@ -1,0 +1,7 @@
+/target/
+/dist/
+/vendor/
+*.log
+*.tmp
+*.part
+Thumbs.db

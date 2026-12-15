@@ -1,0 +1,117 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Fetch vendor binaries
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: pwsh -File scripts/fetch-vendor.ps1
+
+      - name: Run tests
+        shell: pwsh
+        run: cargo test
+
+      - name: Build release binary
+        shell: pwsh
+        run: cargo build --release
+
+      - name: Build NSIS installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ("${{ github.ref }}" -like "refs/tags/v*") {
+            $version = "${{ github.ref_name }}" -replace '^v', ''
+          } else {
+            $cargoToml = Get-Content -Raw "Cargo.toml"
+            if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+              $version = $Matches[1]
+            } else {
+              throw "Unable to resolve version from Cargo.toml"
+            }
+          }
+
+          "APP_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+
+          $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          if (-not (Test-Path -LiteralPath $makensis)) {
+            choco install nsis -y
+          }
+          if (-not (Test-Path -LiteralPath $makensis)) {
+            $cmd = Get-Command makensis -ErrorAction SilentlyContinue
+            if ($cmd) {
+              $makensis = $cmd.Source
+            } else {
+              throw "makensis.exe not found"
+            }
+          }
+
+          & $makensis "/DAPP_VERSION=$version" "installer.nsi"
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: Generate latest.json manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:APP_VERSION
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            throw "APP_VERSION is missing"
+          }
+
+          $setupPath = Join-Path (Get-Location) "dist\LANStream-Setup-$version.exe"
+          if (-not (Test-Path -LiteralPath $setupPath)) {
+            throw "Installer missing: $setupPath"
+          }
+
+          $size = [int64](Get-Item -LiteralPath $setupPath).Length
+          $sha256 = (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $manifest = [ordered]@{
+            version = $version
+            tag     = "v$version"
+            url     = "https://github.com/namhbcf1/lanstream/releases/download/v$version/LANStream-Setup-$version.exe"
+            sha256  = $sha256
+            size    = $size
+            notes   = "LANStream v$version - Zero-Auth Dual-PC 420Hz LAN Screen & Audio Bridge"
+          } | ConvertTo-Json -Compress
+
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          $manifestPath = Join-Path (Get-Location) "dist\latest.json"
+          [System.IO.File]::WriteAllText($manifestPath, $manifest, $utf8NoBom)
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lanstream-dist
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          overwrite_files: true
+          files: |
+            dist/LANStream-Setup-*.exe
+            dist/latest.json
