@@ -20,7 +20,13 @@ use crate::fmp4::{
 use crate::win_native::{connect_smb_share_if_needed, list_lan_interfaces, query_disk_space};
 
 const FAT32_MAX_SEGMENT_BYTES: u64 = 3_800_000_000;
-const WRITER_CHANNEL_DEPTH: usize = 64;
+const WRITER_CHANNEL_DEPTH: usize = 96;
+const FMP4_TARGET_FRAG_DUR_90K: u64 = 22_500;
+const FMP4_KEYFRAME_EARLY_DUR_90K: u64 = 13_500;
+const FMP4_MAX_FRAG_FRAMES: usize = 24;
+const NAS_TCP_CHUNK_BYTES: usize = 32 * 1024;
+const NAS_TCP_FLUSH_BYTES: usize = 64 * 1024;
+const NAS_TCP_PACE_BYTES: usize = 512 * 1024;
 
 #[repr(C)]
 #[derive(Default)]
@@ -734,6 +740,7 @@ fn open_primary_sink(
             let addr = SocketAddr::from((ip, port));
             let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(1200))
                 .map_err(|e| format!("Kho NAS {ip}:{port} không phản hồi: {e}"))?;
+            let _ = stream.set_nodelay(true);
             let _ = stream.set_read_timeout(Some(Duration::from_millis(2500)));
             let _ = stream.set_write_timeout(Some(Duration::from_millis(3000)));
             let cmd = format!("LSNAS1 {file_name}\n");
@@ -746,7 +753,7 @@ fn open_primary_sink(
                 return Err(format!("Kho NAS từ chối nhận tệp: {reply}"));
             }
             Ok(ActiveSink::NasTcp {
-                stream: BufWriter::with_capacity(256 * 1024, stream),
+                stream: BufWriter::with_capacity(NAS_TCP_FLUSH_BYTES, stream),
             })
         }
     }
@@ -765,16 +772,78 @@ fn open_spool_sink(spool_dir: &Path, file_name: &str) -> Result<ActiveSink, Stri
     })
 }
 
+fn write_chunked_nas_tcp(
+    stream: &mut BufWriter<TcpStream>,
+    data: &[u8],
+    pace_every_bytes: usize,
+    sleep_ms: u64,
+) -> std::io::Result<()> {
+    let mut since_flush = 0usize;
+    let mut since_pause = 0usize;
+    for chunk in data.chunks(NAS_TCP_CHUNK_BYTES) {
+        stream.write_all(chunk)?;
+        since_flush += chunk.len();
+        since_pause += chunk.len();
+        if since_flush >= NAS_TCP_FLUSH_BYTES {
+            stream.flush()?;
+            since_flush = 0;
+        }
+        if data.len() > pace_every_bytes && since_pause >= pace_every_bytes {
+            thread::sleep(Duration::from_millis(sleep_ms));
+            since_pause = 0;
+        }
+    }
+    Ok(())
+}
+
+fn stream_file_to_nas_tcp(
+    src: &mut File,
+    stream: &mut BufWriter<TcpStream>,
+    gentle_background_pace: bool,
+) -> bool {
+    let mut buf = [0u8; NAS_TCP_CHUNK_BYTES];
+    let (pace_bytes, pause_ms) = if gentle_background_pace {
+        (256 * 1024usize, 16u64) // ~16 MB/s (128 Mbps) so live Wi-Fi UDP never spikes
+    } else {
+        (NAS_TCP_PACE_BYTES, 1u64)
+    };
+    let mut since_flush = 0usize;
+    let mut since_pause = 0usize;
+    loop {
+        match src.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if stream.write_all(&buf[..n]).is_err() {
+                    return false;
+                }
+                since_flush += n;
+                since_pause += n;
+                if since_flush >= NAS_TCP_FLUSH_BYTES {
+                    if stream.flush().is_err() {
+                        return false;
+                    }
+                    since_flush = 0;
+                }
+                if since_pause >= pace_bytes {
+                    thread::sleep(Duration::from_millis(pause_ms));
+                    since_pause = 0;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    stream.flush().is_ok()
+}
+
 fn write_bytes_to_sink(sink: &mut ActiveSink, data: &[u8]) -> Result<(), String> {
     match sink {
-        ActiveSink::File { writer, .. } => {
-            writer
-                .write_all(data)
-                .map_err(|e| format!("Lỗi ghi tệp MP4: {e}"))
-        }
-        ActiveSink::NasTcp { stream } => stream
+        ActiveSink::File { writer, .. } => writer
             .write_all(data)
-            .map_err(|e| format!("Lỗi gửi dữ liệu tới Kho NAS: {e}")),
+            .map_err(|e| format!("Lỗi ghi tệp MP4: {e}")),
+        ActiveSink::NasTcp { stream } => {
+            write_chunked_nas_tcp(stream, data, NAS_TCP_PACE_BYTES, 1)
+                .map_err(|e| format!("Lỗi gửi dữ liệu tới Kho NAS: {e}"))
+        }
     }
 }
 
@@ -885,7 +954,7 @@ fn flush_spool_dir(
                 };
                 let ok = match sink {
                     ActiveSink::NasTcp { ref mut stream } => {
-                        std::io::copy(&mut src, stream).is_ok() && stream.flush().is_ok()
+                        stream_file_to_nas_tcp(&mut src, stream, active_spool.is_some())
                     }
                     _ => false,
                 };
@@ -1023,7 +1092,7 @@ fn run_writer_thread(
                     match write_bytes_to_sink(s, &frag) {
                         Ok(()) => {
                             write_ok = true;
-                            if last_flush.elapsed() >= Duration::from_secs(2) {
+                            if last_flush.elapsed() >= Duration::from_millis(400) {
                                 match s {
                                     ActiveSink::File { writer, .. } => {
                                         let _ = writer.flush();
@@ -1480,9 +1549,9 @@ fn run_mux_thread(
                         }
                     }
 
-                    if seg.frag_dur_90k >= 90_000
-                        || (seg.frag_dur_90k >= 45_000 && au.is_keyframe)
-                        || seg.frag_video.len() >= 90
+                    if seg.frag_dur_90k >= FMP4_TARGET_FRAG_DUR_90K
+                        || (seg.frag_dur_90k >= FMP4_KEYFRAME_EARLY_DUR_90K && au.is_keyframe)
+                        || seg.frag_video.len() >= FMP4_MAX_FRAG_FRAMES
                     {
                         flush_active_fragment(seg, &tx);
                     }
@@ -1639,7 +1708,9 @@ fn run_mux_thread(
                 cached_vps = None;
                 cached_sps = None;
                 cached_pps = None;
-            } else if seg.frag_dur_90k >= 90_000 && seg.last_packet_rx.elapsed() >= Duration::from_millis(500) {
+            } else if seg.frag_dur_90k >= FMP4_TARGET_FRAG_DUR_90K
+                && seg.last_packet_rx.elapsed() >= Duration::from_millis(350)
+            {
                 flush_active_fragment(seg, &tx);
             }
         } else if !stream_active && !pending.is_empty() {
@@ -1876,6 +1947,74 @@ mod tests {
         assert!(keep_personal.exists(), "Unrelated user MP4 must never be deleted");
         assert!(keep_txt.exists(), "Unrelated text file must never be deleted");
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn chunked_nas_tcp_streaming_preserves_exact_fmp4_payload_at_500mbps_headroom() {
+        let base = std::env::temp_dir().join(format!("lanstream_chunked_nas_{}", now_epoch_ms()));
+        let vault_dir = base.join("vault");
+        let _ = fs::remove_dir_all(&base);
+
+        let srv = NasVaultServer::start(
+            vault_dir.clone(),
+            "nas-chunk-id".to_owned(),
+            "CHUNK-NAS".to_owned(),
+            0,
+            0,
+            0,
+            Arc::new(|_| {}),
+        )
+        .expect("NasVaultServer should bind ephemeral ports");
+
+        let cfg = Fmp4TrackConfig {
+            codec: BitstreamCodec::H264,
+            width: 1920,
+            height: 1080,
+            vps: Vec::new(),
+            sps: vec![0x67, 0x64, 0x00, 0x2A, 0xAC, 0xD9, 0x40, 0x78, 0x02, 0x27, 0xE5],
+            pps: vec![0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0],
+            audio_specific_config: [0x11, 0x90],
+        };
+        let init = build_fmp4_init_segment(&cfg);
+        let big_idr = vec![0x5Au8; 1_750_000];
+        let frag = build_fmp4_fragment(
+            1,
+            0,
+            &[VideoSample {
+                avcc_payload: big_idr,
+                duration_90k: 1500,
+                is_keyframe: true,
+            }],
+            0,
+            &[],
+        );
+
+        let target = RecordTarget::LanStreamNas {
+            endpoint: format!("127.0.0.1:{}", srv.tcp_port),
+        };
+        let mut sink =
+            open_primary_sink(&target, "LANStream_Chunk_Test.mp4", 0).expect("open chunk sink ok");
+        write_bytes_to_sink(&mut sink, &init).expect("write init ok");
+        write_bytes_to_sink(&mut sink, &frag).expect("write multi-chunk 1.75MB frag ok");
+        close_sink(sink);
+
+        let dest = vault_dir.join("LANStream_Chunk_Test.mp4");
+        let expected_len = init.len() + frag.len();
+        for _ in 0..30 {
+            if fs::metadata(&dest).map(|m| m.len() as usize).unwrap_or(0) == expected_len {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        let actual = fs::read(&dest).expect("saved MP4 must exist on NAS");
+        let mut expected = init;
+        expected.extend_from_slice(&frag);
+        assert_eq!(actual.len(), expected.len());
+        assert_eq!(actual, expected);
+
+        srv.stop();
         let _ = fs::remove_dir_all(&base);
     }
 }

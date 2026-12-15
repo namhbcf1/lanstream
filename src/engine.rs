@@ -185,7 +185,8 @@ pub fn build_sunshine_config(opts: &SunshineConfigOpts) -> String {
         "lan_encryption_mode = 0".to_owned(),
         "wan_encryption_mode = 0".to_owned(),
         format!("capture = {capture}"),
-        "fec_percentage = 15".to_owned(),
+        "fec_percentage = 20".to_owned(),
+        "min_threads = 4".to_owned(),
     ];
 
     if opts.view_only {
@@ -201,6 +202,8 @@ pub fn build_sunshine_config(opts: &SunshineConfigOpts) -> String {
         lines.push("nvenc_twopass = disabled".to_owned());
         lines.push("nvenc_spatial_aq = disabled".to_owned());
         lines.push("nvenc_realtime_hags = enabled".to_owned());
+        lines.push("nvenc_latency_over_power = enabled".to_owned());
+        lines.push("nvenc_h264_cavlc = enabled".to_owned());
     } else if !encoder.is_empty() {
         lines.push(format!("encoder = {encoder}"));
     }
@@ -565,6 +568,12 @@ pub fn build_moonlight_stream_args(
     } else {
         "hardware"
     };
+    let codec_arg = match video_codec.trim().to_ascii_uppercase().as_str() {
+        "HEVC" | "H265" | "H.265" => "HEVC",
+        "AV1" => "AV1",
+        "AUTO" => "auto",
+        _ => "H.264",
+    };
     vec![
         "stream".to_owned(),
         host_target.to_owned(),
@@ -582,7 +591,7 @@ pub fn build_moonlight_stream_args(
         "--video-decoder".to_owned(),
         decoder.to_owned(),
         "--video-codec".to_owned(),
-        video_codec.to_owned(),
+        codec_arg.to_owned(),
         "--audio-on-host".to_owned(),
         "--no-mute-on-focus-loss".to_owned(),
         "--capture-system-keys".to_owned(),
@@ -791,6 +800,14 @@ fn auto_pair_if_needed(
         thread::sleep(Duration::from_millis(delay));
         match post_auto_pair(host_ip, pair_port, &pin, client_name) {
             Ok(()) => {
+                // Let `Moonlight.exe pair` finish saving `srvcert` into `Moonlight.ini` and exit
+                // cleanly before spawning `Moonlight.exe list`, preventing QSettings write races.
+                for _ in 0..25 {
+                    if let Ok(Some(_)) = pair_child.try_wait() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
                 for _ in 0..6 {
                     thread::sleep(Duration::from_millis(450));
                     if list_moonlight_apps(moonlight_exe, host_target).is_ok() {
@@ -834,6 +851,7 @@ pub struct ReceiverLaunchOpts {
     pub audio_device: String,
     pub available_audio: Vec<String>,
     pub virtual_capture_card: bool,
+    pub force_software_decoder: bool,
     pub prevent_minimize_freeze: bool,
     pub auto_reconnect: bool,
 }
@@ -884,6 +902,7 @@ impl ReceiverSession {
         let supervisor = thread::spawn(move || {
             let mut active_host = opts.host.clone();
             let mut active_audio = initial_audio;
+            let mut use_sw_decode = opts.force_software_decoder;
 
             loop {
                 if sup_stop.load(Ordering::Relaxed) {
@@ -910,7 +929,7 @@ impl ReceiverSession {
                     opts.bitrate_kbps,
                     &opts.display_mode,
                     &opts.video_codec,
-                    opts.virtual_capture_card,
+                    use_sw_decode,
                 );
 
                 let bin_dir = moonlight_exe.parent().unwrap_or_else(|| Path::new("."));
@@ -923,8 +942,12 @@ impl ReceiverSession {
                 );
                 cmd.env("LANSTREAM_VCAM_FPS", opts.fps.to_string());
                 if opts.virtual_capture_card {
-                    cmd.env("SDL_RENDER_DRIVER", "software");
                     cmd.env("QT_QUICK_BACKEND", "software");
+                    if use_sw_decode {
+                        cmd.env("SDL_RENDER_DRIVER", "software");
+                    } else {
+                        cmd.env_remove("SDL_RENDER_DRIVER");
+                    }
                 } else {
                     cmd.env_remove("SDL_RENDER_DRIVER");
                     cmd.env_remove("QT_QUICK_BACKEND");
@@ -945,10 +968,20 @@ impl ReceiverSession {
                 } else {
                     RECEIVER_FEED_TITLE
                 };
+                let dec_log = if use_sw_decode { "CPU Đa luồng" } else { "GPU D3D11VA" };
                 on_log(format!(
-                    "Bật {mode_log} ({}x{} @ {} FPS | {}) -> Âm thanh: {active_audio}",
-                    opts.width, opts.height, opts.fps, opts.video_codec
+                    "Bật {mode_log} ({}x{} @ {} FPS | {} Mbps | {} | {dec_log}) -> Âm thanh: {active_audio}",
+                    opts.width,
+                    opts.height,
+                    opts.fps,
+                    opts.bitrate_kbps / 1000,
+                    opts.video_codec
                 ));
+
+                let diag_path = lanstream_shm::diag_events_file_path();
+                let diag_offset_before = fs::metadata(&diag_path).map(|m| m.len()).unwrap_or(0);
+                let spawn_started = Instant::now();
+                let mut exited_early = false;
 
                 match cmd.spawn() {
                     Ok(mut child) => {
@@ -983,21 +1016,24 @@ impl ReceiverSession {
                             "INFO",
                             "ReceiverStarted",
                             &format!(
-                                "Moonlight receiver PID {} started ({}x{} @ {} FPS decoder={})",
+                                "Moonlight receiver PID {} started ({}x{} @ {} FPS bitrate_kbps={} codec={} decoder={})",
                                 pid,
                                 opts.width,
                                 opts.height,
                                 opts.fps,
-                                if opts.virtual_capture_card { "software" } else { "hardware" }
+                                opts.bitrate_kbps,
+                                opts.video_codec,
+                                if use_sw_decode { "software" } else { "hardware" }
                             ),
                             &format!(
-                                "{{\"pid\":{},\"host\":\"{}\",\"vcam\":{},\"width\":{},\"height\":{},\"fps\":{}}}",
+                                "{{\"pid\":{},\"host\":\"{}\",\"vcam\":{},\"width\":{},\"height\":{},\"fps\":{},\"bitrate_kbps\":{}}}",
                                 pid,
                                 lanstream_shm::json_escape_str(&active_host.ip),
                                 opts.virtual_capture_card,
                                 opts.width,
                                 opts.height,
-                                opts.fps
+                                opts.fps,
+                                opts.bitrate_kbps
                             ),
                         );
 
@@ -1008,6 +1044,7 @@ impl ReceiverSession {
                                 break;
                             }
                             if let Ok(Some(_)) = child.try_wait() {
+                                exited_early = true;
                                 break;
                             }
                             thread::sleep(Duration::from_millis(250));
@@ -1022,6 +1059,25 @@ impl ReceiverSession {
                     }
                     Err(e) => {
                         on_log(format!("Lỗi mở cửa sổ thu hình: {e}"));
+                    }
+                }
+
+                if !sup_stop.load(Ordering::Relaxed) && !use_sw_decode && exited_early {
+                    let diag_tail = fs::read(&diag_path)
+                        .ok()
+                        .and_then(|bytes| {
+                            let start = (diag_offset_before as usize).min(bytes.len());
+                            String::from_utf8(bytes[start..].to_vec()).ok()
+                        })
+                        .unwrap_or_default();
+                    if spawn_started.elapsed() < Duration::from_secs(6)
+                        || diag_tail.contains("TapHwFrameTransferFailed")
+                    {
+                        use_sw_decode = true;
+                        on_log(
+                            "GPU giải mã gặp giới hạn đọc khung hình; tự động chuyển về giải mã CPU đa luồng."
+                                .to_owned(),
+                        );
                     }
                 }
 
@@ -1133,10 +1189,14 @@ mod tests {
 
         assert!(win10_nv.contains("capture = ddx\n"));
         assert!(win10_nv.contains("encoder = nvenc\n"));
+        assert!(win10_nv.contains("fec_percentage = 20\n"));
+        assert!(win10_nv.contains("min_threads = 4\n"));
         assert!(win10_nv.contains("nvenc_preset = 1\n"));
         assert!(win10_nv.contains("nvenc_twopass = disabled\n"));
         assert!(win10_nv.contains("nvenc_spatial_aq = disabled\n"));
         assert!(win10_nv.contains("nvenc_realtime_hags = enabled\n"));
+        assert!(win10_nv.contains("nvenc_latency_over_power = enabled\n"));
+        assert!(win10_nv.contains("nvenc_h264_cavlc = enabled\n"));
         assert!(win10_nv.contains("dd_configuration_option = disabled\n"));
         assert!(win10_nv.contains("dd_refresh_rate_option = disabled\n"));
         assert!(win10_nv.contains("lan_encryption_mode = 0\n"));
@@ -1990,6 +2050,7 @@ size=0
                     audio_device: "vcam".to_owned(),
                     available_audio: vec![],
                     virtual_capture_card: true,
+                    force_software_decoder: true,
                     prevent_minimize_freeze: true,
                     auto_reconnect: false,
                 },
@@ -2062,6 +2123,10 @@ size=0
 
             let diag_log = std::fs::read_to_string(lanstream_shm::diag_events_file_path()).unwrap_or_default();
             assert!(diag_log.contains("\"VCamFirstFrame\""), "diag_events.jsonl must record VCamFirstFrame");
+            assert!(
+                diag_log.contains("\"TapUdpRcvBufUpgraded\""),
+                "diag_events.jsonl must record TapUdpRcvBufUpgraded (16 MiB SO_RCVBUF)"
+            );
 
             rec.stop();
             assert!(!reader.peek_telemetry().active, "ReceiverSession::stop must mark SHM idle");
@@ -2265,6 +2330,7 @@ size=0
                 audio_device: "vcam".to_owned(),
                 available_audio: vec![],
                 virtual_capture_card: true,
+                force_software_decoder: true,
                 prevent_minimize_freeze: true,
                 auto_reconnect: false,
             },
@@ -2458,6 +2524,7 @@ size=0
                 audio_device: "vcam".to_owned(),
                 available_audio: vec![],
                 virtual_capture_card: true,
+                force_software_decoder: true,
                 prevent_minimize_freeze: true,
                 auto_reconnect: false,
             },
@@ -2529,6 +2596,33 @@ size=0
             range_resp.starts_with("HTTP/1.1 206 Partial Content"),
             "Expected HTTP 206 Range reply for {active_file}, got {}",
             range_resp.lines().next().unwrap_or("")
+        );
+
+        let lite_req = format!(
+            "GET /live-lite/{active_file}?start=0 HTTP/1.1\r\nHost: 192.168.1.200:48199\r\nConnection: close\r\n\r\n"
+        );
+        let mut lite_sock = TcpStream::connect("192.168.1.200:48199").expect("connect :48199 lite ok");
+        let _ = lite_sock.set_read_timeout(Some(Duration::from_secs(6)));
+        lite_sock.write_all(lite_req.as_bytes()).unwrap();
+        let mut lite_head = Vec::new();
+        let mut tmp = [0u8; 4096];
+        while lite_head.len() < 8192 {
+            match std::io::Read::read(&mut lite_sock, &mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    lite_head.extend_from_slice(&tmp[..n]);
+                    if lite_head.windows(4).any(|w| w == b"ftyp") {
+                        break;
+                    }
+                }
+            }
+        }
+        drop(lite_sock);
+        assert!(
+            lite_head.starts_with(b"HTTP/1.1 200")
+                && lite_head.windows(4).any(|w| w == b"ftyp"),
+            "Expected HTTP 200 fMP4 from /live-lite/{active_file}, got head len={}",
+            lite_head.len()
         );
 
         let del_req = format!(

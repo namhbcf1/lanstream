@@ -4,7 +4,7 @@ SetCompressor /SOLID lzma
 !include "MUI2.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "1.3.1"
+  !define APP_VERSION "1.4.0"
 !endif
 
 Name "LANStream v${APP_VERSION}"
@@ -36,14 +36,14 @@ Section "LANStream" SecMain
 
   ; Hot-upgrade safe rotation for DirectShow DLL in case OBS or TikTok has previous versions loaded
   Delete "$INSTDIR\lanstream_vcam64.dll.old3"
-  Delete "$INSTDIR\lanstream_vcam64.dll.old2"
-  Delete "$INSTDIR\lanstream_vcam64.dll.old"
   IfFileExists "$INSTDIR\lanstream_vcam64.dll.old2" 0 +2
     Rename "$INSTDIR\lanstream_vcam64.dll.old2" "$INSTDIR\lanstream_vcam64.dll.old3"
   IfFileExists "$INSTDIR\lanstream_vcam64.dll.old" 0 +2
     Rename "$INSTDIR\lanstream_vcam64.dll.old" "$INSTDIR\lanstream_vcam64.dll.old2"
   IfFileExists "$INSTDIR\lanstream_vcam64.dll" 0 +2
     Rename "$INSTDIR\lanstream_vcam64.dll" "$INSTDIR\lanstream_vcam64.dll.old"
+  Delete "$INSTDIR\lanstream_vcam64.dll.old3"
+  Delete "$INSTDIR\lanstream_vcam64.dll.old2"
   File "target\release\lanstream_vcam64.dll"
   File "target\release\lanstream_tap.dll"
 

@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""LANStream Linux NAS Receiver Daemon and Anti-AI FHD Replay Web Portal.
+"""LANStream Linux NAS Receiver Daemon, DDR RAM Cache, and QuickSync Replay Portal.
 
 Protocols:
 - UDP discovery (default 48198): answers `lanstream-v1` `NAS_DISCOVER` with `NAS_HERE`.
-- TCP ingest (default 48197): handles `PING` and `LSNAS1 <filename>` crash-proof fMP4 streaming.
-- HTTP replay portal (default 48199): serves Graphite Anti-AI Web UI, `/api/files`, HTTP Range `/media/<name>`, and `/api/files/<name>` DELETE.
+- TCP ingest (default 48197): handles `PING` and `LSNAS1 <filename>` with a 64 MB in-RAM async
+  write-behind queue + sequential NVMe flusher so up to 500 Mbps Wi-Fi/LAN streams never stall.
+- HTTP replay portal (default 48199): serves Graphite Anti-AI Web UI, `/api/files`, RAM-cached
+  Intel N150 QuickSync 6 Mbps proxies (`/preview/<name>`), real-time QuickSync VAAPI streams
+  (`/live-lite/<name>`), HTTP Range `/media/<name>`, and `/api/files/<name>` DELETE.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import datetime as dt
 import html
 import json
@@ -20,6 +24,7 @@ import shutil
 import signal
 import socket
 import socketserver
+import subprocess
 import sys
 import threading
 import time
@@ -30,7 +35,14 @@ from pathlib import Path
 from typing import Any
 
 DISCOVERY_PROTO = "lanstream-v1"
+VAAPI_DEVICE = "/dev/dri/renderD128"
 SAFE_NAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+INGEST_RECV_BYTES = 262_144
+INGEST_RAM_MAX_BYTES = 64 * 1024 * 1024
+INGEST_FLUSH_BYTES = 2 * 1024 * 1024
+DEFAULT_RAM_CACHE_MB = 1500
+RAM_HOT_MAX_SINGLE_BYTES = 512 * 1024 * 1024
 
 
 def now_epoch_ms() -> int:
@@ -94,6 +106,22 @@ def query_disk_space(vault_dir: Path) -> tuple[int, int]:
         return 0, 0
 
 
+def read_tcp_congestion_control() -> str:
+    try:
+        return Path("/proc/sys/net/ipv4/tcp_congestion_control").read_text(encoding="utf-8").strip()
+    except OSError:
+        return "cubic"
+
+
+def has_vaapi_transcode() -> bool:
+    return shutil.which("ffmpeg") is not None and os.path.exists(VAAPI_DEVICE)
+
+
+def preview_filename_for(master_name: str) -> str:
+    stem = master_name[:-4] if master_name.endswith(".mp4") else master_name
+    return f"{stem}.preview.mp4"
+
+
 class NasState:
     def __init__(
         self,
@@ -104,8 +132,15 @@ class NasState:
         udp_port: int,
         http_port: int,
         min_free_gb: int,
+        ram_cache_dir: Path,
+        ram_cache_limit_mb: int,
     ) -> None:
         self.vault_dir = vault_dir.resolve()
+        self.preview_dir = self.vault_dir / ".preview"
+        self.ram_cache_root = ram_cache_dir.resolve()
+        self.ram_hot_dir = self.ram_cache_root / "hot"
+        self.ram_work_dir = self.ram_cache_root / "work"
+        self.ram_cache_limit_bytes = max(128, int(ram_cache_limit_mb)) * 1024 * 1024
         self.host_id = host_id
         self.host_name = host_name
         self.tcp_port = tcp_port
@@ -113,9 +148,167 @@ class NasState:
         self.http_port = http_port
         self.min_free_gb = max(0, int(min_free_gb))
         self.min_free_bytes = self.min_free_gb * 1024 * 1024 * 1024
+        self.hw_transcode = has_vaapi_transcode()
+        self.tcp_cc = read_tcp_congestion_control()
         self.lock = threading.Lock()
         self.active_streams: dict[str, dict[str, Any]] = {}
+        self.preview_cond = threading.Condition()
+        self.preview_queue: deque[str] = deque()
+        self.preview_pending: set[str] = set()
+        self.preview_building_name: str | None = None
         self.stop_event = threading.Event()
+
+        self.preview_dir.mkdir(parents=True, exist_ok=True)
+        self.ram_hot_dir.mkdir(parents=True, exist_ok=True)
+        self.ram_work_dir.mkdir(parents=True, exist_ok=True)
+
+    def master_path(self, master_name: str) -> Path:
+        return self.vault_dir / master_name
+
+    def disk_preview_path(self, master_name: str) -> Path:
+        return self.preview_dir / preview_filename_for(master_name)
+
+    def ram_hot_path(self, master_name: str) -> Path:
+        return self.ram_hot_dir / preview_filename_for(master_name)
+
+    def remove_preview_artifacts(self, master_name: str) -> None:
+        pname = preview_filename_for(master_name)
+        for p in (
+            self.preview_dir / pname,
+            self.preview_dir / f"{pname}.part",
+            self.ram_hot_dir / pname,
+            self.ram_hot_dir / f"{pname}.part",
+            self.ram_work_dir / f"{pname}.part",
+        ):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def ram_cache_usage_bytes(self) -> int:
+        total = 0
+        try:
+            for entry in os.scandir(self.ram_hot_dir):
+                if entry.is_file():
+                    try:
+                        total += entry.stat().st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return total
+
+    def evict_ram_cache_if_needed(self, reserve_bytes: int = 0) -> None:
+        limit = self.ram_cache_limit_bytes
+        if limit <= 0:
+            return
+        candidates: list[tuple[float, int, Path]] = []
+        total = 0
+        try:
+            for entry in os.scandir(self.ram_hot_dir):
+                if not entry.is_file():
+                    continue
+                try:
+                    st = entry.stat()
+                    total += st.st_size
+                    candidates.append((st.st_mtime, st.st_size, Path(entry.path)))
+                except OSError:
+                    continue
+        except OSError:
+            return
+
+        if total + reserve_bytes <= limit:
+            return
+        candidates.sort(key=lambda item: item[0])
+        for _, sz, path in candidates:
+            if total + reserve_bytes <= limit:
+                break
+            try:
+                path.unlink(missing_ok=True)
+                total = max(0, total - sz)
+            except OSError:
+                pass
+
+    def promote_preview_to_ram(self, master_name: str) -> Path | None:
+        ram_path = self.ram_hot_path(master_name)
+        if ram_path.is_file():
+            try:
+                os.utime(ram_path, None)
+            except OSError:
+                pass
+            return ram_path
+        disk_path = self.disk_preview_path(master_name)
+        if not disk_path.is_file():
+            return None
+        try:
+            sz = disk_path.stat().st_size
+        except OSError:
+            return None
+        if sz <= 0 or sz > RAM_HOT_MAX_SINGLE_BYTES or sz > self.ram_cache_limit_bytes:
+            return None
+
+        self.evict_ram_cache_if_needed(reserve_bytes=sz)
+        self.ram_hot_dir.mkdir(parents=True, exist_ok=True)
+        part = self.ram_hot_dir / f"{preview_filename_for(master_name)}.part"
+        try:
+            shutil.copy2(disk_path, part)
+            os.replace(part, ram_path)
+            os.chmod(ram_path, 0o664)
+            return ram_path
+        except OSError:
+            try:
+                part.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+
+    def enqueue_preview(self, master_name: str, urgent: bool = False) -> None:
+        if not self.hw_transcode or not is_lanstream_mp4_name(master_name):
+            return
+        with self.preview_cond:
+            if master_name in self.preview_pending:
+                return
+            self.preview_pending.add(master_name)
+            if urgent:
+                self.preview_queue.appendleft(master_name)
+            else:
+                self.preview_queue.append(master_name)
+            self.preview_cond.notify_all()
+
+    def scan_and_queue_missing_previews(self) -> None:
+        if not self.hw_transcode or not self.vault_dir.exists():
+            return
+        items: list[tuple[float, str]] = []
+        with self.lock:
+            active_paths = set(self.active_streams.keys())
+        try:
+            for entry in os.scandir(self.vault_dir):
+                if not entry.is_file() or not is_lanstream_mp4_name(entry.name):
+                    continue
+                resolved = str(Path(entry.path).resolve())
+                if resolved in active_paths:
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                if st.st_size < 65_536:
+                    continue
+                prev = self.disk_preview_path(entry.name)
+                if prev.is_file():
+                    try:
+                        if prev.stat().st_size > 8_192 and prev.stat().st_mtime >= st.st_mtime - 2:
+                            self.promote_preview_to_ram(entry.name)
+                            continue
+                    except OSError:
+                        pass
+                items.append((st.st_mtime, entry.name))
+        except OSError:
+            return
+
+        items.sort(key=lambda pair: pair[0], reverse=True)
+        for _, name in items:
+            self.enqueue_preview(name)
 
     def build_here_payload(self) -> dict[str, Any]:
         free_b, total_b = query_disk_space(self.vault_dir)
@@ -163,6 +356,7 @@ class NasState:
                     break
                 try:
                     path.unlink()
+                    self.remove_preview_artifacts(path.name)
                     removed += 1
                 except OSError:
                     continue
@@ -172,7 +366,11 @@ class NasState:
         free_b, total_b = query_disk_space(self.vault_dir)
         with self.lock:
             active_copy = {k: dict(v) for k, v in self.active_streams.items()}
+        with self.preview_cond:
+            building_now = self.preview_building_name
+            pending_set = set(self.preview_pending)
 
+        ram_used = self.ram_cache_usage_bytes()
         files: list[dict[str, Any]] = []
         try:
             for entry in os.scandir(self.vault_dir):
@@ -184,6 +382,23 @@ class NasState:
                     continue
                 resolved = str(Path(entry.path).resolve())
                 act = active_copy.get(resolved)
+                ram_p = self.ram_hot_path(entry.name)
+                disk_p = self.disk_preview_path(entry.name)
+                in_ram = ram_p.is_file()
+                prev_sz = 0
+                prev_ready = False
+                if in_ram:
+                    try:
+                        prev_sz = int(ram_p.stat().st_size)
+                        prev_ready = prev_sz > 4096
+                    except OSError:
+                        pass
+                elif disk_p.is_file():
+                    try:
+                        prev_sz = int(disk_p.stat().st_size)
+                        prev_ready = prev_sz > 4096
+                    except OSError:
+                        pass
                 files.append(
                     {
                         "name": entry.name,
@@ -191,6 +406,12 @@ class NasState:
                         "mtime_ms": int(st.st_mtime * 1000),
                         "active": act is not None,
                         "peer_ip": act["peer_ip"] if act else "",
+                        "preview_ready": prev_ready,
+                        "preview_size": prev_sz,
+                        "in_ram_cache": in_ram,
+                        "preview_building": (
+                            building_now == entry.name or entry.name in pending_set
+                        ),
                     }
                 )
         except OSError:
@@ -210,8 +431,226 @@ class NasState:
             "total_bytes": total_b,
             "min_free_gb": self.min_free_gb,
             "active_count": len(active_copy),
+            "hw_transcode": self.hw_transcode,
+            "tcp_cc": self.tcp_cc,
+            "ram_cache_bytes": ram_used,
+            "ram_cache_limit_bytes": self.ram_cache_limit_bytes,
             "files": files,
         }
+
+
+def build_vaapi_proxy_cmd(src_path: Path, out_part_path: Path, hw_decode: bool) -> list[str]:
+    base = ["nice", "-n", "15", "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+    if hw_decode:
+        return base + [
+            "-hwaccel",
+            "vaapi",
+            "-hwaccel_device",
+            VAAPI_DEVICE,
+            "-hwaccel_output_format",
+            "vaapi",
+            "-i",
+            str(src_path),
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-vf",
+            "scale_vaapi=w=1920:h=1080:format=nv12",
+            "-r",
+            "60",
+            "-c:v",
+            "h264_vaapi",
+            "-rc_mode",
+            "VBR",
+            "-b:v",
+            "6M",
+            "-maxrate",
+            "8M",
+            "-bufsize",
+            "12M",
+            "-g",
+            "60",
+            "-bf",
+            "0",
+            "-c:a",
+            "copy",
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+            str(out_part_path),
+        ]
+    return base + [
+        "-vaapi_device",
+        VAAPI_DEVICE,
+        "-i",
+        str(src_path),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-vf",
+        "format=nv12,hwupload,scale_vaapi=w=1920:h=1080",
+        "-r",
+        "60",
+        "-c:v",
+        "h264_vaapi",
+        "-rc_mode",
+        "VBR",
+        "-b:v",
+        "6M",
+        "-maxrate",
+        "8M",
+        "-bufsize",
+        "12M",
+        "-g",
+        "60",
+        "-bf",
+        "0",
+        "-c:a",
+        "copy",
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+        str(out_part_path),
+    ]
+
+
+def build_vaapi_live_stream_cmd(src_path: Path, start_sec: float) -> list[str]:
+    cmd = ["nice", "-n", "10", "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error"]
+    if start_sec > 0.05:
+        cmd += ["-ss", f"{start_sec:.2f}"]
+    cmd += [
+        "-vaapi_device",
+        VAAPI_DEVICE,
+        "-i",
+        str(src_path),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-vf",
+        "format=nv12,hwupload,scale_vaapi=w=1920:h=1080",
+        "-r",
+        "60",
+        "-c:v",
+        "h264_vaapi",
+        "-rc_mode",
+        "VBR",
+        "-b:v",
+        "6M",
+        "-maxrate",
+        "8M",
+        "-bufsize",
+        "12M",
+        "-g",
+        "60",
+        "-bf",
+        "0",
+        "-c:a",
+        "copy",
+        "-f",
+        "mp4",
+        "-movflags",
+        "frag_keyframe+empty_moov+default_base_moof",
+        "pipe:1",
+    ]
+    return cmd
+
+
+def transcode_preview_proxy(state: NasState, master_name: str) -> None:
+    src_path = state.master_path(master_name)
+    if not src_path.is_file():
+        return
+    resolved = str(src_path.resolve())
+    with state.lock:
+        if resolved in state.active_streams:
+            return
+    try:
+        if src_path.stat().st_size < 65_536:
+            return
+    except OSError:
+        return
+
+    state.preview_dir.mkdir(parents=True, exist_ok=True)
+    state.ram_hot_dir.mkdir(parents=True, exist_ok=True)
+    state.ram_work_dir.mkdir(parents=True, exist_ok=True)
+    pname = preview_filename_for(master_name)
+    ram_work_part = state.ram_work_dir / f"{pname}.part"
+    disk_prev = state.disk_preview_path(master_name)
+    disk_part = state.preview_dir / f"{pname}.part"
+
+    success = False
+    for hw_decode in (True, False):
+        if state.stop_event.is_set():
+            break
+        try:
+            ram_work_part.unlink(missing_ok=True)
+        except OSError:
+            pass
+        cmd = build_vaapi_proxy_cmd(src_path, ram_work_part, hw_decode=hw_decode)
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            while proc.poll() is None:
+                if state.stop_event.is_set():
+                    proc.terminate()
+                    break
+                time.sleep(0.2)
+            if proc.returncode == 0 and ram_work_part.is_file() and ram_work_part.stat().st_size > 4096:
+                success = True
+                break
+        except OSError:
+            break
+
+    if not success or not src_path.is_file():
+        try:
+            ram_work_part.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return
+
+    try:
+        shutil.copyfile(ram_work_part, disk_part)
+        os.replace(disk_part, disk_prev)
+        os.chmod(disk_prev, 0o664)
+        sz = ram_work_part.stat().st_size
+        if sz <= RAM_HOT_MAX_SINGLE_BYTES and sz <= state.ram_cache_limit_bytes:
+            state.evict_ram_cache_if_needed(reserve_bytes=sz)
+            os.replace(ram_work_part, state.ram_hot_path(master_name))
+            os.chmod(state.ram_hot_path(master_name), 0o664)
+        else:
+            ram_work_part.unlink(missing_ok=True)
+    except OSError:
+        for p in (ram_work_part, disk_part):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def run_preview_worker(state: NasState) -> None:
+    if state.hw_transcode:
+        state.scan_and_queue_missing_previews()
+    while not state.stop_event.is_set():
+        next_name: str | None = None
+        with state.preview_cond:
+            while not state.stop_event.is_set() and not state.preview_queue:
+                state.preview_cond.wait(timeout=1.0)
+            if state.stop_event.is_set():
+                break
+            if state.preview_queue:
+                next_name = state.preview_queue.popleft()
+                state.preview_building_name = next_name
+        if next_name is None:
+            continue
+        try:
+            transcode_preview_proxy(state, next_name)
+        finally:
+            with state.preview_cond:
+                state.preview_building_name = None
+                state.preview_pending.discard(next_name)
 
 
 def read_command_line(sock: socket.socket) -> str | None:
@@ -230,6 +669,119 @@ def read_command_line(sock: socket.socket) -> str | None:
     return line.decode("utf-8", errors="replace")
 
 
+def tune_nas_tcp_socket(sock: socket.socket) -> None:
+    for opt, val in (
+        (socket.SO_RCVBUF, 8 * 1024 * 1024),
+        (socket.SO_SNDBUF, 4 * 1024 * 1024),
+    ):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, opt, val)
+        except OSError:
+            pass
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+
+
+class AsyncRamIngestWriter:
+    """64 MB DDR RAM ring buffer decoupling network TCP recv from NVMe SSD writes."""
+
+    def __init__(self, state: NasState, dest_path: Path, abs_key: str) -> None:
+        self.state = state
+        self.dest_path = dest_path
+        self.abs_key = abs_key
+        self.cond = threading.Condition()
+        self.queue: deque[bytes] = deque()
+        self.queued_bytes = 0
+        self.bytes_received = 0
+        self.closed = False
+        self.write_error: OSError | None = None
+        self.fh = open(dest_path, "wb", buffering=2 * 1024 * 1024)
+        self.worker = threading.Thread(target=self._run, name="nas-nvme-flush", daemon=True)
+        self.worker.start()
+
+    def push(self, chunk: bytes) -> bool:
+        n = len(chunk)
+        with self.cond:
+            while (
+                self.queued_bytes >= INGEST_RAM_MAX_BYTES
+                and self.write_error is None
+                and not self.state.stop_event.is_set()
+            ):
+                self.cond.wait(timeout=0.1)
+            if self.write_error is not None or self.state.stop_event.is_set():
+                return False
+            self.queue.append(chunk)
+            self.queued_bytes += n
+            self.bytes_received += n
+            self.cond.notify_all()
+            return True
+
+    def finish(self) -> int:
+        with self.cond:
+            self.closed = True
+            self.cond.notify_all()
+        self.worker.join()
+        return self.bytes_received
+
+    def _run(self) -> None:
+        since_flush = 0
+        since_prune = 0
+        last_flush_ts = time.monotonic()
+        try:
+            while True:
+                batch: list[bytes] = []
+                batch_bytes = 0
+                with self.cond:
+                    while not self.queue and not self.closed:
+                        self.cond.wait(timeout=0.25)
+                    while self.queue and batch_bytes < 4 * 1024 * 1024:
+                        pkt = self.queue.popleft()
+                        self.queued_bytes -= len(pkt)
+                        batch_bytes += len(pkt)
+                        batch.append(pkt)
+                    should_exit = self.closed and not self.queue
+                    self.cond.notify_all()
+
+                if batch:
+                    payload = batch[0] if len(batch) == 1 else b"".join(batch)
+                    self.fh.write(payload)
+                    since_flush += len(payload)
+                    since_prune += len(payload)
+                    with self.state.lock:
+                        if self.abs_key in self.state.active_streams:
+                            self.state.active_streams[self.abs_key]["bytes"] = self.bytes_received
+
+                now_mono = time.monotonic()
+                if since_flush >= INGEST_FLUSH_BYTES or (
+                    since_flush > 0 and (now_mono - last_flush_ts >= 0.25 or should_exit)
+                ):
+                    self.fh.flush()
+                    since_flush = 0
+                    last_flush_ts = now_mono
+
+                if since_prune >= 64 * 1024 * 1024:
+                    self.state.prune_if_needed()
+                    since_prune = 0
+
+                if should_exit:
+                    break
+        except OSError as exc:
+            with self.cond:
+                self.write_error = exc
+                self.cond.notify_all()
+        finally:
+            try:
+                self.fh.flush()
+            except OSError:
+                pass
+            try:
+                self.fh.close()
+            except OSError:
+                pass
+
+
 class NasTcpServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -244,6 +796,7 @@ class NasTcpHandler(socketserver.BaseRequestHandler):
         sock: socket.socket = self.request
         state: NasState = self.server.nas_state  # type: ignore[attr-defined]
         peer_ip = str(self.client_address[0])
+        tune_nas_tcp_socket(sock)
         sock.settimeout(2.0)
 
         try:
@@ -277,7 +830,7 @@ class NasTcpHandler(socketserver.BaseRequestHandler):
             dest_path = unique_dest_path(state.vault_dir, clean_name)
             abs_key = str(dest_path.resolve())
             try:
-                fh = open(dest_path, "wb", buffering=262144)
+                ingest = AsyncRamIngestWriter(state, dest_path, abs_key)
             except OSError as exc:
                 try:
                     sock.sendall(f"ERR create file failed: {exc}\n".encode("utf-8"))
@@ -292,44 +845,22 @@ class NasTcpHandler(socketserver.BaseRequestHandler):
             }
 
         bytes_written = 0
-        since_flush = 0
-        since_prune = 0
-
         try:
             sock.sendall(b"OK\n")
             sock.settimeout(2.0)
             while not state.stop_event.is_set():
                 try:
-                    chunk = sock.recv(65536)
+                    chunk = sock.recv(INGEST_RECV_BYTES)
                 except socket.timeout:
                     continue
                 except OSError:
                     break
                 if not chunk:
                     break
-                fh.write(chunk)
-                n = len(chunk)
-                bytes_written += n
-                since_flush += n
-                since_prune += n
-                with state.lock:
-                    if abs_key in state.active_streams:
-                        state.active_streams[abs_key]["bytes"] = bytes_written
-                if since_flush >= 2 * 1024 * 1024:
-                    fh.flush()
-                    since_flush = 0
-                if since_prune >= 64 * 1024 * 1024:
-                    state.prune_if_needed()
-                    since_prune = 0
+                if not ingest.push(chunk):
+                    break
         finally:
-            try:
-                fh.flush()
-            except OSError:
-                pass
-            try:
-                fh.close()
-            except OSError:
-                pass
+            bytes_written = ingest.finish()
             with state.lock:
                 state.active_streams.pop(abs_key, None)
             if bytes_written == 0:
@@ -342,6 +873,8 @@ class NasTcpHandler(socketserver.BaseRequestHandler):
                     os.chmod(dest_path, 0o664)
                 except OSError:
                     pass
+                if bytes_written >= 65_536:
+                    state.enqueue_preview(dest_path.name)
 
 
 def run_udp_discovery_loop(state: NasState) -> None:
@@ -491,7 +1024,7 @@ REPLAY_HTML = r"""<!DOCTYPE html>
     color: #F3A6A6;
   }
   .btn-sm { padding: 3px 8px; font-size: 11.5px; }
-  .btn-rate.active {
+  .btn-rate.active, .btn-mode.active {
     border-top: 2px solid var(--accent-bar);
     color: var(--fg);
     background: var(--well);
@@ -501,7 +1034,7 @@ REPLAY_HTML = r"""<!DOCTYPE html>
     margin: 0 auto;
     padding: 12px 14px;
     display: grid;
-    grid-template-columns: minmax(0, 1.35fr) minmax(340px, 1fr);
+    grid-template-columns: minmax(0, 1.35fr) minmax(360px, 1fr);
     gap: 12px;
   }
   @media (max-width: 980px) {
@@ -543,8 +1076,10 @@ REPLAY_HTML = r"""<!DOCTYPE html>
     position: relative;
     aspect-ratio: 16 / 9;
     display: flex;
+    flex-direction: column;
     align-items: center;
     justify-content: center;
+    gap: 10px;
   }
   video {
     width: 100%;
@@ -558,6 +1093,7 @@ REPLAY_HTML = r"""<!DOCTYPE html>
     font-size: 12px;
     padding: 16px;
     text-align: center;
+    max-width: 560px;
   }
   .ctrl-bar {
     padding: 9px 11px;
@@ -668,6 +1204,7 @@ REPLAY_HTML = r"""<!DOCTYPE html>
       <span id="smbTag" class="meta-tag">Z:\LANStream | \\192.168.1.200\NAS\LANStream</span>
     </div>
     <div class="top-right">
+      <span id="ramTag" class="meta-tag">RAM Cache: --</span>
       <span id="diskTag" class="meta-tag">Dung lượng: --</span>
       <span id="streamTag" class="meta-tag">Đang chờ luồng</span>
       <button id="refreshBtn" class="btn btn-sm" type="button">Làm mới</button>
@@ -683,11 +1220,18 @@ REPLAY_HTML = r"""<!DOCTYPE html>
         <span id="curMeta" class="pane-sub">Chọn tệp MP4 ở bảng bên phải</span>
       </div>
       <div class="video-well">
-        <video id="player" controls preload="metadata" style="display:none;"></video>
-        <div id="emptyPlayer" class="empty-well">Chưa có bản ghi được chọn. Khi Máy 2 bắt đầu thu, file MP4 chuẩn FHD sẽ tự động hiện tại đây.</div>
+        <video id="player" controls preload="none" style="display:none;"></video>
+        <div id="emptyPlayer" class="empty-well">
+          <div id="idleMsg">Chọn tệp MP4 ở bảng bên phải hoặc bấm Phát Replay để xem mượt 6 Mbps (QuickSync RAM Cache) mà không tốn băng thông Wi-Fi.</div>
+          <div style="margin-top:10px;">
+            <button id="playNowBtn" class="btn btn-sm" type="button" style="display:none;">Phát Replay ngay</button>
+          </div>
+        </div>
       </div>
       <div class="ctrl-bar">
         <div class="ctrl-group">
+          <button id="modeLiteBtn" class="btn btn-sm btn-mode active" type="button">Nhẹ mạng (6M RAM/QuickSync)</button>
+          <button id="modeMasterBtn" class="btn btn-sm btn-mode" type="button">Bản gốc (Master 100%)</button>
           <button id="seekBackBtn" class="btn btn-sm" type="button" disabled>-10s</button>
           <button id="seekFwdBtn" class="btn btn-sm" type="button" disabled>+10s</button>
           <button class="btn btn-sm btn-rate" data-rate="0.5" type="button">0.5x</button>
@@ -702,6 +1246,7 @@ REPLAY_HTML = r"""<!DOCTYPE html>
       </div>
       <div class="kv-row">
         <span id="vaultPathText">Thư mục NAS: /DATA/LANStream</span>
+        <span id="hwStatusText">QuickSync VAAPI: -- | TCP BBR: --</span>
         <span id="prunePolicyText">Tự dọn dung lượng dưới: 15 GB</span>
       </div>
     </section>
@@ -736,20 +1281,26 @@ REPLAY_HTML = r"""<!DOCTYPE html>
 (() => {
   const player = document.getElementById("player");
   const emptyPlayer = document.getElementById("emptyPlayer");
+  const idleMsg = document.getElementById("idleMsg");
+  const playNowBtn = document.getElementById("playNowBtn");
   const curTitle = document.getElementById("curTitle");
   const curMeta = document.getElementById("curMeta");
   const dlBtn = document.getElementById("dlBtn");
   const delBtn = document.getElementById("delBtn");
   const seekBackBtn = document.getElementById("seekBackBtn");
   const seekFwdBtn = document.getElementById("seekFwdBtn");
+  const modeLiteBtn = document.getElementById("modeLiteBtn");
+  const modeMasterBtn = document.getElementById("modeMasterBtn");
   const filterInput = document.getElementById("filterInput");
   const fileRows = document.getElementById("fileRows");
   const fileCountTag = document.getElementById("fileCountTag");
   const hostTag = document.getElementById("hostTag");
+  const ramTag = document.getElementById("ramTag");
   const diskTag = document.getElementById("diskTag");
   const streamTag = document.getElementById("streamTag");
   const topLed = document.getElementById("topLed");
   const vaultPathText = document.getElementById("vaultPathText");
+  const hwStatusText = document.getElementById("hwStatusText");
   const prunePolicyText = document.getElementById("prunePolicyText");
   const errBanner = document.getElementById("errBanner");
   const refreshBtn = document.getElementById("refreshBtn");
@@ -757,7 +1308,11 @@ REPLAY_HTML = r"""<!DOCTYPE html>
 
   let latestFiles = [];
   let selectedName = null;
+  let qualityMode = "lite";
   let currentRate = 1;
+  let hwTranscode = false;
+  let liveLiteOffsetSec = 0;
+  let activeStreamMode = "";
 
   function fmtBytes(n) {
     if (n >= 1073741824) return (n / 1073741824).toFixed(2) + " GB";
@@ -782,6 +1337,49 @@ REPLAY_HTML = r"""<!DOCTYPE html>
     }
   }
 
+  function buildMetaLine(f) {
+    const base = `${fmtBytes(f.size)} | ${fmtTime(f.mtime_ms)}`;
+    if (f.active) return `${base} | ĐANG GHI TRỰC TIẾP`;
+    if (f.preview_ready) {
+      const cacheTag = f.in_ram_cache ? "RAM Cache" : "NVMe";
+      return `${base} | 6M: ${fmtBytes(f.preview_size)} (${cacheTag})`;
+    }
+    if (f.preview_building) return `${base} | Đang tạo bản nhẹ 6M...`;
+    return base;
+  }
+
+  function loadSelectedVideo(autoplay, seekSec) {
+    const f = latestFiles.find((item) => item.name === selectedName);
+    if (!f) return;
+
+    const enc = encodeURIComponent(f.name);
+    let url = `/media/${enc}`;
+    activeStreamMode = "master";
+    if (qualityMode === "lite") {
+      if (f.preview_ready) {
+        url = `/preview/${enc}`;
+        activeStreamMode = "preview";
+        player.preload = "metadata";
+      } else if (hwTranscode) {
+        liveLiteOffsetSec = Math.max(0, Number(seekSec || 0));
+        url = `/live-lite/${enc}?start=${liveLiteOffsetSec.toFixed(1)}`;
+        activeStreamMode = "live-lite";
+        player.preload = "none";
+      }
+    } else {
+      player.preload = "metadata";
+    }
+
+    player.style.display = "block";
+    emptyPlayer.style.display = "none";
+    playNowBtn.style.display = "none";
+    player.src = url;
+    player.playbackRate = currentRate;
+    if (autoplay) {
+      player.play().catch(() => {});
+    }
+  }
+
   function selectFile(file, loadVideo) {
     if (!file) {
       selectedName = null;
@@ -789,7 +1387,9 @@ REPLAY_HTML = r"""<!DOCTYPE html>
       player.removeAttribute("src");
       player.load();
       player.style.display = "none";
-      emptyPlayer.style.display = "block";
+      emptyPlayer.style.display = "flex";
+      playNowBtn.style.display = "none";
+      idleMsg.textContent = "Chưa có bản ghi được chọn. Khi Máy 2 bắt đầu thu, file MP4 chuẩn FHD sẽ tự động hiện tại đây.";
       curTitle.textContent = "Trình xem lại FHD 60FPS";
       curMeta.textContent = "Chọn tệp MP4 ở bảng bên phải";
       dlBtn.style.pointerEvents = "none";
@@ -805,7 +1405,7 @@ REPLAY_HTML = r"""<!DOCTYPE html>
     const nameChanged = selectedName !== file.name;
     selectedName = file.name;
     curTitle.textContent = file.name;
-    curMeta.textContent = `${fmtBytes(file.size)} | ${fmtTime(file.mtime_ms)}${file.active ? " | ĐANG GHI TRỰC TIẾP" : ""}`;
+    curMeta.textContent = buildMetaLine(file);
     dlBtn.href = `/media/${encodeURIComponent(file.name)}?download=1`;
     dlBtn.setAttribute("download", file.name);
     dlBtn.style.pointerEvents = "auto";
@@ -814,11 +1414,18 @@ REPLAY_HTML = r"""<!DOCTYPE html>
     seekBackBtn.disabled = false;
     seekFwdBtn.disabled = false;
 
-    if (loadVideo || nameChanged) {
-      player.style.display = "block";
-      emptyPlayer.style.display = "none";
-      player.src = `/media/${encodeURIComponent(file.name)}`;
-      player.playbackRate = currentRate;
+    if (loadVideo) {
+      loadSelectedVideo(true, 0);
+    } else if (nameChanged) {
+      player.pause();
+      player.removeAttribute("src");
+      player.load();
+      player.style.display = "none";
+      emptyPlayer.style.display = "flex";
+      playNowBtn.style.display = "inline-flex";
+      idleMsg.textContent = file.preview_ready
+        ? `Sẵn sàng phát bản nhẹ 6 Mbps (${fmtBytes(file.preview_size)}) từ ${file.in_ram_cache ? "DDR RAM Cache" : "ổ SSD NAS"}. Bấm Phát Replay ngay để xem mà không kéo file gốc ${fmtBytes(file.size)}.`
+        : `Đã chọn ${file.name} (${fmtBytes(file.size)}). Bấm Phát Replay ngay để xem luồng QuickSync 6 Mbps (không kéo nặng Wi-Fi).`;
     }
     renderTable();
   }
@@ -859,9 +1466,17 @@ REPLAY_HTML = r"""<!DOCTYPE html>
       const wrapState = document.createElement("span");
       wrapState.className = "state-cell";
       const led = document.createElement("span");
-      led.className = f.active ? "led warn" : "led";
+      led.className = f.active || f.preview_building ? "led warn" : "led";
       const lbl = document.createElement("span");
-      lbl.textContent = f.active ? "ĐANG GHI" : "HOÀN TẤT";
+      if (f.active) {
+        lbl.textContent = "ĐANG GHI";
+      } else if (f.preview_ready) {
+        lbl.textContent = f.in_ram_cache ? "6M RAM CACHE" : "6M SẴN SÀNG";
+      } else if (f.preview_building) {
+        lbl.textContent = "ĐANG TẠO 6M";
+      } else {
+        lbl.textContent = "HOÀN TẤT";
+      }
       wrapState.appendChild(led);
       wrapState.appendChild(lbl);
       tdState.appendChild(wrapState);
@@ -882,9 +1497,12 @@ REPLAY_HTML = r"""<!DOCTYPE html>
       const data = await res.json();
       showErr("");
 
+      hwTranscode = Boolean(data.hw_transcode);
       hostTag.textContent = `${data.host_name} :${data.nas_port}`;
+      ramTag.textContent = `RAM Cache: ${fmtBytes(data.ram_cache_bytes || 0)} / ${fmtBytes(data.ram_cache_limit_bytes || 0)}`;
       diskTag.textContent = `Trống: ${fmtBytes(data.free_bytes)} / ${fmtBytes(data.total_bytes)}`;
       vaultPathText.textContent = `Thư mục NAS: ${data.vault_dir}`;
+      hwStatusText.textContent = `QuickSync VAAPI: ${hwTranscode ? "Bật (6 Mbps)" : "Tắt"} | TCP: ${data.tcp_cc || "--"}`;
       prunePolicyText.textContent =
         data.min_free_gb > 0
           ? `Tự dọn dưới ngưỡng: ${data.min_free_gb} GB`
@@ -902,14 +1520,14 @@ REPLAY_HTML = r"""<!DOCTYPE html>
       if (selectedName) {
         const cur = latestFiles.find((f) => f.name === selectedName);
         if (cur) {
-          curMeta.textContent = `${fmtBytes(cur.size)} | ${fmtTime(cur.mtime_ms)}${cur.active ? " | ĐANG GHI TRỰC TIẾP" : ""}`;
+          curMeta.textContent = buildMetaLine(cur);
           delBtn.disabled = Boolean(cur.active);
         } else {
-          selectFile(latestFiles[0] || null, Boolean(latestFiles[0]));
+          selectFile(latestFiles[0] || null, false);
           return;
         }
       } else if (latestFiles.length > 0) {
-        selectFile(latestFiles[0], true);
+        selectFile(latestFiles[0], false);
         return;
       }
       renderTable();
@@ -919,12 +1537,38 @@ REPLAY_HTML = r"""<!DOCTYPE html>
     }
   }
 
+  modeLiteBtn.addEventListener("click", () => {
+    qualityMode = "lite";
+    modeLiteBtn.classList.add("active");
+    modeMasterBtn.classList.remove("active");
+    if (selectedName) loadSelectedVideo(true, 0);
+  });
+  modeMasterBtn.addEventListener("click", () => {
+    qualityMode = "master";
+    modeMasterBtn.classList.add("active");
+    modeLiteBtn.classList.remove("active");
+    if (selectedName) loadSelectedVideo(true, 0);
+  });
+  playNowBtn.addEventListener("click", () => {
+    if (selectedName) loadSelectedVideo(true, 0);
+  });
+
   seekBackBtn.addEventListener("click", () => {
+    if (activeStreamMode === "live-lite") {
+      const curPos = liveLiteOffsetSec + (Number(player.currentTime) || 0);
+      loadSelectedVideo(true, Math.max(0, curPos - 10));
+      return;
+    }
     if (!Number.isNaN(player.currentTime)) {
       player.currentTime = Math.max(0, player.currentTime - 10);
     }
   });
   seekFwdBtn.addEventListener("click", () => {
+    if (activeStreamMode === "live-lite") {
+      const curPos = liveLiteOffsetSec + (Number(player.currentTime) || 0);
+      loadSelectedVideo(true, curPos + 10);
+      return;
+    }
     if (!Number.isNaN(player.currentTime)) {
       player.currentTime = player.currentTime + 10;
     }
@@ -1032,6 +1676,76 @@ class NasHttpHandler(BaseHTTPRequestHandler):
             return None
         return candidate
 
+    def _serve_range_file(
+        self,
+        target: Path,
+        send_body: bool,
+        is_download: bool,
+        download_name: str,
+        max_bytes_per_sec: int | None,
+    ) -> None:
+        try:
+            total_size = target.stat().st_size
+        except OSError:
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Tep khong kha dung"})
+            return
+
+        range_hdr = self.headers.get("Range")
+        start = 0
+        end = max(0, total_size - 1)
+        status = HTTPStatus.OK
+
+        if range_hdr:
+            byte_range = parse_byte_range(range_hdr, total_size)
+            if byte_range is None:
+                self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                self.send_header("Content-Range", f"bytes */{total_size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            start, end = byte_range
+            status = HTTPStatus.PARTIAL_CONTENT
+
+        content_len = (end - start + 1) if total_size > 0 else 0
+        ctype, _ = mimetypes.guess_type(target.name)
+        self.send_response(status)
+        self.send_header("Content-Type", ctype or "video/mp4")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(content_len))
+        if status == HTTPStatus.PARTIAL_CONTENT:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{total_size}")
+        if is_download:
+            safe_disp = html.escape(download_name, quote=True)
+            self.send_header("Content-Disposition", f'attachment; filename="{safe_disp}"')
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+        if not send_body or content_len == 0:
+            return
+
+        sent_bytes = 0
+        burst_free = 1024 * 1024
+        t_start = time.monotonic()
+        try:
+            with open(target, "rb") as fh:
+                fh.seek(start)
+                remaining = content_len
+                while remaining > 0:
+                    chunk = fh.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    n = len(chunk)
+                    remaining -= n
+                    sent_bytes += n
+                    if max_bytes_per_sec and sent_bytes > burst_free:
+                        expected_elapsed = (sent_bytes - burst_free) / float(max_bytes_per_sec)
+                        actual_elapsed = time.monotonic() - t_start
+                        if expected_elapsed > actual_elapsed:
+                            time.sleep(min(0.05, expected_elapsed - actual_elapsed))
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
     def do_HEAD(self) -> None:
         self._handle_get_or_head(send_body=False)
 
@@ -1058,67 +1772,80 @@ class NasHttpHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, state.list_files_snapshot())
             return
 
+        if path.startswith("/preview/"):
+            rel = path[len("/preview/") :]
+            master = self._resolve_media_path(rel)
+            if master is None or not master.is_file():
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Khong tim thay ban goc"})
+                return
+            ram_p = state.promote_preview_to_ram(master.name)
+            disk_p = state.disk_preview_path(master.name)
+            target = ram_p if (ram_p and ram_p.is_file()) else disk_p
+            if not target.is_file():
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Ban nhe 6M chua san sang"})
+                return
+            self._serve_range_file(target, send_body, False, master.name, None)
+            return
+
+        if path.startswith("/live-lite/"):
+            rel = path[len("/live-lite/") :]
+            master = self._resolve_media_path(rel)
+            if master is None or not master.is_file():
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Khong tim thay tep MP4"})
+                return
+            if not state.hw_transcode:
+                self._serve_range_file(master, send_body, False, master.name, 24 * 1024 * 1024)
+                return
+
+            qs = urllib.parse.parse_qs(parsed.query)
+            try:
+                start_sec = max(0.0, float(qs.get("start", ["0"])[0]))
+            except (ValueError, TypeError):
+                start_sec = 0.0
+
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if not send_body:
+                return
+
+            cmd = build_vaapi_live_stream_cmd(master, start_sec)
+            proc: subprocess.Popen[bytes] | None = None
+            try:
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                assert proc.stdout is not None
+                while not state.stop_event.is_set():
+                    chunk = proc.stdout.read(32768)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                if proc is not None and proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1.5)
+                    except (OSError, subprocess.TimeoutExpired):
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+            return
+
         if path.startswith("/media/"):
             rel = path[len("/media/") :]
             target = self._resolve_media_path(rel)
             if target is None or not target.is_file():
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Khong tim thay tep MP4"})
                 return
-
-            try:
-                total_size = target.stat().st_size
-            except OSError:
-                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Tep khong kha dung"})
-                return
-
             qs = urllib.parse.parse_qs(parsed.query)
             is_download = qs.get("download", ["0"])[0] == "1"
-            range_hdr = self.headers.get("Range")
-
-            start = 0
-            end = max(0, total_size - 1)
-            status = HTTPStatus.OK
-
-            if range_hdr:
-                byte_range = parse_byte_range(range_hdr, total_size)
-                if byte_range is None:
-                    self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
-                    self.send_header("Content-Range", f"bytes */{total_size}")
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
-                start, end = byte_range
-                status = HTTPStatus.PARTIAL_CONTENT
-
-            content_len = (end - start + 1) if total_size > 0 else 0
-            ctype, _ = mimetypes.guess_type(target.name)
-            self.send_response(status)
-            self.send_header("Content-Type", ctype or "video/mp4")
-            self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Content-Length", str(content_len))
-            if status == HTTPStatus.PARTIAL_CONTENT:
-                self.send_header("Content-Range", f"bytes {start}-{end}/{total_size}")
-            if is_download:
-                safe_disp = html.escape(target.name, quote=True)
-                self.send_header("Content-Disposition", f'attachment; filename="{safe_disp}"')
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-
-            if not send_body or content_len == 0:
-                return
-
-            try:
-                with open(target, "rb") as fh:
-                    fh.seek(start)
-                    remaining = content_len
-                    while remaining > 0:
-                        chunk = fh.read(min(65536, remaining))
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
-                        remaining -= len(chunk)
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                pass
+            max_rate = None if is_download else (24 * 1024 * 1024)
+            self._serve_range_file(target, send_body, is_download, target.name, max_rate)
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Khong tim thay duong dan"})
@@ -1158,6 +1885,7 @@ class NasHttpHandler(BaseHTTPRequestHandler):
                 return
             try:
                 target.unlink()
+                state.remove_preview_artifacts(target.name)
             except OSError as exc:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
                 return
@@ -1165,8 +1893,18 @@ class NasHttpHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.OK, {"ok": True, "deleted": target.name})
 
 
+def default_ram_cache_dir(vault_dir: Path) -> Path:
+    tmp_root = Path("/tmp")
+    if tmp_root.is_dir() and os.access(tmp_root, os.W_OK):
+        return tmp_root / "lanstream-cache"
+    shm_root = Path("/dev/shm")
+    if shm_root.is_dir() and os.access(shm_root, os.W_OK):
+        return shm_root / "lanstream-cache"
+    return vault_dir / ".preview-ram"
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="LANStream Linux NAS Receiver + Web Replay Portal")
+    parser = argparse.ArgumentParser(description="LANStream Linux NAS Receiver, RAM Cache + QuickSync Replay Portal")
     parser.add_argument("--dir", default="/DATA/LANStream", help="Vault directory for MP4 files")
     parser.add_argument("--host-name", default="NAS-N150", help="Advertised NAS name")
     parser.add_argument("--host-id", default="nas-192-168-1-200", help="Unique host ID")
@@ -1174,10 +1912,13 @@ def main() -> int:
     parser.add_argument("--udp-port", type=int, default=48198, help="UDP discovery port")
     parser.add_argument("--http-port", type=int, default=48199, help="HTTP Replay portal port")
     parser.add_argument("--min-free-gb", type=int, default=15, help="Auto-prune threshold in GB (0=off)")
+    parser.add_argument("--ram-cache-dir", default="", help="RAM cache tmpfs dir (default /dev/shm/lanstream-cache)")
+    parser.add_argument("--ram-cache-mb", type=int, default=DEFAULT_RAM_CACHE_MB, help="RAM hot cache limit in MB")
     args = parser.parse_args()
 
     vault_dir = Path(args.dir)
     vault_dir.mkdir(parents=True, exist_ok=True)
+    ram_dir = Path(args.ram_cache_dir) if args.ram_cache_dir.strip() else default_ram_cache_dir(vault_dir)
 
     state = NasState(
         vault_dir=vault_dir,
@@ -1187,6 +1928,8 @@ def main() -> int:
         udp_port=args.udp_port,
         http_port=args.http_port,
         min_free_gb=args.min_free_gb,
+        ram_cache_dir=ram_dir,
+        ram_cache_limit_mb=args.ram_cache_mb,
     )
 
     tcp_srv = NasTcpServer(("0.0.0.0", args.tcp_port), state)
@@ -1196,17 +1939,20 @@ def main() -> int:
         threading.Thread(target=run_udp_discovery_loop, args=(state,), name="nas-udp", daemon=True),
         threading.Thread(target=tcp_srv.serve_forever, name="nas-tcp", daemon=True),
         threading.Thread(target=http_srv.serve_forever, name="nas-http", daemon=True),
+        threading.Thread(target=run_preview_worker, args=(state,), name="nas-vaapi-preview", daemon=True),
     ]
     for t in threads:
         t.start()
 
     print(
-        f"LANStream NAS listening: dir={state.vault_dir} tcp={args.tcp_port} udp={args.udp_port} http={args.http_port} min_free_gb={args.min_free_gb}",
+        f"LANStream NAS listening: dir={state.vault_dir} ram_cache={state.ram_cache_root} hw_vaapi={state.hw_transcode} tcp_cc={state.tcp_cc} tcp={args.tcp_port} udp={args.udp_port} http={args.http_port}",
         flush=True,
     )
 
     def handle_sig(_signum: int, _frame: Any) -> None:
         state.stop_event.set()
+        with state.preview_cond:
+            state.preview_cond.notify_all()
 
     signal.signal(signal.SIGTERM, handle_sig)
     signal.signal(signal.SIGINT, handle_sig)
@@ -1216,6 +1962,8 @@ def main() -> int:
             pass
     finally:
         state.stop_event.set()
+        with state.preview_cond:
+            state.preview_cond.notify_all()
         tcp_srv.shutdown()
         tcp_srv.server_close()
         http_srv.shutdown()

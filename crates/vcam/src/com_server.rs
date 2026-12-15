@@ -4,7 +4,9 @@ use crate::convert::{
     build_standby_nv12_640x360, write_nv12_into_output, PixelFormat, VideoOutFormat,
 };
 use crate::dshow::*;
-use lanstream_shm::{append_diag_event, ShmAudioReader, ShmVideoReader, AUDIO_SAMPLE_RATE};
+use lanstream_shm::{
+    append_diag_event, AudioSmoothState, ShmAudioReader, ShmVideoReader, AUDIO_SAMPLE_RATE,
+};
 use std::ffi::c_void;
 use std::mem::{offset_of, size_of, zeroed};
 use std::ptr::{copy_nonoverlapping, null, null_mut};
@@ -21,6 +23,8 @@ const RPC_E_CHANGED_MODE: i32 = -2147417850; // 0x80010106
 const MERIT_DO_NOT_USE: u32 = 0x0020_0000;
 const REG_PINFLAG_B_OUTPUT: u32 = 0x08;
 const REG_PINFLAG_B_RENDERER: u32 = 0x02;
+const THREAD_PRIORITY_HIGHEST: i32 = 2;
+const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -28,6 +32,13 @@ extern "system" {
     fn QueryPerformanceFrequency(lpFrequency: *mut i64) -> i32;
     fn QueryPerformanceCounter(lpPerformanceCount: *mut i64) -> i32;
     fn Sleep(dwMilliseconds: u32);
+    fn GetCurrentThread() -> *mut c_void;
+    fn SetThreadPriority(hThread: *mut c_void, nPriority: i32) -> i32;
+}
+
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(uPeriod: u32) -> u32;
 }
 
 #[link(name = "advapi32")]
@@ -100,18 +111,19 @@ struct VideoPreset {
     pix: PixelFormat,
 }
 
-const VIDEO_CAP_COUNT: usize = 12;
+const VIDEO_CAP_COUNT: usize = 16;
 
 fn get_video_preset(index: usize) -> Option<VideoPreset> {
-    const RES_FPS: [(u32, u32, u32); 3] = [
+    const RES_FPS: [(u32, u32, u32); 4] = [
         (1920, 1080, 60),
         (2560, 1440, 60),
+        (1280, 720, 60),
         (1920, 1080, 30),
     ];
     const PIXS: [PixelFormat; 4] = [
         PixelFormat::Yuy2,
-        PixelFormat::Mjpg,
         PixelFormat::Nv12,
+        PixelFormat::Mjpg,
         PixelFormat::Rgb32,
     ];
     let r_idx = index / PIXS.len();
@@ -651,14 +663,14 @@ fn resample_48k_stereo_chunk(
     out_buf: &mut [i16],
     out_frames: usize,
     afmt: AudioOutFormat,
+    in_rate: u64,
     phase_num: &mut u64,
     prev_frame: &mut [i16; 2],
 ) {
     let out_rate = afmt.sample_rate as u64;
     let out_ch = afmt.channels as usize;
-    let in_rate = AUDIO_SAMPLE_RATE as u64;
 
-    if out_rate == in_rate && out_ch == 2 {
+    if out_rate == in_rate && in_rate == AUDIO_SAMPLE_RATE as u64 && out_ch == 2 {
         let copy_samples = (out_frames * 2).min(in_buf_with_hist.len().saturating_sub(2));
         out_buf[..copy_samples].copy_from_slice(&in_buf_with_hist[2..2 + copy_samples]);
         if in_frames_new > 0 {
@@ -699,6 +711,20 @@ fn resample_48k_stereo_chunk(
     }
 }
 
+fn adaptive_audio_in_rate(avail_after: usize) -> u64 {
+    if avail_after < 1_200 {
+        47_904
+    } else if avail_after < 1_800 {
+        47_952
+    } else if avail_after <= 3_200 {
+        AUDIO_SAMPLE_RATE as u64
+    } else if avail_after <= 4_200 {
+        48_048
+    } else {
+        48_096
+    }
+}
+
 unsafe fn run_video_push_loop(
     stop_flag: std::sync::Arc<AtomicBool>,
     alloc: *mut c_void,
@@ -706,6 +732,8 @@ unsafe fn run_video_push_loop(
     fmt: VideoOutFormat,
     start_qpc: i64,
 ) {
+    timeBeginPeriod(1);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     let shm = ShmVideoReader::open_default().ok();
     let standby_nv12 = build_standby_nv12_640x360();
     let mut scratch_nv12 = Vec::new();
@@ -814,8 +842,11 @@ unsafe fn run_audio_push_loop(
     chunk_frames: usize,
     start_qpc: i64,
 ) {
+    timeBeginPeriod(1);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     let shm = ShmAudioReader::open_default().ok();
-    let mut cursor = 0u64;
+    let mut audio_st = AudioSmoothState::default();
+    let mut effective_in_rate = AUDIO_SAMPLE_RATE as u64;
     let mut phase_num = 0u64;
     let mut prev_frame = [0i16; 2];
     let mut in_buf_with_hist = Vec::<i16>::new();
@@ -841,7 +872,7 @@ unsafe fn run_audio_push_loop(
             break;
         }
 
-        let in_frames_new = ((phase_num + (chunk_frames as u64) * (AUDIO_SAMPLE_RATE as u64))
+        let in_frames_new = ((phase_num + (chunk_frames as u64) * effective_in_rate)
             / (afmt.sample_rate as u64)) as usize;
         let needed_hist_len = (in_frames_new + 1) * 2;
         if in_buf_with_hist.len() < needed_hist_len {
@@ -849,11 +880,11 @@ unsafe fn run_audio_push_loop(
         }
         in_buf_with_hist[0] = prev_frame[0];
         in_buf_with_hist[1] = prev_frame[1];
-        let is_live = if let Some(ref r) = shm {
-            r.read_s16_stereo(&mut cursor, &mut in_buf_with_hist[2..2 + in_frames_new * 2])
+        let (is_live, avail_after) = if let Some(ref r) = shm {
+            r.read_s16_stereo_smooth(&mut audio_st, &mut in_buf_with_hist[2..2 + in_frames_new * 2])
         } else {
             in_buf_with_hist[2..2 + in_frames_new * 2].fill(0);
-            false
+            (false, 0)
         };
         resample_48k_stereo_chunk(
             &in_buf_with_hist[..needed_hist_len],
@@ -861,9 +892,15 @@ unsafe fn run_audio_push_loop(
             &mut out_pcm_i16,
             chunk_frames,
             afmt,
+            effective_in_rate,
             &mut phase_num,
             &mut prev_frame,
         );
+        effective_in_rate = if is_live && audio_st.primed {
+            adaptive_audio_in_rate(avail_after)
+        } else {
+            AUDIO_SAMPLE_RATE as u64
+        };
 
         let mut ptr: *mut u8 = null_mut();
         let cap = sample_get_size(sample).max(0) as usize;
@@ -2901,6 +2938,7 @@ mod tests {
             &mut out_stereo,
             out_frames,
             afmt_stereo,
+            AUDIO_SAMPLE_RATE as u64,
             &mut phase,
             &mut prev,
         );
@@ -2923,6 +2961,7 @@ mod tests {
             &mut out_mono,
             2,
             afmt_mono,
+            AUDIO_SAMPLE_RATE as u64,
             &mut mono_phase,
             &mut mono_prev,
         );

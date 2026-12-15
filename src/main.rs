@@ -16,7 +16,7 @@ use discovery::{
     LAN_PAIR_PORT,
 };
 use eframe::egui::{
-    self, Align, ComboBox, Event, Frame, Grid, Key, Layout, Margin, RichText, Rounding,
+    self, Align, ComboBox, DragValue, Event, Frame, Grid, Key, Layout, Margin, RichText, Rounding,
     ScrollArea, Stroke, TextEdit, Vec2, ViewportBuilder, ViewportCommand,
 };
 use engine::{
@@ -61,7 +61,11 @@ fn default_fps() -> u32 {
 }
 
 fn default_bitrate_mbps() -> u32 {
-    50
+    120
+}
+
+fn default_video_codec() -> String {
+    "H.264".to_owned()
 }
 
 fn default_audio_device() -> String {
@@ -111,6 +115,10 @@ struct AppSettings {
     fps: u32,
     #[serde(default = "default_bitrate_mbps")]
     bitrate_mbps: u32,
+    #[serde(default = "default_video_codec")]
+    video_codec: String,
+    #[serde(default)]
+    gpu_hardware_decode: bool,
     #[serde(default = "default_audio_device")]
     audio_device: String,
     #[serde(default)]
@@ -287,7 +295,9 @@ fn load_or_default_settings(caps: &SystemSnapshot, mode_override: Option<TabMode
         output_name: String::new(),
         resolution: default_resolution(),
         fps: default_fps(),
-        bitrate_mbps: if has_wired { 50 } else { 35 },
+        bitrate_mbps: if has_wired { 150 } else { 120 },
+        video_codec: default_video_codec(),
+        gpu_hardware_decode: false,
         audio_device: default_audio_device(),
         manual_ip: String::new(),
         auto_start_sender: false,
@@ -347,6 +357,10 @@ fn load_or_default_settings(caps: &SystemSnapshot, mode_override: Option<TabMode
 
     if let Some(m) = mode_override {
         cfg.mode = m;
+    }
+    cfg.bitrate_mbps = cfg.bitrate_mbps.clamp(10, 500);
+    if cfg.video_codec.trim().is_empty() {
+        cfg.video_codec = default_video_codec();
     }
     cfg
 }
@@ -977,12 +991,13 @@ impl LanStreamApp {
                     width,
                     height,
                     fps: cfg.fps,
-                    bitrate_kbps: cfg.bitrate_mbps * 1000,
+                    bitrate_kbps: cfg.bitrate_mbps.clamp(10, 500) * 1000,
                     display_mode: "windowed".to_owned(),
-                    video_codec: "H.264".to_owned(),
+                    video_codec: cfg.video_codec.clone(),
                     audio_device: cfg.audio_device.clone(),
                     available_audio,
                     virtual_capture_card: cfg.virtual_capture_card,
+                    force_software_decoder: !cfg.gpu_hardware_decode,
                     prevent_minimize_freeze: true,
                     auto_reconnect: true,
                 },
@@ -2114,38 +2129,51 @@ impl LanStreamApp {
                                 }
                             });
 
-                        c[1].label(RichText::new("Băng thông").color(FG_DIM).size(11.5));
-                        let br_label = match self.settings.bitrate_mbps {
-                            50 => "50 Mbps (LAN Dây)",
-                            35 => "35 Mbps (Wi-Fi 6E)",
-                            80 => "80 Mbps (LAN Cao)",
-                            _ => "20 Mbps (Nhẹ)",
-                        };
-                        ComboBox::from_id_salt("rec_bitrate")
-                            .width(c[1].available_width())
-                            .selected_text(br_label)
-                            .show_ui(&mut c[1], |ui| {
-                                ui.selectable_value(
-                                    &mut self.settings.bitrate_mbps,
-                                    50,
-                                    "50 Mbps (LAN Dây)",
-                                );
-                                ui.selectable_value(
-                                    &mut self.settings.bitrate_mbps,
-                                    35,
-                                    "35 Mbps (Wi-Fi 6E)",
-                                );
-                                ui.selectable_value(
-                                    &mut self.settings.bitrate_mbps,
-                                    80,
-                                    "80 Mbps (LAN Cao)",
-                                );
-                                ui.selectable_value(
-                                    &mut self.settings.bitrate_mbps,
-                                    20,
-                                    "20 Mbps (Nhẹ)",
-                                );
-                            });
+                        c[1].label(RichText::new("Băng thông (10-500 Mbps)").color(FG_DIM).size(11.5));
+                        const BITRATE_PRESETS: [(u32, &str); 9] = [
+                            (35, "35 Mbps (Wi-Fi Tiêu chuẩn)"),
+                            (50, "50 Mbps (Ổn định)"),
+                            (80, "80 Mbps (Wi-Fi 6E)"),
+                            (120, "120 Mbps (Wi-Fi / LAN)"),
+                            (150, "150 Mbps (Ultra)"),
+                            (200, "200 Mbps (Siêu nét)"),
+                            (300, "300 Mbps (Extreme)"),
+                            (400, "400 Mbps (Super)"),
+                            (500, "500 Mbps (Max Không giới hạn)"),
+                        ];
+                        let br_label = BITRATE_PRESETS
+                            .iter()
+                            .find(|&&(v, _)| v == self.settings.bitrate_mbps)
+                            .map(|&(_, s)| s.to_owned())
+                            .unwrap_or_else(|| format!("{} Mbps (Tùy chỉnh)", self.settings.bitrate_mbps));
+                        c[1].horizontal(|ui| {
+                            let combo_w = (ui.available_width() - 62.0).max(110.0);
+                            ComboBox::from_id_salt("rec_bitrate")
+                                .width(combo_w)
+                                .selected_text(truncate_text(&br_label, 19))
+                                .show_ui(ui, |ui| {
+                                    for &(val, lbl) in &BITRATE_PRESETS {
+                                        if ui
+                                            .selectable_value(&mut self.settings.bitrate_mbps, val, lbl)
+                                            .changed()
+                                        {
+                                            save_settings(&self.settings);
+                                        }
+                                    }
+                                });
+                            if ui
+                                .add_sized(
+                                    [56.0, 22.0],
+                                    DragValue::new(&mut self.settings.bitrate_mbps)
+                                        .range(10..=500)
+                                        .speed(5)
+                                        .suffix(" M"),
+                                )
+                                .changed()
+                            {
+                                save_settings(&self.settings);
+                            }
+                        });
                     });
 
                     ui.add_space(6.0);
@@ -2194,23 +2222,96 @@ impl LanStreamApp {
                             .width(c[1].available_width())
                             .selected_text(truncate_text(&aud_lbl, 26))
                             .show_ui(&mut c[1], |ui| {
-                                ui.selectable_value(
-                                    &mut self.settings.audio_device,
-                                    "vcam".to_owned(),
-                                    "Capture Card Ảo (Tắt loa Máy 2)",
-                                );
-                                for ep in &self.caps.audio_endpoints {
-                                    ui.selectable_value(
+                                if ui
+                                    .selectable_value(
                                         &mut self.settings.audio_device,
-                                        ep.clone(),
-                                        ep,
-                                    );
+                                        "vcam".to_owned(),
+                                        "Capture Card Ảo (Tắt loa Máy 2)",
+                                    )
+                                    .changed()
+                                {
+                                    save_settings(&self.settings);
                                 }
-                                ui.selectable_value(
-                                    &mut self.settings.audio_device,
-                                    "default".to_owned(),
-                                    "Loa mặc định Windows",
-                                );
+                                for ep in &self.caps.audio_endpoints {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.settings.audio_device,
+                                            ep.clone(),
+                                            ep,
+                                        )
+                                        .changed()
+                                    {
+                                        save_settings(&self.settings);
+                                    }
+                                }
+                                if ui
+                                    .selectable_value(
+                                        &mut self.settings.audio_device,
+                                        "default".to_owned(),
+                                        "Loa mặc định Windows",
+                                    )
+                                    .changed()
+                                {
+                                    save_settings(&self.settings);
+                                }
+                            });
+                    });
+
+                    ui.add_space(6.0);
+                    ui.columns(2, |c| {
+                        c[0].label(RichText::new("Chuẩn nén Video").color(FG_DIM).size(11.5));
+                        let codec_lbl = match self.settings.video_codec.as_str() {
+                            "HEVC" => "HEVC / H.265 (Nét cao)",
+                            "auto" => "Tự động (Theo GPU Máy 1)",
+                            _ => "H.264 (CAVLC Siêu mượt)",
+                        };
+                        ComboBox::from_id_salt("rec_codec")
+                            .width(c[0].available_width())
+                            .selected_text(truncate_text(codec_lbl, 26))
+                            .show_ui(&mut c[0], |ui| {
+                                for (val, lbl) in [
+                                    ("H.264", "H.264 (CAVLC Siêu mượt)"),
+                                    ("HEVC", "HEVC / H.265 (Nét cao)"),
+                                    ("auto", "Tự động (Theo GPU Máy 1)"),
+                                ] {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.settings.video_codec,
+                                            val.to_owned(),
+                                            lbl,
+                                        )
+                                        .changed()
+                                    {
+                                        save_settings(&self.settings);
+                                    }
+                                }
+                            });
+
+                        c[1].label(RichText::new("Giải mã Máy 2").color(FG_DIM).size(11.5));
+                        let dec_lbl = if self.settings.gpu_hardware_decode {
+                            "GPU Phần cứng (D3D11VA)"
+                        } else {
+                            "CPU Đa luồng (An toàn iGPU)"
+                        };
+                        ComboBox::from_id_salt("rec_decoder")
+                            .width(c[1].available_width())
+                            .selected_text(truncate_text(dec_lbl, 26))
+                            .show_ui(&mut c[1], |ui| {
+                                for (val, lbl) in [
+                                    (false, "CPU Đa luồng (An toàn iGPU)"),
+                                    (true, "GPU Phần cứng (D3D11VA)"),
+                                ] {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.settings.gpu_hardware_decode,
+                                            val,
+                                            lbl,
+                                        )
+                                        .changed()
+                                    {
+                                        save_settings(&self.settings);
+                                    }
+                                }
                             });
                     });
                 });
@@ -3001,8 +3102,8 @@ fn main() {
 
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_inner_size([900.0, 650.0])
-            .with_min_inner_size([820.0, 590.0])
+            .with_inner_size([920.0, 690.0])
+            .with_min_inner_size([840.0, 620.0])
             .with_title("LANStream"),
         ..Default::default()
     };

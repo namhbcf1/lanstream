@@ -93,9 +93,21 @@ extern "system" {
         lpflOldProtect: *mut u32,
     ) -> i32;
     fn GetCurrentProcessId() -> u32;
+    fn GetCurrentProcess() -> *mut c_void;
+    fn SetPriorityClass(hProcess: *mut c_void, dwPriorityClass: u32) -> i32;
     fn QueryPerformanceFrequency(lpFrequency: *mut i64) -> i32;
     fn QueryPerformanceCounter(lpPerformanceCount: *mut i64) -> i32;
 }
+
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(uPeriod: u32) -> u32;
+}
+
+const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
+const UDP_SO_RCVBUF_TARGET: i32 = 16 * 1024 * 1024;
+const SOL_SOCKET: i32 = 0xFFFF;
+const SO_RCVBUF: i32 = 0x1002;
 
 #[link(name = "user32")]
 extern "system" {
@@ -128,6 +140,7 @@ static LOGGED_HW_XFER_FAIL: AtomicBool = AtomicBool::new(false);
 static LOGGED_UNSUPPORTED_FMT: AtomicBool = AtomicBool::new(false);
 static LOGGED_AUDIO_OPEN: AtomicBool = AtomicBool::new(false);
 static LOGGED_FIRST_PACKET: AtomicBool = AtomicBool::new(false);
+static LOGGED_UDP_RCVBUF_UPGRADED: AtomicBool = AtomicBool::new(false);
 
 fn qpc_now_us() -> u64 {
     unsafe {
@@ -182,6 +195,7 @@ static ORIG_SET_FOREGROUND_WINDOW: AtomicUsize = AtomicUsize::new(0);
 static ORIG_CLIP_CURSOR: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SET_CAPTURE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SET_WINDOW_POS: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SETSOCKOPT: AtomicUsize = AtomicUsize::new(0);
 
 static AVUTIL_FRAME_ALLOC: AtomicUsize = AtomicUsize::new(0);
 static AVUTIL_FRAME_UNREF: AtomicUsize = AtomicUsize::new(0);
@@ -306,11 +320,17 @@ unsafe fn ascii_eq_exact(ptr: *const u8, target: &[u8]) -> bool {
     *ptr.add(target.len()) == 0
 }
 
-/// Loader-lock-safe PE32+ IAT patcher on an already-mapped module.
+#[derive(Clone, Copy)]
+enum IatTarget<'a> {
+    Name(&'a [u8]),
+    OrdinalOrAddr(u16, usize),
+}
+
+/// Loader-lock-safe PE32+ IAT patcher on an already-mapped module (supports both names and ordinals).
 unsafe fn patch_module_iat(
     module_base: *mut c_void,
     dll_name: &[u8],
-    func_name: &[u8],
+    target: IatTarget<'_>,
     replacement: usize,
 ) -> Option<usize> {
     if module_base.is_null() || replacement == 0 {
@@ -361,35 +381,46 @@ unsafe fn patch_module_iat(
                 if ilt_entry == 0 {
                     break;
                 }
-                if (ilt_entry & (1u64 << 63)) == 0 {
+                let slot = iat.add(idx);
+                let orig = *slot;
+                let matched = if (ilt_entry & (1u64 << 63)) != 0 {
+                    match target {
+                        IatTarget::OrdinalOrAddr(ord, addr) => {
+                            (ilt_entry & 0xFFFF) as u16 == ord || (addr != 0 && orig == addr)
+                        }
+                        IatTarget::Name(_) => false,
+                    }
+                } else {
                     let hint_rva = (ilt_entry & 0x7FFF_FFFF) as usize;
                     let imp_func_ptr = base.add(hint_rva + 2);
-                    if ascii_eq_exact(imp_func_ptr, func_name) {
-                        let slot = iat.add(idx);
-                        let orig = *slot;
-                        if orig != replacement {
-                            let mut old_prot = 0u32;
-                            if VirtualProtect(
+                    match target {
+                        IatTarget::Name(func_name) => ascii_eq_exact(imp_func_ptr, func_name),
+                        IatTarget::OrdinalOrAddr(_, addr) => addr != 0 && orig == addr,
+                    }
+                };
+                if matched {
+                    if orig != replacement {
+                        let mut old_prot = 0u32;
+                        if VirtualProtect(
+                            slot as *mut c_void,
+                            std::mem::size_of::<usize>(),
+                            PAGE_READWRITE,
+                            &mut old_prot,
+                        ) != 0
+                        {
+                            *slot = replacement;
+                            let _ = VirtualProtect(
                                 slot as *mut c_void,
                                 std::mem::size_of::<usize>(),
-                                PAGE_READWRITE,
+                                old_prot,
                                 &mut old_prot,
-                            ) != 0
-                            {
-                                *slot = replacement;
-                                let _ = VirtualProtect(
-                                    slot as *mut c_void,
-                                    std::mem::size_of::<usize>(),
-                                    old_prot,
-                                    &mut old_prot,
-                                );
-                                if first_original.is_none() {
-                                    first_original = Some(orig);
-                                }
+                            );
+                            if first_original.is_none() {
+                                first_original = Some(orig);
                             }
-                        } else if first_original.is_none() {
-                            first_original = Some(orig);
                         }
+                    } else if first_original.is_none() {
+                        first_original = Some(orig);
                     }
                 }
                 idx += 1;
@@ -401,6 +432,20 @@ unsafe fn patch_module_iat(
     first_original
 }
 
+unsafe fn patch_and_store_target(
+    module_base: *mut c_void,
+    dll_name: &[u8],
+    target: IatTarget<'_>,
+    replacement: usize,
+    orig_slot: &AtomicUsize,
+) {
+    if let Some(orig) = patch_module_iat(module_base, dll_name, target, replacement) {
+        if orig != replacement {
+            let _ = orig_slot.compare_exchange(0, orig, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+}
+
 unsafe fn patch_and_store(
     module_base: *mut c_void,
     dll_name: &[u8],
@@ -408,11 +453,13 @@ unsafe fn patch_and_store(
     replacement: usize,
     orig_slot: &AtomicUsize,
 ) {
-    if let Some(orig) = patch_module_iat(module_base, dll_name, func_name, replacement) {
-        if orig != replacement {
-            let _ = orig_slot.compare_exchange(0, orig, Ordering::AcqRel, Ordering::Acquire);
-        }
-    }
+    patch_and_store_target(
+        module_base,
+        dll_name,
+        IatTarget::Name(func_name),
+        replacement,
+        orig_slot,
+    );
 }
 
 unsafe fn cloak_window_hwnd(hwnd: *mut c_void) {
@@ -531,6 +578,80 @@ fn spawn_cloaker_thread_once() {
     });
 }
 
+unsafe fn disable_background_throttling_and_elevate() {
+    timeBeginPeriod(1);
+    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+
+    const KERNEL32_W: &[u16] = &[
+        b'K' as u16, b'E' as u16, b'R' as u16, b'N' as u16, b'E' as u16, b'L' as u16, b'3' as u16,
+        b'2' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+    ];
+    let h_k32 = GetModuleHandleW(KERNEL32_W.as_ptr());
+    if h_k32.is_null() {
+        return;
+    }
+    let fn_ptr = GetProcAddress(h_k32, b"SetProcessInformation\0".as_ptr());
+    if !fn_ptr.is_null() {
+        #[repr(C)]
+        struct ProcessPowerThrottlingState {
+            version: u32,
+            control_mask: u32,
+            state_mask: u32,
+        }
+        let set_proc_info: extern "system" fn(*mut c_void, i32, *const c_void, u32) -> i32 =
+            std::mem::transmute(fn_ptr);
+        // Disable Windows 11 EcoQoS E-core throttling so cloaked Moonlight decodes on full-speed P-cores.
+        let throttling = ProcessPowerThrottlingState {
+            version: 1,
+            control_mask: 1, // PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            state_mask: 0,
+        };
+        set_proc_info(
+            GetCurrentProcess(),
+            4, // ProcessPowerThrottling
+            &throttling as *const ProcessPowerThrottlingState as *const c_void,
+            std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+        );
+    }
+}
+
+unsafe extern "system" fn hook_setsockopt(
+    s: usize,
+    level: i32,
+    optname: i32,
+    optval: *const i8,
+    optlen: i32,
+) -> i32 {
+    let orig = ORIG_SETSOCKOPT.load(Ordering::Acquire);
+    if orig == 0 {
+        return -1;
+    }
+    let f: extern "system" fn(usize, i32, i32, *const i8, i32) -> i32 =
+        std::mem::transmute(orig);
+    if level == SOL_SOCKET && optname == SO_RCVBUF && optlen == 4 && !optval.is_null() {
+        let req = std::ptr::read_unaligned(optval as *const i32);
+        if req > 0 && req < UDP_SO_RCVBUF_TARGET {
+            let upgraded = UDP_SO_RCVBUF_TARGET;
+            let rc = f(s, level, optname, &upgraded as *const i32 as *const i8, 4);
+            if rc == 0 {
+                if !LOGGED_UDP_RCVBUF_UPGRADED.swap(true, Ordering::AcqRel) {
+                    lanstream_shm::append_diag_event(
+                        "lanstream_tap",
+                        "INFO",
+                        "TapUdpRcvBufUpgraded",
+                        &format!(
+                            "Upgraded Moonlight UDP SO_RCVBUF from {req} to {upgraded} bytes"
+                        ),
+                        &format!("{{\"old_bytes\":{req},\"new_bytes\":{upgraded}}}"),
+                    );
+                }
+                return 0;
+            }
+        }
+    }
+    f(s, level, optname, optval, optlen)
+}
+
 fn ensure_runtime_hooks_installed() {
     if !VCAM_MODE_ENABLED.load(Ordering::Acquire) {
         return;
@@ -543,6 +664,7 @@ fn ensure_runtime_hooks_installed() {
     }
 
     unsafe {
+        disable_background_throttling_and_elevate();
         init_avutil_ptrs();
 
         if CLOAK_WINDOW_ENABLED.load(Ordering::Acquire) {
@@ -650,6 +772,23 @@ fn ensure_runtime_hooks_installed() {
             b"SDL_QueueAudio",
             hook_SDL_QueueAudio as *const () as usize,
             &ORIG_SDL_QUEUE_AUDIO,
+        );
+        const WS2_W: &[u16] = &[
+            b'W' as u16, b'S' as u16, b'2' as u16, b'_' as u16, b'3' as u16, b'2' as u16,
+            b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+        ];
+        let h_ws2 = GetModuleHandleW(WS2_W.as_ptr());
+        let real_setsockopt = if !h_ws2.is_null() {
+            GetProcAddress(h_ws2, b"setsockopt\0".as_ptr()) as usize
+        } else {
+            0
+        };
+        patch_and_store_target(
+            main_mod,
+            b"WS2_32.dll",
+            IatTarget::OrdinalOrAddr(21, real_setsockopt),
+            hook_setsockopt as *const () as usize,
+            &ORIG_SETSOCKOPT,
         );
     }
 
@@ -1479,7 +1618,14 @@ mod tests {
         let exe = unsafe { GetModuleHandleW(null()) };
         assert!(!exe.is_null());
         // Verify non-existent symbol returns None cleanly without modifying memory.
-        let missing = unsafe { patch_module_iat(exe, b"KERNEL32.dll", b"NonExistentSymbolXYZ", 0x1234) };
+        let missing = unsafe {
+            patch_module_iat(
+                exe,
+                b"KERNEL32.dll",
+                IatTarget::Name(b"NonExistentSymbolXYZ"),
+                0x1234,
+            )
+        };
         assert_eq!(missing, None);
     }
 }

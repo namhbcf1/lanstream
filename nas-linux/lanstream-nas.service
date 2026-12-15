@@ -7,6 +7,7 @@ Wants=network-online.target
 Type=simple
 User=nas
 Group=nas
+SupplementaryGroups=video render
 UMask=0002
 WorkingDirectory=/opt/lanstream-nas
 ExecStart=/usr/bin/python3 /opt/lanstream-nas/lanstream_nas_daemon.py --dir /DATA/LANStream --host-name NAS-N150 --host-id nas-192-168-1-200 --tcp-port 48197 --udp-port 48198 --http-port 48199 --min-free-gb 15
