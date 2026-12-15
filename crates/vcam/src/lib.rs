@@ -70,6 +70,7 @@ mod tests {
 
     #[test]
     fn com_class_factory_creates_video_and_audio_filters_and_enumerates_pins() {
+        let _guard = com_server::COM_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(VIDEO_FRIENDLY_NAME, AUDIO_FRIENDLY_NAME);
         assert_eq!(VIDEO_FRIENDLY_NAME, "LANStream Capture Card");
 

@@ -282,11 +282,13 @@ pub struct CaptureFilter {
     clsid: GUID,
     state: AtomicI32,
     t_start: AtomicI64,
+    stream_start_qpc: AtomicI64,
     clock: Mutex<*mut c_void>,
     graph: Mutex<*mut c_void>,
     filter_name: Mutex<String>,
     proc_amp_vals: Mutex<[(i32, i32); 14]>,
-    pin: *mut CapturePin,
+    pin_count: usize,
+    pins: [*mut CapturePin; 2],
 }
 
 unsafe impl Send for CaptureFilter {}
@@ -294,7 +296,32 @@ unsafe impl Sync for CaptureFilter {}
 unsafe impl Send for CapturePin {}
 unsafe impl Sync for CapturePin {}
 
+fn make_pin(filter: *mut CaptureFilter, is_audio: bool) -> *mut CapturePin {
+    Box::into_raw(Box::new(CapturePin {
+        ipin_vtbl: &IPIN_VTBL,
+        stream_cfg_vtbl: &IAM_STREAM_CONFIG_VTBL,
+        ks_prop_vtbl: &IKS_PROPERTY_SET_VTBL,
+        qc_vtbl: &IQUALITY_CONTROL_VTBL,
+        buf_neg_vtbl: &IAM_BUFFER_NEGOTIATION_VTBL,
+        filter,
+        is_audio,
+        current_video_fmt: Mutex::new(VideoOutFormat::default_1080p60()),
+        current_audio_fmt: Mutex::new(AudioOutFormat::default_fmt()),
+        custom_video_fmt_set: AtomicBool::new(false),
+        suggested_audio_props: Mutex::new(ALLOCATOR_PROPERTIES {
+            cBuffers: 12,
+            cbBuffer: 1920,
+            cbAlign: 1,
+            cbPrefix: 0,
+        }),
+        conn: Mutex::new(None),
+        worker: Mutex::new(None),
+    }))
+}
+
 impl CaptureFilter {
+    /// Creates a COM capture filter. `is_audio == false` builds the composite HDMI-style
+    /// Capture Card filter exposing both Video (`Pin 0`) and Audio (`Pin 1`) capture pins.
     pub fn new_boxed(is_audio: bool) -> *mut Self {
         lock_inc();
         let clsid = if is_audio {
@@ -302,6 +329,7 @@ impl CaptureFilter {
         } else {
             CLSID_LANSTREAM_VIDEO
         };
+        let pin_count = if is_audio { 1 } else { 2 };
         let filter = Box::into_raw(Box::new(Self {
             base_filter_vtbl: &BASE_FILTER_VTBL,
             misc_flags_vtbl: &MISC_FLAGS_VTBL,
@@ -311,6 +339,7 @@ impl CaptureFilter {
             clsid,
             state: AtomicI32::new(FILTER_STATE_STOPPED),
             t_start: AtomicI64::new(0),
+            stream_start_qpc: AtomicI64::new(0),
             clock: Mutex::new(null_mut()),
             graph: Mutex::new(null_mut()),
             filter_name: Mutex::new(if is_audio {
@@ -319,34 +348,39 @@ impl CaptureFilter {
                 VIDEO_FRIENDLY_NAME.to_owned()
             }),
             proc_amp_vals: Mutex::new(default_proc_amp_vals()),
-            pin: null_mut(),
-        }));
-
-        let pin = Box::into_raw(Box::new(CapturePin {
-            ipin_vtbl: &IPIN_VTBL,
-            stream_cfg_vtbl: &IAM_STREAM_CONFIG_VTBL,
-            ks_prop_vtbl: &IKS_PROPERTY_SET_VTBL,
-            qc_vtbl: &IQUALITY_CONTROL_VTBL,
-            buf_neg_vtbl: &IAM_BUFFER_NEGOTIATION_VTBL,
-            filter,
-            is_audio,
-            current_video_fmt: Mutex::new(VideoOutFormat::default_1080p60()),
-            current_audio_fmt: Mutex::new(AudioOutFormat::default_fmt()),
-            custom_video_fmt_set: AtomicBool::new(false),
-            suggested_audio_props: Mutex::new(ALLOCATOR_PROPERTIES {
-                cBuffers: 12,
-                cbBuffer: 1920,
-                cbAlign: 1,
-                cbPrefix: 0,
-            }),
-            conn: Mutex::new(None),
-            worker: Mutex::new(None),
+            pin_count,
+            pins: [null_mut(), null_mut()],
         }));
 
         unsafe {
-            (*filter).pin = pin;
+            if is_audio {
+                (*filter).pins[0] = make_pin(filter, true);
+            } else {
+                (*filter).pins[0] = make_pin(filter, false);
+                (*filter).pins[1] = make_pin(filter, true);
+            }
         }
         filter
+    }
+
+    #[inline]
+    fn pins_slice(&self) -> &[*mut CapturePin] {
+        &self.pins[..self.pin_count]
+    }
+
+    fn ensure_stream_start_qpc(&self) -> i64 {
+        let cur = self.stream_start_qpc.load(Ordering::Acquire);
+        if cur != 0 {
+            return cur;
+        }
+        let now = qpc_now().max(1);
+        match self
+            .stream_start_qpc
+            .compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => now,
+            Err(existing) => existing,
+        }
     }
 
     unsafe fn add_ref_inner(&self) -> u32 {
@@ -357,11 +391,14 @@ impl CaptureFilter {
         let prev = (*this).ref_count.fetch_sub(1, Ordering::AcqRel);
         let rem = prev - 1;
         if rem == 0 {
-            if !(*this).pin.is_null() {
-                (*(*this).pin).stop_worker();
-                (*(*this).pin).disconnect_inner(true);
-                drop(Box::from_raw((*this).pin));
-                (*this).pin = null_mut();
+            for i in 0..(*this).pin_count {
+                let pin = (*this).pins[i];
+                if !pin.is_null() {
+                    (*pin).stop_worker();
+                    (*pin).disconnect_inner(true);
+                    drop(Box::from_raw(pin));
+                    (*this).pins[i] = null_mut();
+                }
             }
             if let Ok(mut g) = (*this).clock.lock() {
                 if !g.is_null() {
@@ -429,7 +466,7 @@ impl CapturePin {
         S_OK
     }
 
-    unsafe fn start_worker(&self) -> i32 {
+    unsafe fn start_worker(&self, start_qpc: i64) -> i32 {
         let Ok(mut wguard) = self.worker.lock() else {
             return E_FAIL;
         };
@@ -465,9 +502,9 @@ impl CapturePin {
             let alloc_ptr = alloc_addr as *mut c_void;
             let mem_in_ptr = mem_in_addr as *mut c_void;
             if is_audio {
-                run_audio_push_loop(th_stop, alloc_ptr, mem_in_ptr, afmt, chunk_frames);
+                run_audio_push_loop(th_stop, alloc_ptr, mem_in_ptr, afmt, chunk_frames, start_qpc);
             } else {
-                run_video_push_loop(th_stop, alloc_ptr, mem_in_ptr, vfmt);
+                run_video_push_loop(th_stop, alloc_ptr, mem_in_ptr, vfmt, start_qpc);
             }
             com_release(mem_in_ptr);
             com_release(alloc_ptr);
@@ -667,6 +704,7 @@ unsafe fn run_video_push_loop(
     alloc: *mut c_void,
     mem_in: *mut c_void,
     fmt: VideoOutFormat,
+    start_qpc: i64,
 ) {
     let shm = ShmVideoReader::open_default().ok();
     let standby_nv12 = build_standby_nv12_640x360();
@@ -679,13 +717,13 @@ unsafe fn run_video_push_loop(
     let frame_bytes = fmt.byte_len();
     let interval_100ns = fmt.interval_100ns();
     let freq = qpc_freq();
-    let start_qpc = qpc_now();
     let mut frame_idx: i64 = 0;
     let mut logged_first = false;
     let mut logged_push_err = false;
 
     while !stop_flag.load(Ordering::Acquire) {
-        let due_qpc = start_qpc + ((frame_idx * interval_100ns * freq) / 10_000_000);
+        let due_qpc =
+            start_qpc + (((frame_idx as i128) * (interval_100ns as i128) * (freq as i128)) / 10_000_000i128) as i64;
         if !pace_until_qpc(due_qpc, freq, &stop_flag) {
             break;
         }
@@ -774,6 +812,7 @@ unsafe fn run_audio_push_loop(
     mem_in: *mut c_void,
     afmt: AudioOutFormat,
     chunk_frames: usize,
+    start_qpc: i64,
 ) {
     let shm = ShmAudioReader::open_default().ok();
     let mut cursor = 0u64;
@@ -782,15 +821,16 @@ unsafe fn run_audio_push_loop(
     let mut in_buf_with_hist = Vec::<i16>::new();
     let mut out_pcm_i16 = vec![0i16; chunk_frames * (afmt.channels as usize)];
     let byte_len = chunk_frames * afmt.byte_align();
-    let interval_100ns = (chunk_frames as i64 * 10_000_000) / (afmt.sample_rate as i64);
     let freq = qpc_freq();
-    let start_qpc = qpc_now();
+    let sr = afmt.sample_rate as i128;
     let mut chunk_idx: i64 = 0;
     let mut logged_first = false;
     let mut logged_push_err = false;
 
     while !stop_flag.load(Ordering::Acquire) {
-        let due_qpc = start_qpc + ((chunk_idx * interval_100ns * freq) / 10_000_000);
+        let total_frames_start = (chunk_idx as i128) * (chunk_frames as i128);
+        let total_frames_end = total_frames_start + (chunk_frames as i128);
+        let due_qpc = start_qpc + ((total_frames_start * (freq as i128)) / sr) as i64;
         if !pace_until_qpc(due_qpc, freq, &stop_flag) {
             break;
         }
@@ -831,8 +871,8 @@ unsafe fn run_audio_push_loop(
             copy_nonoverlapping(out_pcm_i16.as_ptr() as *const u8, ptr, byte_len);
             sample_set_actual_data_length(sample, byte_len as i32);
             sample_set_sync_point(sample, 1);
-            let rt_start = chunk_idx * interval_100ns;
-            let rt_end = rt_start + interval_100ns;
+            let rt_start = ((total_frames_start * 10_000_000i128) / sr) as i64;
+            let rt_end = ((total_frames_end * 10_000_000i128) / sr) as i64;
             sample_set_time(sample, &rt_start, &rt_end);
             let rx_hr = mem_input_receive(mem_in, sample);
             if !logged_first {
@@ -876,7 +916,7 @@ unsafe fn run_audio_push_loop(
 struct EnumPinsObj {
     vtbl: *const IEnumPinsVtbl,
     ref_count: AtomicU32,
-    pin: *mut CapturePin,
+    filter: *mut CaptureFilter,
     pos: AtomicU32,
 }
 
@@ -907,7 +947,7 @@ unsafe extern "system" fn enum_pins_release(this: *mut c_void) -> u32 {
     let obj = this as *mut EnumPinsObj;
     let rem = (*obj).ref_count.fetch_sub(1, Ordering::AcqRel) - 1;
     if rem == 0 {
-        CaptureFilter::release_inner((*(*obj).pin).filter);
+        CaptureFilter::release_inner((*obj).filter);
         drop(Box::from_raw(obj));
         lock_dec();
     }
@@ -923,14 +963,29 @@ unsafe extern "system" fn enum_pins_next(
     if pp_pins.is_null() {
         return E_POINTER;
     }
-    let obj = &*(this as *const EnumPinsObj);
-    let mut fetched = 0u32;
-    if c_pins > 0 && obj.pos.load(Ordering::Acquire) == 0 {
-        obj.pos.store(1, Ordering::Release);
-        *pp_pins = &mut (*obj.pin).ipin_vtbl as *mut _ as *mut c_void;
-        (*(*obj.pin).filter).add_ref_inner();
-        fetched = 1;
+    if c_pins > 1 && pc_fetched.is_null() {
+        return E_INVALIDARG;
     }
+    let obj = &*(this as *const EnumPinsObj);
+    let filter = &*obj.filter;
+    let total = filter.pin_count;
+    let mut fetched = 0u32;
+
+    for i in 0..(c_pins as usize) {
+        let cur = obj.pos.load(Ordering::Acquire) as usize;
+        if cur >= total {
+            break;
+        }
+        let pin = filter.pins[cur];
+        if pin.is_null() {
+            break;
+        }
+        *pp_pins.add(i) = &mut (*pin).ipin_vtbl as *mut _ as *mut c_void;
+        filter.add_ref_inner();
+        obj.pos.store((cur + 1) as u32, Ordering::Release);
+        fetched += 1;
+    }
+
     if !pc_fetched.is_null() {
         *pc_fetched = fetched;
     }
@@ -943,13 +998,14 @@ unsafe extern "system" fn enum_pins_next(
 
 unsafe extern "system" fn enum_pins_skip(this: *mut c_void, c_pins: u32) -> i32 {
     let obj = &*(this as *const EnumPinsObj);
+    let count = (*obj.filter).pin_count as u32;
     let pos = obj.pos.load(Ordering::Acquire);
     let next = pos.saturating_add(c_pins);
-    if next <= 1 {
+    if next <= count {
         obj.pos.store(next, Ordering::Release);
         S_OK
     } else {
-        obj.pos.store(1, Ordering::Release);
+        obj.pos.store(count, Ordering::Release);
         S_FALSE
     }
 }
@@ -964,12 +1020,12 @@ unsafe extern "system" fn enum_pins_clone(this: *mut c_void, pp_enum: *mut *mut 
         return E_POINTER;
     }
     let obj = &*(this as *const EnumPinsObj);
-    (*(*obj.pin).filter).add_ref_inner();
+    (*obj.filter).add_ref_inner();
     lock_inc();
     let cloned = Box::into_raw(Box::new(EnumPinsObj {
         vtbl: &IENUM_PINS_VTBL,
         ref_count: AtomicU32::new(1),
-        pin: obj.pin,
+        filter: obj.filter,
         pos: AtomicU32::new(obj.pos.load(Ordering::Acquire)),
     }));
     *pp_enum = cloned as *mut c_void;
@@ -1179,9 +1235,12 @@ unsafe extern "system" fn filter_get_class_id(this: *mut c_void, p_class_id: *mu
 unsafe extern "system" fn filter_stop(this: *mut c_void) -> i32 {
     let f = &*(this as *const CaptureFilter);
     f.state.store(FILTER_STATE_STOPPED, Ordering::Release);
-    if !f.pin.is_null() {
-        (*f.pin).stop_worker();
+    for &p in f.pins_slice() {
+        if !p.is_null() {
+            (*p).stop_worker();
+        }
     }
+    f.stream_start_qpc.store(0, Ordering::Release);
     append_diag_event(
         "lanstream_vcam64",
         "INFO",
@@ -1195,8 +1254,14 @@ unsafe extern "system" fn filter_stop(this: *mut c_void) -> i32 {
 unsafe extern "system" fn filter_pause(this: *mut c_void) -> i32 {
     let f = &*(this as *const CaptureFilter);
     f.state.store(FILTER_STATE_PAUSED, Ordering::Release);
-    if !f.pin.is_null() {
-        return (*f.pin).start_worker();
+    let start_qpc = f.ensure_stream_start_qpc();
+    for &p in f.pins_slice() {
+        if !p.is_null() {
+            let hr = (*p).start_worker(start_qpc);
+            if hr < 0 {
+                return hr;
+            }
+        }
     }
     S_OK
 }
@@ -1205,17 +1270,39 @@ unsafe extern "system" fn filter_run(this: *mut c_void, t_start: i64) -> i32 {
     let f = &*(this as *const CaptureFilter);
     f.t_start.store(t_start, Ordering::Release);
     f.state.store(FILTER_STATE_RUNNING, Ordering::Release);
-    let hr = if !f.pin.is_null() {
-        (*f.pin).start_worker()
-    } else {
-        S_OK
-    };
+    let start_qpc = f.ensure_stream_start_qpc();
+    let mut hr = S_OK;
+    for &p in f.pins_slice() {
+        if !p.is_null() {
+            hr = (*p).start_worker(start_qpc);
+            if hr < 0 {
+                break;
+            }
+        }
+    }
+    let video_connected = !f.is_audio
+        && !f.pins[0].is_null()
+        && (*f.pins[0]).conn.lock().map(|g| g.is_some()).unwrap_or(false);
+    let audio_pin_idx = if f.is_audio { 0 } else { 1 };
+    let audio_connected = f
+        .pins
+        .get(audio_pin_idx)
+        .copied()
+        .filter(|p| !p.is_null())
+        .and_then(|p| (*p).conn.lock().ok().map(|g| g.is_some()))
+        .unwrap_or(false);
     append_diag_event(
         "lanstream_vcam64",
         if hr < 0 { "ERROR" } else { "INFO" },
         "VCamRun",
-        &format!("Filter Run (audio={} hr=0x{:08X})", f.is_audio, hr as u32),
-        &format!("{{\"audio\":{},\"hr\":\"0x{:08X}\"}}", f.is_audio, hr as u32),
+        &format!(
+            "Filter Run (audio={} video_conn={} audio_conn={} hr=0x{:08X})",
+            f.is_audio, video_connected, audio_connected, hr as u32
+        ),
+        &format!(
+            "{{\"audio\":{},\"video_connected\":{},\"audio_connected\":{},\"hr\":\"0x{:08X}\"}}",
+            f.is_audio, video_connected, audio_connected, hr as u32
+        ),
     );
     hr
 }
@@ -1282,7 +1369,7 @@ unsafe extern "system" fn filter_enum_pins(
     let e = Box::into_raw(Box::new(EnumPinsObj {
         vtbl: &IENUM_PINS_VTBL,
         ref_count: AtomicU32::new(1),
-        pin: (*f).pin,
+        filter: f,
         pos: AtomicU32::new(0),
     }));
     *pp_enum = e as *mut c_void;
@@ -1307,9 +1394,20 @@ unsafe extern "system" fn filter_find_pin(
     }
     let req = String::from_utf16_lossy(std::slice::from_raw_parts(id, len));
     let f = &*(this as *const CaptureFilter);
-    let pin_id = if f.is_audio { "Capture Audio" } else { "Capture" };
-    if req == pin_id || req == "0" {
-        *pp_pin = &mut (*f.pin).ipin_vtbl as *mut _ as *mut c_void;
+    let target = if f.is_audio {
+        match req.as_str() {
+            "Capture Audio" | "Audio" | "0" => f.pins[0],
+            _ => null_mut(),
+        }
+    } else {
+        match req.as_str() {
+            "Capture" | "0" => f.pins[0],
+            "Capture Audio" | "Audio" | "1" => f.pins[1],
+            _ => null_mut(),
+        }
+    };
+    if !target.is_null() {
+        *pp_pin = &mut (*target).ipin_vtbl as *mut _ as *mut c_void;
         f.add_ref_inner();
         S_OK
     } else {
@@ -2641,20 +2739,35 @@ unsafe fn mapper_register_filter(mapper: *mut c_void, is_audio: bool) -> i32 {
                 clsMinorType: &MEDIASUBTYPE_RGB32,
             },
         ];
-        let pin_reg = REGFILTERPINS2 {
-            dwFlags: REG_PINFLAG_B_OUTPUT,
-            cInstances: 4,
-            nMediaTypes: pin_types.len() as u32,
-            lpMediaType: pin_types.as_ptr(),
-            nMediums: 0,
-            lpMedium: null(),
-            clsPinCategory: &PIN_CATEGORY_CAPTURE,
+        let audio_pin_types = REGPINTYPES {
+            clsMajorType: &MEDIATYPE_AUDIO,
+            clsMinorType: &MEDIASUBTYPE_PCM,
         };
+        let pins_reg = [
+            REGFILTERPINS2 {
+                dwFlags: REG_PINFLAG_B_OUTPUT,
+                cInstances: 4,
+                nMediaTypes: pin_types.len() as u32,
+                lpMediaType: pin_types.as_ptr(),
+                nMediums: 0,
+                lpMedium: null(),
+                clsPinCategory: &PIN_CATEGORY_CAPTURE,
+            },
+            REGFILTERPINS2 {
+                dwFlags: REG_PINFLAG_B_OUTPUT,
+                cInstances: 4,
+                nMediaTypes: 1,
+                lpMediaType: &audio_pin_types,
+                nMediums: 0,
+                lpMedium: null(),
+                clsPinCategory: &PIN_CATEGORY_CAPTURE,
+            },
+        ];
         let rf2 = REGFILTER2 {
             dwVersion: 2,
             dwMerit: MERIT_DO_NOT_USE,
-            cPins2: 1,
-            rgPins2: &pin_reg,
+            cPins2: pins_reg.len() as u32,
+            rgPins2: pins_reg.as_ptr(),
         };
         let name_w = to_wide(VIDEO_FRIENDLY_NAME);
         reg_fn(
@@ -2760,6 +2873,9 @@ pub unsafe fn unregister_filters_in_registry() -> i32 {
 }
 
 #[cfg(test)]
+pub(crate) static COM_TEST_GUARD: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2812,5 +2928,156 @@ mod tests {
         );
         // k=0 uses index 0 (0,0) -> 0; k=1 uses index 1 (1000,3000) -> avg 2000
         assert_eq!(out_mono, vec![0, 2000]);
+    }
+
+    #[test]
+    fn composite_capture_filter_exposes_both_video_and_audio_capture_pins() {
+        let _guard = COM_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let locks_before = active_lock_count();
+
+        let mut cf_ptr: *mut c_void = null_mut();
+        assert_eq!(
+            unsafe { com_get_class_object(&CLSID_LANSTREAM_VIDEO, &IID_ICLASS_FACTORY, &mut cf_ptr) },
+            S_OK
+        );
+        let cf_vt = unsafe { &**(cf_ptr as *const *const IClassFactoryVtbl) };
+        let mut bf_ptr: *mut c_void = null_mut();
+        assert_eq!(
+            unsafe { (cf_vt.CreateInstance)(cf_ptr, null_mut(), &IID_IBASE_FILTER, &mut bf_ptr) },
+            S_OK
+        );
+        unsafe { com_release(cf_ptr) };
+
+        let bf_vt = unsafe { &**(bf_ptr as *const *const IBaseFilterVtbl) };
+        let mut ep_ptr: *mut c_void = null_mut();
+        assert_eq!(unsafe { (bf_vt.EnumPins)(bf_ptr, &mut ep_ptr) }, S_OK);
+        let ep_vt = unsafe { &**(ep_ptr as *const *const IEnumPinsVtbl) };
+
+        let mut pins = [null_mut(), null_mut()];
+        let mut fetched = 0u32;
+        assert_eq!(unsafe { (ep_vt.Next)(ep_ptr, 2, pins.as_mut_ptr(), &mut fetched) }, S_OK);
+        assert_eq!(fetched, 2);
+
+        let mut extra: *mut c_void = null_mut();
+        let mut extra_fetched = 0u32;
+        assert_eq!(
+            unsafe { (ep_vt.Next)(ep_ptr, 1, &mut extra, &mut extra_fetched) },
+            S_FALSE
+        );
+        assert_eq!(extra_fetched, 0);
+        unsafe { com_release(ep_ptr) };
+
+        let check_pin_cat_and_major = |pin_ptr: *mut c_void, expected_major: GUID| unsafe {
+            let p_vt = &**(pin_ptr as *const *const IPinVtbl);
+            let mut ks_ptr: *mut c_void = null_mut();
+            assert_eq!((p_vt.QueryInterface)(pin_ptr, &IID_IKS_PROPERTY_SET, &mut ks_ptr), S_OK);
+            let ks_vt = &**(ks_ptr as *const *const IKsPropertySetVtbl);
+            let mut cat = GUID_NULL;
+            let mut ret_b = 0u32;
+            assert_eq!(
+                (ks_vt.Get)(
+                    ks_ptr,
+                    &AMPROPSETID_PIN,
+                    0,
+                    null_mut(),
+                    0,
+                    &mut cat as *mut _ as *mut c_void,
+                    size_of::<GUID>() as u32,
+                    &mut ret_b,
+                ),
+                S_OK
+            );
+            assert_eq!(cat, PIN_CATEGORY_CAPTURE);
+            com_release(ks_ptr);
+
+            let mut em_ptr: *mut c_void = null_mut();
+            assert_eq!((p_vt.EnumMediaTypes)(pin_ptr, &mut em_ptr), S_OK);
+            let em_vt = &**(em_ptr as *const *const IEnumMediaTypesVtbl);
+            let mut mt: *mut AM_MEDIA_TYPE = null_mut();
+            let mut mf = 0u32;
+            assert_eq!((em_vt.Next)(em_ptr, 1, &mut mt, &mut mf), S_OK);
+            assert_eq!(mf, 1);
+            assert_eq!((*mt).majortype, expected_major);
+            delete_media_type(mt);
+            com_release(em_ptr);
+        };
+
+        check_pin_cat_and_major(pins[0], MEDIATYPE_VIDEO);
+        check_pin_cat_and_major(pins[1], MEDIATYPE_AUDIO);
+
+        // Verify FindPin resolves both pins by ID and index.
+        for (id, expected_pin) in [
+            ("Capture", pins[0]),
+            ("0", pins[0]),
+            ("Capture Audio", pins[1]),
+            ("Audio", pins[1]),
+            ("1", pins[1]),
+        ] {
+            let wide = to_wide(id);
+            let mut found: *mut c_void = null_mut();
+            assert_eq!(unsafe { (bf_vt.FindPin)(bf_ptr, wide.as_ptr(), &mut found) }, S_OK);
+            assert_eq!(found, expected_pin);
+            unsafe { com_release(found) };
+        }
+
+        // Simulate TikTok GetClosestAudioMediaType + IAMBufferNegotiation + SetFormat on Pin 1.
+        let p1_vt = unsafe { &**(pins[1] as *const *const IPinVtbl) };
+        let mut sc_ptr: *mut c_void = null_mut();
+        assert_eq!(
+            unsafe { (p1_vt.QueryInterface)(pins[1], &IID_IAM_STREAM_CONFIG, &mut sc_ptr) },
+            S_OK
+        );
+        let sc_vt = unsafe { &**(sc_ptr as *const *const IAMStreamConfigVtbl) };
+        let (mut count, mut cap_sz) = (0i32, 0i32);
+        assert_eq!(unsafe { (sc_vt.GetNumberOfCapabilities)(sc_ptr, &mut count, &mut cap_sz) }, S_OK);
+        assert_eq!(count, AUDIO_CAP_PRESETS.len() as i32);
+        assert_eq!(cap_sz, size_of::<AUDIO_STREAM_CONFIG_CAPS>() as i32);
+
+        let mut mt: *mut AM_MEDIA_TYPE = null_mut();
+        let mut scc_buf = [0u8; size_of::<AUDIO_STREAM_CONFIG_CAPS>()];
+        assert_eq!(
+            unsafe { (sc_vt.GetStreamCaps)(sc_ptr, 0, &mut mt, scc_buf.as_mut_ptr()) },
+            S_OK
+        );
+        unsafe {
+            assert_eq!((*mt).majortype, MEDIATYPE_AUDIO);
+            assert_eq!((*mt).subtype, MEDIASUBTYPE_PCM);
+            let wfx = std::ptr::read_unaligned((*mt).pbFormat as *const WAVEFORMATEX);
+            let (fmt_tag, hz, ch, bps) = (
+                wfx.wFormatTag,
+                wfx.nSamplesPerSec,
+                wfx.nChannels,
+                wfx.wBitsPerSample,
+            );
+            assert_eq!(fmt_tag, WAVE_FORMAT_PCM);
+            assert_eq!(hz, 44_100);
+            assert_eq!(ch, 2);
+            assert_eq!(bps, 16);
+        }
+
+        let mut bn_ptr: *mut c_void = null_mut();
+        assert_eq!(
+            unsafe { (p1_vt.QueryInterface)(pins[1], &IID_IAM_BUFFER_NEGOTIATION, &mut bn_ptr) },
+            S_OK
+        );
+        let bn_vt = unsafe { &**(bn_ptr as *const *const IAMBufferNegotiationVtbl) };
+        let req_props = ALLOCATOR_PROPERTIES {
+            cBuffers: 4,
+            cbBuffer: 4096,
+            cbAlign: 1,
+            cbPrefix: 0,
+        };
+        assert_eq!(unsafe { (bn_vt.SuggestAllocatorProperties)(bn_ptr, &req_props) }, S_OK);
+        assert_eq!(unsafe { (sc_vt.SetFormat)(sc_ptr, mt) }, S_OK);
+
+        unsafe {
+            delete_media_type(mt);
+            assert_eq!(com_release(bn_ptr), 4);
+            assert_eq!(com_release(sc_ptr), 3);
+            assert_eq!(com_release(pins[0]), 2);
+            assert_eq!(com_release(pins[1]), 1);
+            assert_eq!(com_release(bf_ptr), 0);
+        }
+        assert_eq!(active_lock_count(), locks_before);
     }
 }

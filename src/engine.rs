@@ -1065,7 +1065,7 @@ impl ReceiverSession {
         })
     }
 
-    pub fn stop(mut self) {
+    fn stop_inner(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
         if let Some(h) = self.supervisor.take() {
             let _ = h.join();
@@ -1076,9 +1076,19 @@ impl ReceiverSession {
         lanstream_shm::mark_all_shm_stopped();
     }
 
+    pub fn stop(mut self) {
+        self.stop_inner();
+    }
+
     #[cfg(test)]
     pub fn child_pid(&self) -> Option<u32> {
         self.child_pid_slot.lock().ok().and_then(|g| *g)
+    }
+}
+
+impl Drop for ReceiverSession {
+    fn drop(&mut self) {
+        self.stop_inner();
     }
 }
 
@@ -1340,7 +1350,7 @@ size=0
         use std::ptr::{null, null_mut};
 
         #[repr(C)]
-        #[derive(Clone, Copy, PartialEq, Eq)]
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
         struct Guid {
             d1: u32,
             d2: u16,
@@ -1372,6 +1382,7 @@ size=0
         extern "system" {
             fn CoInitializeEx(pvReserved: *const c_void, dwCoInit: u32) -> i32;
             fn CoUninitialize();
+            fn CoTaskMemFree(pv: *mut c_void);
             fn CoCreateInstance(
                 rclsid: *const Guid,
                 pUnkOuter: *const c_void,
@@ -1469,6 +1480,43 @@ size=0
             d3: 0x11D0,
             d4: [0xA1, 0x8C, 0x00, 0xA0, 0xC9, 0x11, 0x89, 0x56],
         };
+        const IID_IKS_PROPERTY_SET: Guid = Guid {
+            d1: 0x31EF_AC30,
+            d2: 0x515C,
+            d3: 0x11D0,
+            d4: [0xA9, 0xAA, 0x00, 0xAA, 0x00, 0x61, 0xBE, 0x93],
+        };
+        const IID_IAM_BUFFER_NEGOTIATION: Guid = Guid {
+            d1: 0x56ED_71A0,
+            d2: 0xAF5F,
+            d3: 0x11D0,
+            d4: [0xB3, 0xF0, 0x00, 0xAA, 0x00, 0x37, 0x61, 0xC5],
+        };
+        const AMPROPSETID_PIN: Guid = Guid {
+            d1: 0x9B00_F101,
+            d2: 0x1567,
+            d3: 0x11D1,
+            d4: [0xB3, 0xF1, 0x00, 0xAA, 0x00, 0x37, 0x61, 0xC5],
+        };
+        const PIN_CATEGORY_CAPTURE: Guid = Guid {
+            d1: 0xFB6C_4281,
+            d2: 0x0353,
+            d3: 0x11D1,
+            d4: [0x90, 0x5F, 0x00, 0x00, 0xC0, 0xCC, 0x16, 0xBA],
+        };
+        const MEDIATYPE_AUDIO: Guid = Guid {
+            d1: 0x7364_7561,
+            d2: 0x0000,
+            d3: 0x0010,
+            d4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
+        };
+        #[repr(C)]
+        struct AllocatorPropsRaw {
+            c_buffers: i32,
+            cb_buffer: i32,
+            cb_align: i32,
+            cb_prefix: i32,
+        }
 
         unsafe fn com_rel(obj: *mut c_void) {
             if !obj.is_null() {
@@ -1734,9 +1782,76 @@ size=0
             let ep_next: extern "system" fn(*mut c_void, u32, *mut *mut c_void, *mut u32) -> i32 =
                 std::mem::transmute(*ep_vt.add(3));
             let mut out_pin: *mut c_void = null_mut();
+            let mut comp_aud_pin: *mut c_void = null_mut();
             let mut pf = 0u32;
             assert_eq!(ep_next(ep, 1, &mut out_pin, &mut pf), 0);
+            assert_eq!(pf, 1);
+            assert_eq!(ep_next(ep, 1, &mut comp_aud_pin, &mut pf), 0);
+            assert_eq!(pf, 1);
             com_rel(ep);
+
+            // Verify Pin 1 on CLSID_LANSTREAM_VIDEO is a PIN_CATEGORY_CAPTURE + MEDIATYPE_AUDIO pin (TikTok composite mode)
+            let ca_vt = *(comp_aud_pin as *const *const *const c_void);
+            let ca_qi: extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 =
+                std::mem::transmute(*ca_vt.add(0));
+            let ca_connect: extern "system" fn(*mut c_void, *mut c_void, *const c_void) -> i32 =
+                std::mem::transmute(*ca_vt.add(3));
+            let ca_disconnect: extern "system" fn(*mut c_void) -> i32 =
+                std::mem::transmute(*ca_vt.add(5));
+            let ca_enum_mt: extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                std::mem::transmute(*ca_vt.add(12));
+
+            let mut ks_ptr: *mut c_void = null_mut();
+            assert_eq!(ca_qi(comp_aud_pin, &IID_IKS_PROPERTY_SET, &mut ks_ptr), 0);
+            let ks_vt = *(ks_ptr as *const *const *const c_void);
+            let ks_get: extern "system" fn(*mut c_void, *const Guid, u32, *mut c_void, u32, *mut c_void, u32, *mut u32) -> i32 =
+                std::mem::transmute(*ks_vt.add(4));
+            let mut pin_cat = Guid { d1: 0, d2: 0, d3: 0, d4: [0; 8] };
+            let mut pin_cat_bytes = 0u32;
+            assert_eq!(
+                ks_get(
+                    ks_ptr,
+                    &AMPROPSETID_PIN,
+                    0,
+                    null_mut(),
+                    0,
+                    &mut pin_cat as *mut _ as *mut c_void,
+                    size_of::<Guid>() as u32,
+                    &mut pin_cat_bytes,
+                ),
+                0
+            );
+            assert_eq!(pin_cat, PIN_CATEGORY_CAPTURE);
+            com_rel(ks_ptr);
+
+            let mut em_ptr: *mut c_void = null_mut();
+            assert_eq!(ca_enum_mt(comp_aud_pin, &mut em_ptr), 0);
+            let em_vt = *(em_ptr as *const *const *const c_void);
+            let em_next: extern "system" fn(*mut c_void, u32, *mut *mut AmMediaTypeRaw, *mut u32) -> i32 =
+                std::mem::transmute(*em_vt.add(3));
+            let mut amt: *mut AmMediaTypeRaw = null_mut();
+            let mut amt_f = 0u32;
+            assert_eq!(em_next(em_ptr, 1, &mut amt, &mut amt_f), 0);
+            assert_eq!((*amt).majortype, MEDIATYPE_AUDIO);
+            if (*amt).cb_format > 0 && !(*amt).pb_format.is_null() {
+                CoTaskMemFree((*amt).pb_format as *mut c_void);
+            }
+            CoTaskMemFree(amt as *mut c_void);
+            com_rel(em_ptr);
+
+            let mut bn_ptr: *mut c_void = null_mut();
+            assert_eq!(ca_qi(comp_aud_pin, &IID_IAM_BUFFER_NEGOTIATION, &mut bn_ptr), 0);
+            let bn_vt = *(bn_ptr as *const *const *const c_void);
+            let bn_suggest: extern "system" fn(*mut c_void, *const AllocatorPropsRaw) -> i32 =
+                std::mem::transmute(*bn_vt.add(3));
+            let req_props = AllocatorPropsRaw {
+                c_buffers: 4,
+                cb_buffer: 4096,
+                cb_align: 1,
+                cb_prefix: 0,
+            };
+            assert_eq!(bn_suggest(bn_ptr, &req_props), 0);
+            com_rel(bn_ptr);
 
             let make_sink = |accept_subtype: Guid, req_audio_hz: u32| -> *mut TestSink {
                 Box::into_raw(Box::new(TestSink {
@@ -1788,9 +1903,11 @@ size=0
             assert_eq!(op_disconnect(out_pin), 0);
             sink_rel(mjpg_sink as *mut c_void);
 
-            // 3. Connect NV12 sink & start live Sunshine + Cloaked Moonlight!
+            // 3. Connect NV12 Video Pin 0 AND Composite Audio Pin 1 (44.1 kHz, 4096B) on the SAME video_filter!
             let sink = make_sink(MEDIASUBTYPE_NV12, 0);
+            let comp_aud_sink = make_sink(MEDIASUBTYPE_PCM, 44_100);
             assert_eq!(op_connect(out_pin, sink as *mut c_void, null()), 0);
+            assert_eq!(ca_connect(comp_aud_pin, comp_aud_sink as *mut c_void, null()), 0);
             assert_eq!(vf_run(video_filter, 0), 0);
 
             // Verify Audio filter also connects & streams 44100 Hz 2ch PCM (TikTok default)
@@ -1915,7 +2032,16 @@ size=0
                 "Delivered NV12 frame must contain non-blank pixels from host screen"
             );
 
-            // Deadlock-free Stop < 500ms check
+            // Deadlock-free Stop < 500ms check + verify both standalone audio and composite Pin 1 audio
+            assert!(
+                (*comp_aud_sink).received_count.load(Ordering::Acquire) >= 4,
+                "Composite video_filter Pin 1 must deliver 44.1kHz PCM samples"
+            );
+            assert_eq!(
+                (*comp_aud_sink).last_byte_len.load(Ordering::Acquire),
+                4096,
+                "Composite audio pin must honor TikTok 4096-byte (1024-frame) IAMBufferNegotiation chunk size"
+            );
             assert!((*aud_sink).received_count.load(Ordering::Acquire) >= 2, "Audio filter must deliver 44.1kHz PCM samples");
             assert_eq!(a_stop(audio_filter), 0);
             assert_eq!(ap_disconnect(a_pin), 0);
@@ -1926,9 +2052,12 @@ size=0
             let t0 = Instant::now();
             assert_eq!(vf_stop(video_filter), 0);
             assert!(t0.elapsed() < Duration::from_millis(500), "DirectShow Stop took {:?}", t0.elapsed());
+            assert_eq!(ca_disconnect(comp_aud_pin), 0);
             assert_eq!(op_disconnect(out_pin), 0);
+            com_rel(comp_aud_pin);
             com_rel(out_pin);
             com_rel(video_filter);
+            sink_rel(comp_aud_sink as *mut c_void);
             sink_rel(sink as *mut c_void);
 
             let diag_log = std::fs::read_to_string(lanstream_shm::diag_events_file_path()).unwrap_or_default();
@@ -1950,19 +2079,92 @@ size=0
         }
     }
 
-    #[test]
-    #[ignore]
-    fn live_e2e_unlimited_fhd_nas_recording_and_disconnect_finalize() {
-        use crate::recorder::{NasVaultServer, RecordTarget, RecorderOpts, RecorderSession};
+    unsafe fn assert_mp4_playable_via_mf(saved_mp4: &Path) {
         use windows::core::PCWSTR;
         use windows::Win32::Media::MediaFoundation::{
             IMFSourceReader, MFCreateSourceReaderFromURL, MFShutdown, MFStartup,
             MFSTARTUP_NOSOCKET, MF_MT_FRAME_SIZE, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
             MF_SOURCE_READER_FIRST_VIDEO_STREAM,
         };
-        use windows::Win32::System::Com::{
-            CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED,
-        };
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+        let co = CoInitializeEx(None, COINIT_MULTITHREADED);
+        MFStartup(0x0002_0070, MFSTARTUP_NOSOCKET).expect("MFStartup ok");
+
+        let wide_path: Vec<u16> = saved_mp4
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let reader: IMFSourceReader =
+            MFCreateSourceReaderFromURL(PCWSTR(wide_path.as_ptr()), None)
+                .expect("Windows MFCreateSourceReaderFromURL must open saved fMP4 cleanly");
+
+        let v_idx = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+        let a_idx = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+        let v_mt = reader
+            .GetNativeMediaType(v_idx, 0)
+            .expect("Video native media type present in MP4");
+        let frame_size = v_mt
+            .GetUINT64(&MF_MT_FRAME_SIZE)
+            .expect("MF_MT_FRAME_SIZE readable");
+        let vw = (frame_size >> 32) as u32;
+        let vh = (frame_size & 0xFFFF_FFFF) as u32;
+        assert_eq!((vw, vh), (1920, 1080), "MP4 video dimensions must be 1920x1080");
+
+        let _a_mt = reader
+            .GetNativeMediaType(a_idx, 0)
+            .expect("AAC audio native media type present in MP4");
+
+        let mut v_samples_read = 0usize;
+        for _ in 0..15 {
+            let mut flags = 0u32;
+            let mut sample = None;
+            reader
+                .ReadSample(v_idx, 0, None, Some(&mut flags), None, Some(&mut sample))
+                .expect("ReadSample video ok");
+            if sample.is_some() {
+                v_samples_read += 1;
+            }
+            if v_samples_read >= 5 {
+                break;
+            }
+        }
+        assert!(
+            v_samples_read >= 5,
+            "Expected >= 5 video samples readable by Windows MF, got {v_samples_read}"
+        );
+
+        let mut a_samples_read = 0usize;
+        for _ in 0..10 {
+            let mut flags = 0u32;
+            let mut sample = None;
+            reader
+                .ReadSample(a_idx, 0, None, Some(&mut flags), None, Some(&mut sample))
+                .expect("ReadSample audio ok");
+            if sample.is_some() {
+                a_samples_read += 1;
+            }
+            if a_samples_read >= 2 {
+                break;
+            }
+        }
+        assert!(
+            a_samples_read >= 2,
+            "Expected >= 2 AAC audio samples readable by Windows MF, got {a_samples_read}"
+        );
+
+        drop(reader);
+        let _ = MFShutdown();
+        if co.is_ok() {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn live_e2e_unlimited_fhd_nas_recording_and_disconnect_finalize() {
+        use crate::recorder::{NasVaultServer, RecordTarget, RecorderOpts, RecorderSession};
 
         let vendor = resolve_vendor_paths();
         assert!(vendor.sunshine_exe.exists(), "sunshine.exe missing");
@@ -2072,7 +2274,6 @@ size=0
         )
         .expect("ReceiverSession should start");
 
-        // Wait until RecorderSession captures >= 90 video frames and > 100 KB streamed to NAS.
         let mut captured_live = false;
         for _ in 0..240 {
             let rst = recorder.status();
@@ -2093,11 +2294,10 @@ size=0
         assert_eq!((rec_st.width, rec_st.height), (1920, 1080));
         assert!(!rec_st.using_spool_failover);
 
-        // Simulate Máy 1 abrupt disconnect while Máy 2 capture stays open -> auto-finalize MP4!
         sender.stop();
 
         let mut finalized_on_disconnect = false;
-        for _ in 0..100 {
+        for _ in 0..220 {
             let rst = recorder.status();
             let nst = nas_srv.stats();
             if !rst.recording && rst.segments_saved >= 1 && nst.active_streams == 0 && nst.files_saved >= 1 {
@@ -2121,7 +2321,6 @@ size=0
         let nas_stats = nas_srv.stats();
         nas_srv.stop();
 
-        // Find the saved MP4 inside NAS vault and validate real Windows Media Foundation playback!
         let saved_mp4 = fs::read_dir(&vault_dir)
             .unwrap()
             .flatten()
@@ -2133,72 +2332,211 @@ size=0
         assert!(nas_stats.files_saved >= 1);
 
         unsafe {
-            let co = CoInitializeEx(None, COINIT_MULTITHREADED);
-            MFStartup(0x0002_0070, MFSTARTUP_NOSOCKET).expect("MFStartup ok");
-
-            let wide_path: Vec<u16> = saved_mp4
-                .to_string_lossy()
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let reader: IMFSourceReader =
-                MFCreateSourceReaderFromURL(PCWSTR(wide_path.as_ptr()), None)
-                    .expect("Windows MFCreateSourceReaderFromURL must open saved fMP4 cleanly");
-
-            let v_idx = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-            let a_idx = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
-            let v_mt = reader
-                .GetNativeMediaType(v_idx, 0)
-                .expect("Video native media type present in MP4");
-            let frame_size = v_mt
-                .GetUINT64(&MF_MT_FRAME_SIZE)
-                .expect("MF_MT_FRAME_SIZE readable");
-            let vw = (frame_size >> 32) as u32;
-            let vh = (frame_size & 0xFFFF_FFFF) as u32;
-            assert_eq!((vw, vh), (1920, 1080), "MP4 video dimensions must be 1920x1080");
-
-            let _a_mt = reader
-                .GetNativeMediaType(a_idx, 0)
-                .expect("AAC audio native media type present in MP4");
-
-            let mut v_samples_read = 0usize;
-            for _ in 0..15 {
-                let mut flags = 0u32;
-                let mut sample = None;
-                reader
-                    .ReadSample(v_idx, 0, None, Some(&mut flags), None, Some(&mut sample))
-                    .expect("ReadSample video ok");
-                if sample.is_some() {
-                    v_samples_read += 1;
-                }
-                if v_samples_read >= 5 {
-                    break;
-                }
-            }
-            assert!(v_samples_read >= 5, "Expected >= 5 video samples readable by Windows MF, got {v_samples_read}");
-
-            let mut a_samples_read = 0usize;
-            for _ in 0..10 {
-                let mut flags = 0u32;
-                let mut sample = None;
-                reader
-                    .ReadSample(a_idx, 0, None, Some(&mut flags), None, Some(&mut sample))
-                    .expect("ReadSample audio ok");
-                if sample.is_some() {
-                    a_samples_read += 1;
-                }
-                if a_samples_read >= 2 {
-                    break;
-                }
-            }
-            assert!(a_samples_read >= 2, "Expected >= 2 AAC audio samples readable by Windows MF, got {a_samples_read}");
-
-            drop(reader);
-            let _ = MFShutdown();
-            if co.is_ok() {
-                CoUninitialize();
-            }
+            assert_mp4_playable_via_mf(&saved_mp4);
         }
+
+        let _ = fs::remove_dir_all(&base);
+        if let Some(ref d) = moonlight_state_dir {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn live_e2e_real_linux_nas_192_168_1_200_if_online() {
+        use crate::discovery::{
+            probe_manual_nas_ip, NasScanner, LAN_NAS_DISCOVERY_PORT, LAN_NAS_PORT,
+        };
+        use crate::recorder::{RecordTarget, RecorderOpts, RecorderSession};
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        let Ok(probed) = probe_manual_nas_ip("192.168.1.200", LAN_NAS_PORT) else {
+            return;
+        };
+        assert_eq!(probed.host_name, "NAS-N150");
+
+        let nas_scanner = NasScanner::start(LAN_NAS_DISCOVERY_PORT, LAN_NAS_PORT)
+            .expect("NasScanner should start");
+        let mut udp_discovered = false;
+        for _ in 0..30 {
+            if nas_scanner
+                .nodes()
+                .iter()
+                .any(|n| n.ip == "192.168.1.200" && n.nas_port == LAN_NAS_PORT)
+            {
+                udp_discovered = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+        nas_scanner.stop();
+        assert!(
+            udp_discovered,
+            "NasScanner must discover real Linux NAS at 192.168.1.200"
+        );
+
+        let vendor = resolve_vendor_paths();
+        let base = std::env::temp_dir().join("lanstream_real_linux_nas_e2e");
+        let spool_dir = base.join("spool");
+        let state_dir = base.join("sender_state");
+        let moonlight_state_dir = vendor
+            .moonlight_exe
+            .parent()
+            .map(|p| p.join("Moonlight Game Streaming Project"));
+        let _ = fs::remove_dir_all(&base);
+        if let Some(ref d) = moonlight_state_dir {
+            let _ = fs::remove_dir_all(d);
+        }
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let hw = detect_gpus_and_displays();
+        let sender = SenderSession::start(
+            &vendor.sunshine_exe,
+            &state_dir,
+            "real-nas-e2e-host",
+            "REAL-NAS-PC1",
+            &hw.primary_gpu,
+            60,
+            "auto",
+            "auto",
+            hw.has_nvidia,
+            crate::win_native::get_windows_build_number(),
+            true,
+            "",
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        )
+        .expect("SenderSession should boot");
+
+        let scanner = Arc::new(Mutex::new(Some(
+            ReceiverScanner::start(LAN_DISCOVERY_PORT, LAN_PAIR_PORT).unwrap(),
+        )));
+        let mut found = None;
+        for _ in 0..35 {
+            if let Some(h) = scanner
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .find_by_host_id("real-nas-e2e-host")
+            {
+                found = Some(h);
+                break;
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+        let mut host = found.expect("Scanner should discover loopback SenderSession");
+        host.ip = "127.0.0.1".to_owned();
+
+        let recorder = RecorderSession::start(
+            RecorderOpts {
+                target: RecordTarget::LanStreamNas {
+                    endpoint: "192.168.1.200:48197".to_owned(),
+                },
+                min_free_gb: 0,
+                split_minutes: 0,
+                spool_dir,
+                host_label: "REAL-NAS-PC1".to_owned(),
+            },
+            Arc::new(|_| {}),
+        )
+        .expect("RecorderSession should arm for real NAS");
+
+        let rec = ReceiverSession::start(
+            vendor.moonlight_exe.clone(),
+            ReceiverLaunchOpts {
+                host,
+                client_name: "REAL-NAS-PC2".to_owned(),
+                tap_dll: vendor.tap_dll.clone(),
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                bitrate_kbps: 20_000,
+                display_mode: "windowed".to_owned(),
+                video_codec: "H.264".to_owned(),
+                audio_device: "vcam".to_owned(),
+                available_audio: vec![],
+                virtual_capture_card: true,
+                prevent_minimize_freeze: true,
+                auto_reconnect: false,
+            },
+            Arc::clone(&scanner),
+            Arc::new(|_, _| {}),
+            Arc::new(|_| {}),
+        )
+        .expect("ReceiverSession should start");
+
+        let mut active_file = String::new();
+        let mut captured_live = false;
+        for _ in 0..240 {
+            let rst = recorder.status();
+            if rst.recording && rst.video_frames >= 90 && rst.bytes_written >= 100_000 {
+                active_file = rst.active_file.clone();
+                captured_live = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+        assert!(captured_live, "Expected >= 90 live frames sent to 192.168.1.200 NAS: {:?}", recorder.status());
+        assert!(!recorder.status().using_spool_failover);
+
+        sender.stop();
+        let mut finalized = false;
+        for _ in 0..220 {
+            let rst = recorder.status();
+            if !rst.recording && rst.segments_saved >= 1 {
+                finalized = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(finalized, "Expected RecorderSession auto-finalize on disconnect");
+
+        recorder.stop();
+        rec.stop();
+        if let Some(sc) = scanner.lock().unwrap().take() {
+            sc.stop();
+        }
+
+        let z_path = Path::new(r"Z:\LANStream").join(&active_file);
+        assert!(z_path.exists(), "Recorded MP4 should appear at Z:\\LANStream\\{active_file}");
+        let z_meta = fs::metadata(&z_path).unwrap();
+        assert!(z_meta.len() >= 100_000);
+
+        unsafe {
+            assert_mp4_playable_via_mf(&z_path);
+        }
+
+        let http_exchange = |req: &str| -> String {
+            let mut s = TcpStream::connect("192.168.1.200:48199").expect("connect :48199 ok");
+            s.write_all(req.as_bytes()).unwrap();
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+
+        let list_resp = http_exchange(
+            "GET /api/files HTTP/1.1\r\nHost: 192.168.1.200:48199\r\nConnection: close\r\n\r\n",
+        );
+        assert!(list_resp.contains(&active_file), "HTTP /api/files must list {active_file}");
+
+        let range_req = format!(
+            "GET /media/{active_file} HTTP/1.1\r\nHost: 192.168.1.200:48199\r\nRange: bytes=0-1023\r\nConnection: close\r\n\r\n"
+        );
+        let range_resp = http_exchange(&range_req);
+        assert!(
+            range_resp.starts_with("HTTP/1.1 206 Partial Content"),
+            "Expected HTTP 206 Range reply for {active_file}, got {}",
+            range_resp.lines().next().unwrap_or("")
+        );
+
+        let del_req = format!(
+            "DELETE /api/files/{active_file} HTTP/1.1\r\nHost: 192.168.1.200:48199\r\nConnection: close\r\n\r\n"
+        );
+        let del_resp = http_exchange(&del_req);
+        assert!(del_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(!z_path.exists(), "Test MP4 cleanup should remove Z:\\LANStream\\{active_file}");
 
         let _ = fs::remove_dir_all(&base);
         if let Some(ref d) = moonlight_state_dir {

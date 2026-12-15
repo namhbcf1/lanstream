@@ -1149,12 +1149,73 @@ impl LanStreamApp {
         }
     }
 
+    fn extract_host_only(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with(r"\\") {
+            return trimmed
+                .trim_start_matches('\\')
+                .split('\\')
+                .find(|s| !s.is_empty())
+                .map(|s| s.to_owned());
+        }
+        let host = trimmed.split(':').next().unwrap_or("").trim();
+        if host.is_empty() {
+            None
+        } else {
+            Some(host.to_owned())
+        }
+    }
+
+    fn resolve_nas_endpoint_ip(&self) -> Option<String> {
+        if let Some(ip) = Self::extract_host_only(&self.settings.record_nas_ip) {
+            return Some(ip);
+        }
+        if !self.settings.record_use_lan_nas && self.settings.record_path.trim().starts_with(r"\\")
+        {
+            if let Some(ip) = Self::extract_host_only(&self.settings.record_path) {
+                return Some(ip);
+            }
+        }
+        if let Some(first) = self.discovered_nas.first() {
+            return Some(first.ip.clone());
+        }
+        if self.nas_server.is_some() {
+            return Some("127.0.0.1".to_owned());
+        }
+        None
+    }
+
+    fn resolve_explorer_folder(&self) -> Option<String> {
+        if !self.settings.record_use_lan_nas {
+            let trimmed = self.settings.record_path.trim();
+            return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        if Path::new(r"Z:\LANStream").exists() {
+            return Some(r"Z:\LANStream".to_owned());
+        }
+        self.resolve_nas_endpoint_ip()
+            .map(|ip| format!(r"\\{ip}\NAS\LANStream"))
+    }
+
+    fn open_nas_replay_browser(&mut self) {
+        let Some(ip) = self.resolve_nas_endpoint_ip() else {
+            self.push_log("Chưa có địa chỉ Kho NAS để mở trình xem Replay Web.".to_owned());
+            return;
+        };
+        let url = format!("http://{ip}:48199");
+        telemetry::open_url_in_browser(&url);
+        self.push_log(format!("Đang mở trình xem Replay FHD trên NAS: {url}"));
+    }
+
     fn open_folder_in_explorer(&mut self, dir_str: &str) {
         let trimmed = dir_str.trim();
         if trimmed.is_empty() {
             return;
         }
-        if !trimmed.starts_with(r"\\") {
+        if !trimmed.starts_with(r"\\") && !Path::new(trimmed).exists() {
             let _ = std::fs::create_dir_all(trimmed);
         }
         if let Err(e) = std::process::Command::new("explorer.exe").arg(trimmed).spawn() {
@@ -1416,6 +1477,7 @@ impl LanStreamApp {
                     shot.step = 2;
                     self.settings.mode = TabMode::NasVault;
                 } else {
+                    self.screenshot = Some(shot);
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                     return;
                 }
@@ -2281,11 +2343,18 @@ impl LanStreamApp {
                         self.start_recorder();
                     }
 
-                    if !self.settings.record_use_lan_nas && !self.settings.record_path.trim().is_empty()
-                    {
+                    if let Some(folder) = self.resolve_explorer_folder() {
                         if compact_button(ui, "Mở Thư Mục", false, true).clicked() {
-                            let p = self.settings.record_path.clone();
-                            self.open_folder_in_explorer(&p);
+                            self.open_folder_in_explorer(&folder);
+                        }
+                    }
+
+                    if self.resolve_nas_endpoint_ip().is_some() {
+                        if compact_button(ui, "Xem Replay", false, true)
+                            .on_hover_text("Mở giao diện xem lại & tải video FHD trực tiếp trên NAS (:48199)")
+                            .clicked()
+                        {
+                            self.open_nas_replay_browser();
                         }
                     }
                 });
@@ -2387,12 +2456,19 @@ impl LanStreamApp {
                     }
                 } else {
                     ui.horizontal(|ui| {
-                        let combo_lbl = if self.discovered_nas.is_empty() {
-                            "Chưa tự thấy Kho NAS trong LAN".to_owned()
-                        } else if let Some(n) = self.discovered_nas.first() {
+                        let matched_nas = self.discovered_nas.iter().find(|n| {
+                            self.settings
+                                .record_nas_ip
+                                .trim()
+                                .split(':')
+                                .next()
+                                .map(|h| !h.is_empty() && h.eq_ignore_ascii_case(&n.ip))
+                                .unwrap_or(false)
+                        });
+                        let combo_lbl = if let Some(n) = matched_nas.or_else(|| self.discovered_nas.first()) {
                             format!("{} ({}) | {} GB trống", n.host_name, n.ip, n.free_gb)
                         } else {
-                            "Chọn Kho NAS".to_owned()
+                            "Chưa tự thấy Kho NAS trong LAN".to_owned()
                         };
                         ComboBox::from_id_salt("rec_nas_list")
                             .width(260.0)

@@ -680,7 +680,7 @@ impl RecorderSession {
             .unwrap_or_default()
     }
 
-    pub fn stop(mut self) {
+    fn stop_inner(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
         if let Some(h) = self.mux_thread.take() {
             let _ = h.join();
@@ -688,6 +688,16 @@ impl RecorderSession {
         if let Some(h) = self.writer_thread.take() {
             let _ = h.join();
         }
+    }
+
+    pub fn stop(mut self) {
+        self.stop_inner();
+    }
+}
+
+impl Drop for RecorderSession {
+    fn drop(&mut self) {
+        self.stop_inner();
     }
 }
 
@@ -1480,8 +1490,8 @@ fn run_mux_thread(
                 }
             }
 
-            // ActiveSegment not started yet: run 4-frame PendingInit confirmation
-            // (filters Moonlight's initial 1-frame 1280x720 decode probe).
+            // ActiveSegment not started yet: run 10-frame PendingInit confirmation
+            // (filters Moonlight's initial 1280x720 decode probe sequence before RTSP 1080p).
             let (w, h) = match dims {
                 Some(d) => d,
                 None => continue,
@@ -1500,13 +1510,13 @@ fn run_mux_thread(
                 height: h,
                 au,
             });
-            if pending.len() > 24 {
+            if pending.len() > 64 {
                 pending.remove(0);
             }
 
             let have_keyframe = pending.iter().any(|p| p.au.is_keyframe);
             let have_params = pending.iter().any(|p| p.au.sps.is_some() && p.au.pps.is_some());
-            if pending.len() >= 4 && have_keyframe && have_params {
+            if pending.len() >= 10 && have_keyframe && have_params {
                 let first_kf_idx = pending
                     .iter()
                     .position(|p| p.au.is_keyframe)

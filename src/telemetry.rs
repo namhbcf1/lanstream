@@ -53,11 +53,15 @@ struct IngestPayload<'a> {
     events: &'a [PendingDiagEvent],
 }
 
-pub fn open_online_logs_browser() {
+pub fn open_url_in_browser(url: &str) {
     let _ = Command::new("cmd.exe")
-        .args(["/C", "start", "", CLOUD_LOGS_URL])
+        .args(["/C", "start", "", url])
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
+}
+
+pub fn open_online_logs_browser() {
+    open_url_in_browser(CLOUD_LOGS_URL);
 }
 
 pub fn tiktok_logs_dir() -> Option<PathBuf> {

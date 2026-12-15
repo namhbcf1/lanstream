@@ -1,0 +1,17 @@
+[Unit]
+Description=LANStream NAS High-Speed Recorder Vault & FHD Replay Portal
+After=network-online.target smbd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nas
+Group=nas
+UMask=0002
+WorkingDirectory=/opt/lanstream-nas
+ExecStart=/usr/bin/python3 /opt/lanstream-nas/lanstream_nas_daemon.py --dir /DATA/LANStream --host-name NAS-N150 --host-id nas-192-168-1-200 --tcp-port 48197 --udp-port 48198 --http-port 48199 --min-free-gb 15
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

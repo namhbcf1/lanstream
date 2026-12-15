@@ -577,19 +577,25 @@ impl ShmAudioReader {
         }
 
         fence(Ordering::Acquire);
+        let target_cushion = (frames_needed + 960).min(AUDIO_RING_FRAMES / 2) as u64;
+        let max_lag = (frames_needed * 4 + 2400)
+            .clamp(target_cushion as usize, AUDIO_RING_FRAMES - 480) as u64;
         if *read_cursor == 0
             || *read_cursor > write_pos
-            || write_pos.saturating_sub(*read_cursor) > 2400
+            || write_pos.saturating_sub(*read_cursor) > max_lag
         {
-            // Keep ~10ms buffer cushion (480 frames @ 48kHz) on initial sync or overflow.
-            *read_cursor = write_pos.saturating_sub(480);
+            *read_cursor = write_pos.saturating_sub(target_cushion);
         }
 
         let avail = (write_pos - *read_cursor) as usize;
         let take = avail.min(frames_needed);
+        let pad_frames = frames_needed - take;
+        if pad_frames > 0 {
+            out_stereo_i16[..pad_frames * 2].fill(0);
+        }
         let ring_base = unsafe { self.map.base().add(HEADER_BYTES) as *const i16 };
 
-        let mut dst_off = 0usize;
+        let mut dst_off = pad_frames;
         let mut rem = take;
         let mut cur = *read_cursor;
         while rem > 0 {
@@ -607,9 +613,6 @@ impl ShmAudioReader {
             rem -= chunk_frames;
         }
 
-        if take < frames_needed {
-            out_stereo_i16[take * 2..frames_needed * 2].fill(0);
-        }
         *read_cursor += take as u64;
         true
     }
@@ -1159,8 +1162,8 @@ mod tests {
         }
         writer.write_s16_stereo(&batch);
 
-        let mut c1 = 0u64;
-        let mut c2 = 0u64;
+        let mut c1 = (AUDIO_RING_FRAMES - 200) as u64;
+        let mut c2 = (AUDIO_RING_FRAMES - 200) as u64;
         let mut out1 = vec![0i16; 480 * 2];
         let mut out2 = vec![0i16; 480 * 2];
         assert!(r1.read_s16_stereo(&mut c1, &mut out1));
@@ -1168,10 +1171,61 @@ mod tests {
         assert_eq!(out1, batch);
         assert_eq!(out2, batch);
 
-        // Next read with no new writes returns true? Active, pads silence.
+        // Next read after mark_stopped() returns false and zeros buffer.
         writer.mark_stopped();
         assert!(!r1.read_s16_stereo(&mut c1, &mut out1));
         assert!(out1.iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn audio_reader_handles_1024_frame_44k1_chunks_without_dropouts() {
+        let name = format!("Local\\LANStream_Test_Aud44k_{}", std::process::id());
+        let writer = ShmAudioWriter::open_named(&name).unwrap();
+        let reader = ShmAudioReader::open_named(&name).unwrap();
+
+        let mut seq_val = 1i16;
+        let mut push_ramp = |frames: usize| {
+            let mut buf = Vec::with_capacity(frames * 2);
+            for _ in 0..frames {
+                buf.push(seq_val);
+                buf.push(-seq_val);
+                seq_val = if seq_val >= 30_000 { 1 } else { seq_val + 1 };
+            }
+            writer.write_s16_stereo(&buf);
+        };
+
+        // Pre-fill 2400 stereo frames (~50ms at 48kHz), then read 1115-frame chunks (~23.22ms @ 44.1kHz).
+        push_ramp(2400);
+        let mut cursor = 0u64;
+        let mut out = vec![0i16; 1115 * 2];
+
+        assert!(reader.read_s16_stereo(&mut cursor, &mut out));
+        let mut prev_l = out[0];
+        assert!(prev_l > 0, "first chunk should start with live audio");
+        for pair in out.chunks_exact(2).skip(1) {
+            let expected = if prev_l >= 30_000 { 1 } else { prev_l + 1 };
+            assert_eq!(pair[0], expected);
+            assert_eq!(pair[1], -expected);
+            prev_l = expected;
+        }
+
+        // Simulate real-time 10ms (480-frame) SDL audio producer pacing vs 23.22ms (1115-frame) reads.
+        // Note: target_cushion (1115 + 960 = 2075) keeps >= 960 frames cushion across 960/1440 write beats.
+        let mut prod_accum = 0usize;
+        for _ in 0..30 {
+            prod_accum += 1115;
+            while prod_accum >= 480 {
+                push_ramp(480);
+                prod_accum -= 480;
+            }
+            assert!(reader.read_s16_stereo(&mut cursor, &mut out));
+            for pair in out.chunks_exact(2) {
+                let expected = if prev_l >= 30_000 { 1 } else { prev_l + 1 };
+                assert_eq!(pair[0], expected, "continuous audio sample without zero dropout");
+                assert_eq!(pair[1], -expected);
+                prev_l = expected;
+            }
+        }
     }
 
     #[test]
