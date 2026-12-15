@@ -1,6 +1,6 @@
 [package]
 name = "lanstream"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2021"
 description = "LANStream - Dual-PC 420Hz Zero-HDMI Wireless Capture Card & Audio Bridge"
 
@@ -42,9 +42,6 @@ codegen-units = 1
 strip = true
 
 [profile.release.package.lanstream_vcam64]
-opt-level = 3
-
-[profile.release.package.jpeg-encoder]
 opt-level = 3
 
 [profile.release.package.lanstream_tap]

@@ -276,8 +276,8 @@ fn init_video_header_if_needed(hdr: &VideoShmHeader) {
         hdr.state.store(STATE_IDLE, Ordering::Relaxed);
         hdr.write_seq.store(0, Ordering::Relaxed);
         hdr.heartbeat_ms.store(0, Ordering::Relaxed);
-        hdr.width.store(1920, Ordering::Relaxed);
-        hdr.height.store(1080, Ordering::Relaxed);
+        hdr.width.store(1600, Ordering::Relaxed);
+        hdr.height.store(900, Ordering::Relaxed);
         hdr.fps.store(60, Ordering::Relaxed);
         hdr.format.store(PIX_FMT_NV12, Ordering::Relaxed);
         hdr.frame_ts_100ns.store(0, Ordering::Relaxed);

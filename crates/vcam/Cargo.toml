@@ -1,6 +1,6 @@
 [package]
 name = "lanstream_vcam64"
-version = "1.4.1"
+version = "1.6.0"
 edition = "2021"
 description = "64-bit DirectShow Virtual Capture Card and Audio Capture Card for LANStream"
 
@@ -10,4 +10,3 @@ crate-type = ["cdylib"]
 
 [dependencies]
 lanstream_shm = { path = "../shm" }
-jpeg-encoder = { version = "0.6", default-features = false, features = ["std"] }

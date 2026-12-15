@@ -88,10 +88,10 @@ Set-Location "C:\Users\Administrator\Desktop\lanstream"
 
 - **Chuc nang chinh (`lanstream_vcam64.dll`):**
   - **`CLSID_LANSTREAM_VIDEO` (`{B842F6E1-9D31-4E5C-A7F0-19C8E3405001}`):** Filter hon hop giong Capture Card HDMI/USB that, `VIDEO_FRIENDLY_NAME = "LANStream Capture Card"`, dang ky ca `CLSID_VIDEO_INPUT_CATEGORY` voi 2 pin `PIN_CATEGORY_CAPTURE`:
-    - `Pin 0 (Video)`: Ho tro 20 preset (`VIDEO_CAP_COUNT = 20`: `1920x1080@60`, `1600x900@60`, `1280x720@60`, `2560x1440@60`, `1920x1080@30` x `NV12`, `YUY2`, `MJPG`, `RGB32` - uu tien `NV12` so 1), `IAMStreamConfig`, `IAMVideoProcAmp`, `IKsPropertySet`, `cBuffers = 2` (do tre thap nhat).
+    - `Pin 0 (Video)`: Chi ho tro duy nhat dinh dang `NV12` o `60 FPS` (`VIDEO_CAP_COUNT = 2`: mac dinh `1600x900@60`, tuy chon `1920x1080@60` - khong con `MJPG`/`YUY2`/`RGB32` va tu choi `30`/`120 FPS` trong `parse_video_media_type` de TikTok/OBS khong bao gio chon nham), `IAMStreamConfig`, `IAMVideoProcAmp`, `IKsPropertySet`, `cBuffers = 2` (do tre thap nhat).
     - `Pin 1 (Audio)`: `PIN_CATEGORY_CAPTURE` PCM `16-bit`, `44.1 / 48 kHz`, `1 / 2 kenh` (`AUDIO_CAP_PRESETS`), `IAMStreamConfig`, `IAMBufferNegotiation`. Giup OBS va TikTok LIVE Studio tu nhan ghep am thanh cung thiet bi Capture Card.
   - **`CLSID_LANSTREAM_AUDIO` (`{B842F6E1-9D31-4E5C-A7F0-19C8E3405002}`):** Filter am thanh doc lap dang ky trong `CLSID_AUDIO_INPUT_CATEGORY`.
-  - **Vong day Video (`run_video_push_loop`):** Cho bang `FrameReadyEvent`, doc zero-copy truc tiep tu SHM qua `with_latest_nv12` vao buffer `IMediaSample` (chi snapshot 1 lan qua `read_slot_by_seq` khi bat dau giu khung hinh live cuoi `8s` luc mat ket noi), roi ve man hinh cho `640x360` NV12. `convert.rs` co nhanh `1:1` khong phep chia cho `YUY2`, `MJPG`, `RGB32`.
+  - **Vong day Video (`run_video_push_loop`):** Cho bang `FrameReadyEvent`, doc zero-copy truc tiep tu SHM qua `with_latest_nv12` vao buffer `IMediaSample` (chi snapshot 1 lan qua `read_slot_by_seq` khi bat dau giu khung hinh live cuoi `8s` luc mat ket noi), roi ve man hinh cho `640x360` NV12 (scale sang `1600x900` hoac `1920x1080`).
   - **Vong day Audio (`run_audio_push_loop`):** Doc `AudioSmoothState` (dem muc tieu `frames_needed + 960` = `~20 ms`, nguong prime `720` frame = `15 ms`, tu suy giam em khi thieu du lieu) + `adaptive_audio_in_rate` (`47_904..48_096 Hz`) chong troi dong ho, resample sang `44.1 / 48 kHz`.
 - **Cho cam sua sai:**
   - **Khong bao gio** xoa Pin 1 (`Audio` `PIN_CATEGORY_CAPTURE`) tren `CLSID_LANSTREAM_VIDEO` vi OBS / TikTok LIVE Studio can pin nay de chon `Audio capture -> LANStream Capture Card`.
@@ -104,7 +104,7 @@ Set-Location "C:\Users\Administrator\Desktop\lanstream"
   - Tu dong chia file moi o moc `3.8 GB` (`FAT32_MAX_SEGMENT_BYTES = 3_800_000_000`) -> ghi vo han thoi luong; tu dong chot file hoan chinh khi May 1 ngat hoac bam dung.
   - Gioi han cung RAM hang doi ghi `MAX_WRITER_QUEUE_BYTES = 64 MiB` (`QueuedFrag` RAII); neu mang cham se failover sang `%LOCALAPPDATA%\LANStream\Spool`.
   - **Chong tre Wi-Fi (`wifi_zero_lag_spool = true` mac dinh):** Khi dang Live qua Wi-Fi, ghi manh vao SSD cuc bo (`0%` chiem bang thong TX Wi-Fi), chi day len NAS khi ngat ket noi hoac bam nut `"Dong bo NAS"`.
-  - Bang thong thu mac dinh `35 Mbps` Wi-Fi / `50 Mbps` LAN (dai tuy chon `10-500 Mbps` khong khoa, co 2 preset 1-click `"May yeu 900p"` (`1600x900@60 | 30 Mbps`) va `"TikTok 1080p"` (`1920x1080@60 | 35 Mbps`), hien canh bao AMBER khi `> 150 Mbps`). UI giam repaint xuong `1 Hz` khi dang stream/ghi hinh.
+  - Bang thong thu mac dinh `30 Mbps` Wi-Fi / `35 Mbps` LAN va khoa cung **`1600x900 @ 60 FPS`** lam mac dinh (chi co them tuy chon `1920x1080 @ 60 FPS`, khoa cung `60 FPS` toan he thong; dai tuy chon `10-500 Mbps` khong khoa, 2 preset 1-click `"Mac dinh 900p"` va `"Full HD 1080p"`, hien canh bao AMBER khi `> 150 Mbps`). UI giam repaint xuong `1 Hz` khi dang stream/ghi hinh.
 - **Kho NAS Linux (`192.168.1.200`, `ssh nas`, dich vu `lanstream-nas.service`):**
   - `nas-linux/lanstream_nas_daemon.py` chay thu muc `/DATA/LANStream` (anh xa sang Windows `Z:\LANStream`):
     - TCP ingest `48197` (`PING` va `LSNAS1 <filename>`), queue ghi bat dong bo tren DDR RAM `64 MB` (`INGEST_RAM_MAX_BYTES`), TCP BBR.

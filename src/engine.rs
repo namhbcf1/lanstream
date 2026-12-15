@@ -1935,35 +1935,16 @@ size=0
             let op_disconnect: extern "system" fn(*mut c_void) -> i32 =
                 std::mem::transmute(*op_vt.add(5));
 
-            // 1. Verify YUY2 default capture mode
+            // 1. Verify legacy YUY2 and MJPG requests are strictly rejected (pure NV12 60 FPS only)
             let yuy2_sink = make_sink(MEDIASUBTYPE_YUY2, 0);
-            assert_eq!(op_connect(out_pin, yuy2_sink as *mut c_void, null()), 0);
-            assert_eq!(vf_run(video_filter, 0), 0);
-            for _ in 0..20 {
-                if (*yuy2_sink).received_count.load(Ordering::Acquire) >= 2 { break; }
-                thread::sleep(Duration::from_millis(25));
-            }
-            assert!((*yuy2_sink).received_count.load(Ordering::Acquire) >= 2);
-            assert_eq!((*yuy2_sink).last_byte_len.load(Ordering::Acquire), 1920 * 1080 * 2);
-            assert_eq!(vf_stop(video_filter), 0);
-            assert_eq!(op_disconnect(out_pin), 0);
+            assert!(op_connect(out_pin, yuy2_sink as *mut c_void, null()) < 0);
             sink_rel(yuy2_sink as *mut c_void);
 
-            // 2. Verify MJPG wired capture card mode produces JPEG SOI (FF D8)
             let mjpg_sink = make_sink(MEDIASUBTYPE_MJPG, 0);
-            assert_eq!(op_connect(out_pin, mjpg_sink as *mut c_void, null()), 0);
-            assert_eq!(vf_run(video_filter, 0), 0);
-            for _ in 0..30 {
-                if (*mjpg_sink).received_count.load(Ordering::Acquire) >= 2 { break; }
-                thread::sleep(Duration::from_millis(30));
-            }
-            assert!((*mjpg_sink).received_count.load(Ordering::Acquire) >= 2);
-            assert_eq!((*mjpg_sink).head_magic.load(Ordering::Acquire), 0xFFD8);
-            assert_eq!(vf_stop(video_filter), 0);
-            assert_eq!(op_disconnect(out_pin), 0);
+            assert!(op_connect(out_pin, mjpg_sink as *mut c_void, null()) < 0);
             sink_rel(mjpg_sink as *mut c_void);
 
-            // 3. Connect NV12 Video Pin 0 AND Composite Audio Pin 1 (44.1 kHz, 4096B) on the SAME video_filter!
+            // 2. Connect NV12 Video Pin 0 AND Composite Audio Pin 1 (44.1 kHz, 4096B) on the SAME video_filter!
             let sink = make_sink(MEDIASUBTYPE_NV12, 0);
             let comp_aud_sink = make_sink(MEDIASUBTYPE_PCM, 44_100);
             assert_eq!(op_connect(out_pin, sink as *mut c_void, null()), 0);

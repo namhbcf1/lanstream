@@ -112,39 +112,23 @@ struct VideoPreset {
     pix: PixelFormat,
 }
 
-const VIDEO_CAP_COUNT: usize = 20;
+const VIDEO_CAP_COUNT: usize = 2;
 
 fn get_video_preset(index: usize) -> Option<VideoPreset> {
-    const RES_FPS: [(u32, u32, u32); 5] = [
-        (1920, 1080, 60),
+    const RES_FPS: [(u32, u32, u32); 2] = [
         (1600, 900, 60),
-        (1280, 720, 60),
-        (2560, 1440, 60),
-        (1920, 1080, 30),
+        (1920, 1080, 60),
     ];
-    const PIXS: [PixelFormat; 4] = [
-        PixelFormat::Nv12,
-        PixelFormat::Yuy2,
-        PixelFormat::Mjpg,
-        PixelFormat::Rgb32,
-    ];
-    let r_idx = index / PIXS.len();
-    let p_idx = index % PIXS.len();
-    RES_FPS.get(r_idx).map(|&(w, h, fps)| VideoPreset {
+    RES_FPS.get(index).map(|&(w, h, fps)| VideoPreset {
         width: w,
         height: h,
         fps,
-        pix: PIXS[p_idx],
+        pix: PixelFormat::Nv12,
     })
 }
 
-fn pixel_format_tag(pix: PixelFormat) -> &'static str {
-    match pix {
-        PixelFormat::Yuy2 => "YUY2",
-        PixelFormat::Mjpg => "MJPG",
-        PixelFormat::Nv12 => "NV12",
-        PixelFormat::Rgb32 => "RGB32",
-    }
+fn pixel_format_tag(_pix: PixelFormat) -> &'static str {
+    "NV12"
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,9 +189,7 @@ fn parse_video_media_type(pmt: &AM_MEDIA_TYPE) -> Result<VideoOutFormat, i32> {
         return Err(VFW_E_INVALIDMEDIATYPE);
     }
 
-    let fps = if interval >= 41_666 && interval <= 1_000_000 {
-        ((10_000_000i64 + interval / 2) / interval).clamp(10, 240) as u32
-    } else if interval == 0 {
+    let fps = if interval == 0 || (160_000..=170_000).contains(&interval) {
         60
     } else {
         return Err(VFW_E_INVALIDMEDIATYPE);
@@ -218,7 +200,6 @@ fn parse_video_media_type(pmt: &AM_MEDIA_TYPE) -> Result<VideoOutFormat, i32> {
         height: abs_h as u32,
         fps,
         pix,
-        bottom_up_rgb: pix == PixelFormat::Rgb32 && bmi.biHeight > 0,
     })
 }
 
@@ -319,7 +300,7 @@ fn make_pin(filter: *mut CaptureFilter, is_audio: bool) -> *mut CapturePin {
         buf_neg_vtbl: &IAM_BUFFER_NEGOTIATION_VTBL,
         filter,
         is_audio,
-        current_video_fmt: Mutex::new(VideoOutFormat::default_1080p60()),
+        current_video_fmt: Mutex::new(VideoOutFormat::default_900p60()),
         current_audio_fmt: Mutex::new(AudioOutFormat::default_fmt()),
         custom_video_fmt_set: AtomicBool::new(false),
         suggested_audio_props: Mutex::new(ALLOCATOR_PROPERTIES {
@@ -437,17 +418,17 @@ impl CapturePin {
                 && tel.height >= 16
                 && tel.height <= 2160
             {
-                let mut fmt = self.current_video_fmt.lock().map(|g| *g).unwrap_or_else(|_| VideoOutFormat::default_1080p60());
+                let mut fmt = self.current_video_fmt.lock().map(|g| *g).unwrap_or_else(|_| VideoOutFormat::default_900p60());
                 fmt.width = tel.width & !1;
                 fmt.height = tel.height & !1;
-                fmt.fps = tel.fps.clamp(10, 240);
+                fmt.fps = 60;
                 return fmt;
             }
         }
         self.current_video_fmt
             .lock()
             .map(|g| *g)
-            .unwrap_or_else(|_| VideoOutFormat::default_1080p60())
+            .unwrap_or_else(|_| VideoOutFormat::default_900p60())
     }
 
     unsafe fn disconnect_inner(&self, force: bool) -> i32 {
@@ -744,7 +725,6 @@ unsafe fn run_video_push_loop(
     let mut last_h: u32 = 0;
     let mut last_live_qpc: i64 = 0;
     let mut freeze_cached_seq: u64 = 0;
-    let mut ycbcr_scratch = Vec::new();
     let frame_bytes = fmt.byte_len();
     let interval_100ns = fmt.interval_100ns();
     let freq = qpc_freq().max(1);
@@ -825,7 +805,7 @@ unsafe fn run_video_push_loop(
             last_push_qpc = now_q;
             let live_write = shm.as_ref().and_then(|r| {
                 r.with_latest_nv12(|nv12_slice, sw, sh| {
-                    write_nv12_into_output(nv12_slice, sw, sh, &fmt, dst, &mut ycbcr_scratch)
+                    write_nv12_into_output(nv12_slice, sw, sh, &fmt, dst)
                 })
             });
             let is_live = live_write.is_some();
@@ -855,13 +835,12 @@ unsafe fn run_video_push_loop(
                         last_h,
                         &fmt,
                         dst,
-                        &mut ycbcr_scratch,
                     )
                 } else {
-                    write_nv12_into_output(&standby_nv12, 640, 360, &fmt, dst, &mut ycbcr_scratch)
+                    write_nv12_into_output(&standby_nv12, 640, 360, &fmt, dst)
                 }
             } else {
-                write_nv12_into_output(&standby_nv12, 640, 360, &fmt, dst, &mut ycbcr_scratch)
+                write_nv12_into_output(&standby_nv12, 640, 360, &fmt, dst)
             };
             if actual_len > 0 {
                 sample_set_actual_data_length(sample, actual_len as i32);
@@ -1902,17 +1881,12 @@ unsafe extern "system" fn pin_connect(
         // 1. Exact caller media type if specified
         if !pmt.is_null() && (*pmt).majortype != GUID_NULL && !(*pmt).pbFormat.is_null() {
             if let Ok(req_fmt) = parse_video_media_type(&*pmt) {
-                let raw_h = if req_fmt.bottom_up_rgb {
-                    req_fmt.height as i32
-                } else {
-                    -(req_fmt.height as i32)
-                };
                 if let Ok(mt) = create_video_media_type(
                     req_fmt.width,
                     req_fmt.height,
                     req_fmt.fps,
                     req_fmt.pix.to_subtype(),
-                    if req_fmt.pix == PixelFormat::Rgb32 { raw_h } else { 0 },
+                    0,
                 ) {
                     if try_mt(mt) {
                         chosen_mt = mt;
@@ -1935,7 +1909,7 @@ unsafe extern "system" fn pin_connect(
                 }
             }
         }
-        // 3. Fallback capability sweep across YUY2 -> MJPG -> NV12 -> RGB32 and resolutions
+        // 3. Fallback capability sweep across pure NV12 60 FPS presets
         if chosen_mt.is_null() {
             for idx in 0..VIDEO_CAP_COUNT {
                 let p = get_video_preset(idx).unwrap();
@@ -1944,7 +1918,6 @@ unsafe extern "system" fn pin_connect(
                     height: p.height,
                     fps: p.fps,
                     pix: p.pix,
-                    bottom_up_rgb: p.pix == PixelFormat::Rgb32,
                 };
                 if let Ok(mt) = create_video_media_type(p.width, p.height, p.fps, p.pix.to_subtype(), 0) {
                     if try_mt(mt) {
@@ -2842,18 +2815,6 @@ unsafe fn mapper_register_filter(mapper: *mut c_void, is_audio: bool) -> i32 {
                 clsMajorType: &MEDIATYPE_VIDEO,
                 clsMinorType: &MEDIASUBTYPE_NV12,
             },
-            REGPINTYPES {
-                clsMajorType: &MEDIATYPE_VIDEO,
-                clsMinorType: &MEDIASUBTYPE_YUY2,
-            },
-            REGPINTYPES {
-                clsMajorType: &MEDIATYPE_VIDEO,
-                clsMinorType: &MEDIASUBTYPE_MJPG,
-            },
-            REGPINTYPES {
-                clsMajorType: &MEDIATYPE_VIDEO,
-                clsMinorType: &MEDIASUBTYPE_RGB32,
-            },
         ];
         let audio_pin_types = REGPINTYPES {
             clsMajorType: &MEDIATYPE_AUDIO,
@@ -3200,13 +3161,14 @@ mod tests {
     }
 
     #[test]
-    fn video_presets_prioritize_nv12_and_expose_1600x900_60fps() {
-        assert_eq!(VIDEO_CAP_COUNT, 20);
+    fn video_presets_expose_only_nv12_60fps_with_900p_default() {
+        assert_eq!(VIDEO_CAP_COUNT, 2);
         let p0 = get_video_preset(0).expect("preset 0 exists");
-        assert_eq!((p0.width, p0.height, p0.fps, p0.pix), (1920, 1080, 60, PixelFormat::Nv12));
+        assert_eq!((p0.width, p0.height, p0.fps, p0.pix), (1600, 900, 60, PixelFormat::Nv12));
 
-        let p4 = get_video_preset(4).expect("preset 4 exists");
-        assert_eq!((p4.width, p4.height, p4.fps, p4.pix), (1600, 900, 60, PixelFormat::Nv12));
+        let p1 = get_video_preset(1).expect("preset 1 exists");
+        assert_eq!((p1.width, p1.height, p1.fps, p1.pix), (1920, 1080, 60, PixelFormat::Nv12));
+        assert!(get_video_preset(2).is_none());
 
         let _guard = COM_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let locks_before = active_lock_count();
@@ -3223,17 +3185,39 @@ mod tests {
 
         let (mut count, mut cap_sz) = (0i32, 0i32);
         assert_eq!(unsafe { (sc_vt.GetNumberOfCapabilities)(sc_ptr, &mut count, &mut cap_sz) }, S_OK);
-        assert_eq!(count, 20);
+        assert_eq!(count, 2);
         assert_eq!(cap_sz, size_of::<VIDEO_STREAM_CONFIG_CAPS>() as i32);
 
-        let mut mt: *mut AM_MEDIA_TYPE = null_mut();
+        let mut mt0: *mut AM_MEDIA_TYPE = null_mut();
+        let mut mt1: *mut AM_MEDIA_TYPE = null_mut();
         let mut scc_buf = [0u8; size_of::<VIDEO_STREAM_CONFIG_CAPS>()];
-        assert_eq!(unsafe { (sc_vt.GetStreamCaps)(sc_ptr, 4, &mut mt, scc_buf.as_mut_ptr()) }, S_OK);
-        let parsed = parse_video_media_type(unsafe { &*mt }).expect("1600x900@60 NV12 parses");
-        assert_eq!((parsed.width, parsed.height, parsed.fps, parsed.pix), (1600, 900, 60, PixelFormat::Nv12));
+        assert_eq!(unsafe { (sc_vt.GetStreamCaps)(sc_ptr, 0, &mut mt0, scc_buf.as_mut_ptr()) }, S_OK);
+        let parsed0 = parse_video_media_type(unsafe { &*mt0 }).expect("1600x900@60 NV12 parses");
+        assert_eq!((parsed0.width, parsed0.height, parsed0.fps, parsed0.pix), (1600, 900, 60, PixelFormat::Nv12));
+
+        assert_eq!(unsafe { (sc_vt.GetStreamCaps)(sc_ptr, 1, &mut mt1, scc_buf.as_mut_ptr()) }, S_OK);
+        let parsed1 = parse_video_media_type(unsafe { &*mt1 }).expect("1920x1080@60 NV12 parses");
+        assert_eq!((parsed1.width, parsed1.height, parsed1.fps, parsed1.pix), (1920, 1080, 60, PixelFormat::Nv12));
+
+        // Reject 30 FPS and 120 FPS intervals as well as MJPG, YUY2, and RGB32 subtypes.
+        for bad_fps in [30u32, 120u32] {
+            unsafe {
+                let bad_fps_mt = create_video_media_type(1600, 900, bad_fps, MEDIASUBTYPE_NV12, 0).unwrap();
+                assert_eq!(parse_video_media_type(&*bad_fps_mt), Err(VFW_E_INVALIDMEDIATYPE));
+                delete_media_type(bad_fps_mt);
+            }
+        }
+        for bad_sub in [MEDIASUBTYPE_MJPG, MEDIASUBTYPE_YUY2, MEDIASUBTYPE_RGB32] {
+            unsafe {
+                let bad_fmt_mt = create_video_media_type(1600, 900, 60, bad_sub, 0).unwrap();
+                assert_eq!(parse_video_media_type(&*bad_fmt_mt), Err(VFW_E_INVALIDMEDIATYPE));
+                delete_media_type(bad_fmt_mt);
+            }
+        }
 
         unsafe {
-            delete_media_type(mt);
+            delete_media_type(mt0);
+            delete_media_type(mt1);
             assert_eq!(com_release(sc_ptr), 1);
             assert_eq!(com_release(filter as *mut c_void), 0);
         }
