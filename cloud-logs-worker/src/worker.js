@@ -141,6 +141,7 @@ async function handleIngest(request, env) {
     ).bind(host, role, appVersion, now, statusJson)
   ];
 
+  const seenKeys = new Set();
   const rawEvents = Array.isArray(body?.events) ? body.events.slice(0, MAX_EVENTS_PER_INGEST) : [];
   for (const ev of rawEvents) {
     if (!ev || typeof ev !== "object") continue;
@@ -156,9 +157,13 @@ async function handleIngest(request, env) {
     const message = clipText(ev.message, 512, "");
     const detailsJson = safeDetailsJson(ev.details ?? ev.details_json ?? {});
 
+    const dedupeKey = `${evHost}\0${tsMs}\0${source}\0${hostProcess}\0${eventName}\0${message}`;
+    if (seenKeys.has(dedupeKey)) continue;
+    seenKeys.add(dedupeKey);
+
     stmts.push(
       env.DB.prepare(
-        `INSERT INTO diag_logs (
+        `INSERT OR IGNORE INTO diag_logs (
            ts_ms, received_at, host, role, app_version,
            level, source, host_process, event, message, details_json
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -206,6 +211,7 @@ async function handleIngest(request, env) {
 
 async function handleGetLogs(url, env) {
   const host = clipText(url.searchParams.get("host"), 64, "");
+  const version = clipText(url.searchParams.get("version"), 32, "");
   const level = clipText(url.searchParams.get("level"), 16, "").toUpperCase();
   const source = clipText(url.searchParams.get("source"), 48, "");
   const q = clipText(url.searchParams.get("q"), 128, "");
@@ -218,6 +224,10 @@ async function handleGetLogs(url, env) {
   if (host && host !== "ALL") {
     whereParts.push("host = ?");
     binds.push(host);
+  }
+  if (version && version !== "ALL") {
+    whereParts.push("app_version = ?");
+    binds.push(version);
   }
   if (level && level !== "ALL") {
     if (level === "ERROR") {
@@ -247,40 +257,69 @@ async function handleGetLogs(url, env) {
     LIMIT ?
   `;
   const logsStmt = env.DB.prepare(logsSql).bind(...binds, limit);
+  const filteredSummaryStmt = env.DB.prepare(
+    `SELECT
+       COUNT(*) AS total,
+       SUM(CASE WHEN level IN ('ERROR', 'CRITICAL') THEN 1 ELSE 0 END) AS errors,
+       SUM(CASE WHEN level = 'WARN' THEN 1 ELSE 0 END) AS warnings
+     FROM diag_logs
+     ${whereSql}`
+  ).bind(...binds);
 
-  const [logsRes, hostsRes, summaryRes, sourcesRes] = await env.DB.batch([
+  const [logsRes, hostsRes, summaryRes, sourcesRes, versionsRes, activeRes] = await env.DB.batch([
     logsStmt,
     env.DB.prepare(
       `SELECT host, role, app_version, last_seen_ms, status_json
        FROM host_heartbeats
        ORDER BY last_seen_ms DESC`
     ),
+    filteredSummaryStmt,
+    env.DB.prepare(`SELECT DISTINCT source FROM diag_logs ORDER BY source ASC`),
+    env.DB.prepare(`SELECT DISTINCT app_version FROM diag_logs ORDER BY app_version DESC`),
     env.DB.prepare(
       `SELECT
-         COUNT(*) AS total,
-         SUM(CASE WHEN level IN ('ERROR', 'CRITICAL') THEN 1 ELSE 0 END) AS errors,
-         SUM(CASE WHEN level = 'WARN' THEN 1 ELSE 0 END) AS warnings
+         COALESCE((SELECT MAX(app_version) FROM host_heartbeats), '') AS latest_version,
+         SUM(CASE WHEN app_version = (SELECT MAX(app_version) FROM host_heartbeats) AND level IN ('ERROR', 'CRITICAL') THEN 1 ELSE 0 END) AS active_errors,
+         SUM(CASE WHEN app_version = (SELECT MAX(app_version) FROM host_heartbeats) AND level = 'WARN' THEN 1 ELSE 0 END) AS active_warnings
        FROM diag_logs`
-    ),
-    env.DB.prepare(`SELECT DISTINCT source FROM diag_logs ORDER BY source ASC`)
+    )
   ]);
 
+  const activeRow = activeRes?.results?.[0] ?? {};
   return jsonResponse({
     ok: true,
     now_ms: Date.now(),
     hosts: hostsRes?.results ?? [],
     logs: logsRes?.results ?? [],
     sources: (sourcesRes?.results ?? []).map((r) => r.source),
+    versions: (versionsRes?.results ?? []).map((r) => r.app_version),
     summary: {
       total: Number(summaryRes?.results?.[0]?.total ?? 0),
       errors: Number(summaryRes?.results?.[0]?.errors ?? 0),
-      warnings: Number(summaryRes?.results?.[0]?.warnings ?? 0)
+      warnings: Number(summaryRes?.results?.[0]?.warnings ?? 0),
+      latest_version: String(activeRow.latest_version ?? ""),
+      active_errors: Number(activeRow.active_errors ?? 0),
+      active_warnings: Number(activeRow.active_warnings ?? 0)
     }
   });
 }
 
 async function handleClearLogs(url, env) {
   const host = clipText(url.searchParams.get("host"), 64, "");
+  const keepVersion = clipText(url.searchParams.get("keep_version"), 32, "");
+  if (keepVersion) {
+    if (host && host !== "ALL") {
+      await env.DB.prepare(`DELETE FROM diag_logs WHERE app_version != ? AND host = ?`)
+        .bind(keepVersion, host)
+        .run();
+    } else {
+      await env.DB.prepare(`DELETE FROM diag_logs WHERE app_version != ?`)
+        .bind(keepVersion)
+        .run();
+    }
+    console.log(JSON.stringify({ op: "clear_old_versions", host: host || "ALL", keepVersion }));
+    return jsonResponse({ ok: true, cleared: host || "ALL", keep_version: keepVersion });
+  }
   if (host && host !== "ALL") {
     await env.DB.prepare(`DELETE FROM diag_logs WHERE host = ?`).bind(host).run();
   } else {
@@ -373,6 +412,7 @@ const CONSOLE_HTML = `<!doctype html>
       border: 1px solid var(--border);
       border-radius: 2px;
     }
+    .counter-chip.ok { color: var(--ok); border-color: #234932; }
     .counter-chip.err { color: var(--err); border-color: #4A2528; }
     .counter-chip.warn { color: var(--warn); border-color: #4A3E1D; }
     .topbar-actions {
@@ -674,6 +714,7 @@ const CONSOLE_HTML = `<!doctype html>
       <div class="topbar-left">
         <span class="title">LANStream Diagnostics</span>
         <div class="counters mono">
+          <span class="counter-chip ok" id="sum-active">Active Errors: 0</span>
           <span class="counter-chip" id="sum-total">Total: 0</span>
           <span class="counter-chip err" id="sum-err">Errors: 0</span>
           <span class="counter-chip warn" id="sum-warn">Warn: 0</span>
@@ -682,6 +723,7 @@ const CONSOLE_HTML = `<!doctype html>
       <div class="topbar-actions">
         <button id="btn-auto" class="active" type="button">Auto-refresh: ON (4s)</button>
         <button id="btn-refresh" class="primary" type="button">Refresh</button>
+        <button id="btn-clear-old" type="button">Clear Old Versions</button>
         <button id="btn-clear" class="danger" type="button">Clear Logs</button>
       </div>
     </header>
@@ -699,6 +741,9 @@ const CONSOLE_HTML = `<!doctype html>
       </div>
       <select id="sel-host">
         <option value="ALL">Host: All</option>
+      </select>
+      <select id="sel-version">
+        <option value="ALL">Version: All</option>
       </select>
       <select id="sel-source">
         <option value="ALL">Source: All</option>
@@ -744,9 +789,11 @@ const CONSOLE_HTML = `<!doctype html>
   <script>
     const state = {
       host: "ALL",
+      version: "ALL",
       level: "ALL",
       source: "ALL",
       q: "",
+      latestVersion: "",
       autoRefresh: true,
       selectedId: null,
       logs: [],
@@ -902,6 +949,7 @@ const CONSOLE_HTML = `<!doctype html>
       try {
         const params = new URLSearchParams({
           host: state.host,
+          version: state.version,
           level: state.level,
           source: state.source,
           q: state.q,
@@ -914,10 +962,25 @@ const CONSOLE_HTML = `<!doctype html>
         state.nowMs = Number(data.now_ms || Date.now());
         state.hosts = Array.isArray(data.hosts) ? data.hosts : [];
         state.logs = Array.isArray(data.logs) ? data.logs : [];
+        state.latestVersion = String(data.summary?.latest_version || "");
+
+        const activeErrs = Number(data.summary?.active_errors ?? 0);
+        const activeChip = document.getElementById("sum-active");
+        const verTag = state.latestVersion ? "v" + state.latestVersion : "Active";
+        activeChip.textContent = verTag + " Errors: " + activeErrs;
+        activeChip.className = "counter-chip " + (activeErrs > 0 ? "err" : "ok");
 
         document.getElementById("sum-total").textContent = "Total: " + (data.summary?.total ?? 0);
         document.getElementById("sum-err").textContent = "Errors: " + (data.summary?.errors ?? 0);
         document.getElementById("sum-warn").textContent = "Warn: " + (data.summary?.warnings ?? 0);
+
+        const selVersion = document.getElementById("sel-version");
+        const verList = Array.isArray(data.versions) ? data.versions : [];
+        selVersion.innerHTML =
+          '<option value="ALL">Version: All</option>' +
+          verList.map((v) => '<option value="' + esc(v) + '">v' + esc(v) + "</option>").join("");
+        selVersion.value = verList.includes(state.version) ? state.version : "ALL";
+        state.version = selVersion.value;
 
         const selSource = document.getElementById("sel-source");
         const srcList = Array.isArray(data.sources) ? data.sources : [];
@@ -947,6 +1010,10 @@ const CONSOLE_HTML = `<!doctype html>
       state.host = e.target.value;
       fetchLogs();
     });
+    document.getElementById("sel-version").addEventListener("change", (e) => {
+      state.version = e.target.value;
+      fetchLogs();
+    });
     document.getElementById("sel-source").addEventListener("change", (e) => {
       state.source = e.target.value;
       fetchLogs();
@@ -962,6 +1029,17 @@ const CONSOLE_HTML = `<!doctype html>
       state.autoRefresh = !state.autoRefresh;
       e.target.classList.toggle("active", state.autoRefresh);
       e.target.textContent = state.autoRefresh ? "Auto-refresh: ON (4s)" : "Auto-refresh: OFF";
+    });
+    document.getElementById("btn-clear-old").addEventListener("click", async () => {
+      if (!state.latestVersion) return;
+      const target = state.host === "ALL" ? "all hosts" : state.host;
+      if (!confirm("Clear logs older than v" + state.latestVersion + " for " + target + "?")) return;
+      await fetch(
+        "/api/clear?keep_version=" + encodeURIComponent(state.latestVersion) + "&host=" + encodeURIComponent(state.host),
+        { method: "POST" }
+      );
+      state.selectedId = null;
+      fetchLogs();
     });
     document.getElementById("btn-clear").addEventListener("click", async () => {
       const target = state.host === "ALL" ? "all hosts" : state.host;
