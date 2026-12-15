@@ -107,7 +107,8 @@ Set-Location "C:\Users\Administrator\Desktop\lanstream"
   - Bang thong thu mac dinh **`70 Mbps`** cho ca Wi-Fi va LAN, va khoa cung **`1600x900 @ 60 FPS`** lam mac dinh (chi co them tuy chon `1920x1080 @ 60 FPS`, khoa cung `60 FPS` toan he thong; dai tuy chon `10-500 Mbps` khong khoa, 2 preset 1-click `"Mac dinh 900p"` va `"Full HD 1080p"`, hien canh bao AMBER khi `> 150 Mbps`). UI giam repaint xuong `1 Hz` khi dang stream/ghi hinh.
 - **Kho NAS Linux (`192.168.1.200`, `ssh nas`, dich vu `lanstream-nas.service`):**
   - `nas-linux/lanstream_nas_daemon.py` chay thu muc `/DATA/LANStream` (anh xa sang Windows `Z:\LANStream`):
-    - TCP ingest `48197` (`PING` va `LSNAS1 <filename>`), queue ghi bat dong bo tren DDR RAM `64 MB` (`INGEST_RAM_MAX_BYTES`), TCP BBR.
+    - TCP ingest `48197` (`PING` va `LSNAS1 <filename>`), queue ghi bat dong bo tren DDR RAM `64 MB` (`INGEST_RAM_MAX_BYTES`), TCP BBR, va gui `DONE <bytes> <filename>\n` sau khi flush xong xuong dia (`finish_nas_tcp_sink` chi xoa Spool sau khi nhan `DONE`).
+    - Samba `/etc/samba/smb.conf` tat `smb2 leases = no` (ket hop Win32 `SHChangeNotify` + `/select,` trong app) de Windows Explorer hien ngay tệp moi ma khong ket cache `"This folder is empty."`.
     - UDP discovery `48198` (`lanstream-v1` `NAS_DISCOVER` -> `NAS_HERE`).
     - Web Replay Portal `48199` (`http://192.168.1.200:48199`): HTTP `Range` video goc (`/media/<name>`), bo nho dem RAM nong `/tmp/lanstream-cache` (`DEFAULT_RAM_CACHE_MB = 1500`), proxy N150 QuickSync VAAPI `/dev/dri/renderD128` 6 Mbps (`/preview/<name>`, `/live-lite/<name>`), tu don file cu khi dung luong trong duoi `--min-free-gb 15`.
 - **Cho cam sua sai:**

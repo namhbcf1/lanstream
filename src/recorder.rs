@@ -567,7 +567,12 @@ fn handle_nas_tcp_client(
             saved_name,
             bytes_this_file as f64 / (1024.0 * 1024.0)
         ));
+        let ack = format!("DONE {bytes_this_file} {saved_name}\n");
+        let _ = stream.write_all(ack.as_bytes());
+        let _ = stream.flush();
     } else {
+        let _ = stream.write_all(b"ERR empty stream\n");
+        let _ = stream.flush();
         let _ = fs::remove_file(&dest_path);
     }
 }
@@ -610,6 +615,8 @@ pub struct RecorderLiveStatus {
     pub width: u32,
     pub height: u32,
     pub codec_label: String,
+    pub last_saved_file: String,
+    pub last_saved_bytes: u64,
     pub last_error: Option<String>,
 }
 
@@ -657,6 +664,8 @@ enum ActiveSink {
     },
     NasTcp {
         stream: BufWriter<TcpStream>,
+        file_name: String,
+        bytes_sent: u64,
     },
 }
 
@@ -666,8 +675,32 @@ pub struct RecorderSession {
     force_sync_now: Arc<AtomicBool>,
     tx: mpsc::SyncSender<WriterCmd>,
     live_status: Arc<Mutex<RecorderLiveStatus>>,
+    target_summary_label: String,
     mux_thread: Option<thread::JoinHandle<()>>,
     writer_thread: Option<thread::JoinHandle<()>>,
+}
+
+fn format_target_summary_label(target: &RecordTarget) -> String {
+    match target {
+        RecordTarget::LocalOrSmb { folder, .. } => folder.trim().to_owned(),
+        RecordTarget::LanStreamNas { endpoint } => {
+            if Path::new(r"Z:\LANStream").exists() {
+                format!(r"NAS {endpoint} (Z:\LANStream)")
+            } else {
+                format!("NAS {endpoint}")
+            }
+        }
+    }
+}
+
+fn format_bytes_compact(bytes: u64) -> String {
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if (bytes as f64) >= GB {
+        format!("{:.2} GB", bytes as f64 / GB)
+    } else {
+        format!("{:.1} MB", bytes as f64 / MB)
+    }
 }
 
 impl RecorderSession {
@@ -683,6 +716,7 @@ impl RecorderSession {
             RecordTarget::LocalOrSmb { folder, .. } => folder.clone(),
             RecordTarget::LanStreamNas { endpoint } => format!("NAS {endpoint}"),
         };
+        let target_summary_label = format_target_summary_label(&opts.target);
 
         let live_status = Arc::new(Mutex::new(RecorderLiveStatus {
             recording: false,
@@ -735,6 +769,7 @@ impl RecorderSession {
             force_sync_now,
             tx,
             live_status,
+            target_summary_label,
             mux_thread: Some(mux_thread),
             writer_thread: Some(writer_thread),
         })
@@ -765,6 +800,21 @@ impl RecorderSession {
 
     pub fn stop(mut self) {
         self.stop_inner();
+    }
+
+    pub fn stop_with_summary(mut self) -> Option<String> {
+        self.stop_inner();
+        let st = self.status();
+        if st.last_saved_file.is_empty() {
+            return None;
+        }
+        crate::win_native::refresh_known_nas_explorer_dirs(None);
+        Some(format!(
+            "ĐÃ LƯU XONG: {} ({}) -> {}",
+            st.last_saved_file,
+            format_bytes_compact(st.last_saved_bytes),
+            self.target_summary_label
+        ))
     }
 }
 
@@ -821,6 +871,8 @@ fn open_primary_sink(
             }
             Ok(ActiveSink::NasTcp {
                 stream: BufWriter::with_capacity(NAS_TCP_FLUSH_BYTES, stream),
+                file_name: file_name.to_owned(),
+                bytes_sent: 0,
             })
         }
     }
@@ -907,23 +959,128 @@ fn write_bytes_to_sink(sink: &mut ActiveSink, data: &[u8]) -> Result<(), String>
         ActiveSink::File { writer, .. } => writer
             .write_all(data)
             .map_err(|e| format!("Lỗi ghi tệp MP4: {e}")),
-        ActiveSink::NasTcp { stream } => {
+        ActiveSink::NasTcp {
+            stream, bytes_sent, ..
+        } => {
             write_chunked_nas_tcp(stream, data, NAS_TCP_PACE_BYTES, 0)
-                .map_err(|e| format!("Lỗi gửi dữ liệu tới Kho NAS: {e}"))
+                .map_err(|e| format!("Lỗi gửi dữ liệu tới Kho NAS: {e}"))?;
+            *bytes_sent = bytes_sent.saturating_add(data.len() as u64);
+            Ok(())
         }
     }
 }
 
-fn close_sink(sink: ActiveSink) {
-    match sink {
-        ActiveSink::File { mut writer, .. } => {
-            let _ = writer.flush();
-        }
-        ActiveSink::NasTcp { mut stream } => {
-            let _ = stream.flush();
-            if let Ok(inner) = stream.into_inner() {
-                let _ = inner.shutdown(std::net::Shutdown::Write);
+fn read_nas_ack_line(stream: &mut TcpStream) -> Result<Option<String>, std::io::Error> {
+    let mut line = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    while line.len() < 512 {
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                if byte[0] != b'\r' {
+                    line.push(byte[0]);
+                }
             }
+            Err(e) => return Err(e),
+        }
+    }
+    if line.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(String::from_utf8_lossy(&line).into_owned()))
+    }
+}
+
+fn finish_nas_tcp_sink(
+    mut stream: BufWriter<TcpStream>,
+    file_name: &str,
+    fallback_bytes: u64,
+) -> Result<(String, u64), String> {
+    stream
+        .flush()
+        .map_err(|e| format!("Lỗi đẩy đệm TCP tới Kho NAS: {e}"))?;
+    let mut inner = stream
+        .into_inner()
+        .map_err(|e| format!("Lỗi hoàn tất luồng TCP NAS: {}", e.error()))?;
+    let _ = inner.shutdown(std::net::Shutdown::Write);
+    let _ = inner.set_read_timeout(Some(Duration::from_secs(15)));
+
+    match read_nas_ack_line(&mut inner) {
+        Ok(Some(line)) => {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("DONE ") {
+                let mut parts = rest.splitn(2, char::is_whitespace);
+                let bytes_str = parts.next().unwrap_or("0").trim();
+                let ack_bytes = bytes_str.parse::<u64>().unwrap_or(0);
+                if ack_bytes == 0 {
+                    return Err("Kho NAS báo tệp rỗng (0 bytes).".to_owned());
+                }
+                let ack_name = parts
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(file_name)
+                    .to_owned();
+                Ok((ack_name, ack_bytes))
+            } else if trimmed.starts_with("ERR") {
+                Err(format!("Kho NAS báo lỗi ghi đĩa: {trimmed}"))
+            } else {
+                Ok((file_name.to_owned(), fallback_bytes))
+            }
+        }
+        Ok(None) => Ok((file_name.to_owned(), fallback_bytes)),
+        Err(e) => Err(format!("Chưa nhận được xác nhận ghi đĩa từ Kho NAS: {e}")),
+    }
+}
+
+fn close_sink(sink: ActiveSink) -> Result<Option<(String, u64)>, String> {
+    match sink {
+        ActiveSink::File {
+            mut writer,
+            path,
+            is_spool,
+        } => {
+            writer
+                .flush()
+                .map_err(|e| format!("Lỗi chốt tệp MP4 ({}): {e}", path.display()))?;
+            drop(writer);
+            if is_spool {
+                Ok(None)
+            } else {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                Ok(Some((name, bytes)))
+            }
+        }
+        ActiveSink::NasTcp {
+            stream,
+            file_name,
+            bytes_sent,
+        } => finish_nas_tcp_sink(stream, &file_name, bytes_sent).map(Some),
+    }
+}
+
+fn primary_refresh_dir(target: &RecordTarget) -> Option<PathBuf> {
+    match target {
+        RecordTarget::LocalOrSmb { folder, .. } => {
+            let trimmed = folder.trim();
+            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+        }
+        RecordTarget::LanStreamNas { .. } => None,
+    }
+}
+
+fn record_saved_status(status: &Arc<Mutex<RecorderLiveStatus>>, saved: Option<(String, u64)>) {
+    if let Some((name, bytes)) = saved {
+        if let Ok(mut g) = status.lock() {
+            g.last_saved_file = name;
+            g.last_saved_bytes = bytes;
         }
     }
 }
@@ -945,9 +1102,9 @@ fn flush_spool_dir(
     min_free_bytes: u64,
     active_spool: Option<&Path>,
     on_log: &Arc<dyn Fn(String) + Send + Sync>,
-) -> usize {
+) -> (usize, Option<(String, u64)>) {
     if !spool_dir.exists() {
-        return 0;
+        return (0, None);
     }
     let active_name = active_spool
         .and_then(|p| p.file_name())
@@ -975,6 +1132,7 @@ fn flush_spool_dir(
 
     files.sort();
     let mut pushed = 0usize;
+    let mut last_saved: Option<(String, u64)> = None;
     for spool_file in files {
         let fname = spool_file
             .file_name()
@@ -1001,8 +1159,15 @@ fn flush_spool_dir(
                 let dest = unique_dest_path(dir, &fname);
                 let part = dest.with_extension("mp4.part");
                 if fs::copy(&spool_file, &part).is_ok() && fs::rename(&part, &dest).is_ok() {
+                    let saved_bytes = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+                    let saved_name = dest
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| fname.clone());
                     let _ = fs::remove_file(&spool_file);
                     pushed += 1;
+                    last_saved = Some((saved_name, saved_bytes));
+                    crate::win_native::refresh_known_nas_explorer_dirs(Some(dir));
                     on_log(format!(
                         "Đã đẩy bản ghi dự phòng Spool sang đích chính: {}",
                         fname
@@ -1016,31 +1181,47 @@ fn flush_spool_dir(
                 let Ok(mut src) = File::open(&spool_file) else {
                     continue;
                 };
+                let local_bytes = src.metadata().map(|m| m.len()).unwrap_or(0);
                 let Ok(mut sink) = open_primary_sink(target, &fname, min_free_bytes) else {
                     break;
                 };
                 let ok = match sink {
-                    ActiveSink::NasTcp { ref mut stream } => {
+                    ActiveSink::NasTcp { ref mut stream, .. } => {
                         stream_file_to_nas_tcp(&mut src, stream, active_spool.is_some())
                     }
                     _ => false,
                 };
                 drop(src);
-                close_sink(sink);
-                if ok {
-                    let _ = fs::remove_file(&spool_file);
-                    pushed += 1;
-                    on_log(format!(
-                        "Kho NAS {} đã kết nối lại và nhận xong tệp Spool: {}",
-                        endpoint, fname
-                    ));
-                } else {
+                if !ok {
+                    drop(sink);
                     break;
+                }
+                match close_sink(sink) {
+                    Ok(ack) => {
+                        let (saved_name, ack_bytes) =
+                            ack.unwrap_or_else(|| (fname.clone(), local_bytes));
+                        let saved_bytes = if ack_bytes > 0 { ack_bytes } else { local_bytes };
+                        let _ = fs::remove_file(&spool_file);
+                        pushed += 1;
+                        last_saved = Some((saved_name.clone(), saved_bytes));
+                        crate::win_native::refresh_known_nas_explorer_dirs(None);
+                        on_log(format!(
+                            "Kho NAS {} đã nhận & ghi xong tệp Spool: {}",
+                            endpoint, saved_name
+                        ));
+                    }
+                    Err(err) => {
+                        on_log(format!(
+                            "Kho NAS {} chưa xác nhận ghi xong tệp {} ({}). Giữ lại Spool để thử lại.",
+                            endpoint, fname, err
+                        ));
+                        break;
+                    }
                 }
             }
         }
     }
-    pushed
+    (pushed, last_saved)
 }
 
 fn is_network_target(target: &RecordTarget) -> bool {
@@ -1111,13 +1292,14 @@ fn run_writer_thread(
         if has_remaining_spool_files(&opts.spool_dir, act.as_deref()) {
             let is_live = live_stream_active.load(Ordering::Acquire);
             if allow_during_live || !opts.wifi_zero_lag_spool || !is_live {
-                flush_spool_dir(
+                let (_, flushed_saved) = flush_spool_dir(
                     &opts.spool_dir,
                     &opts.target,
                     min_free_bytes,
                     act.as_deref(),
                     &on_log,
                 );
+                record_saved_status(status, flushed_saved);
             }
         }
         let rem = count_pending_spool_files(&opts.spool_dir, act.as_deref());
@@ -1139,7 +1321,12 @@ fn run_writer_thread(
                 force_spool,
             }) => {
                 if let Some(prev) = sink.take() {
-                    close_sink(prev);
+                    if let Ok(Some(saved)) = close_sink(prev) {
+                        record_saved_status(&status, Some(saved));
+                        crate::win_native::refresh_known_nas_explorer_dirs(
+                            primary_refresh_dir(&opts.target).as_deref(),
+                        );
+                    }
                 }
                 let sync_req = force_sync_now.swap(false, Ordering::AcqRel);
                 let use_zero_lag = opts.wifi_zero_lag_spool && network_target;
@@ -1247,7 +1434,7 @@ fn run_writer_thread(
                                     ActiveSink::File { writer, .. } => {
                                         let _ = writer.flush();
                                     }
-                                    ActiveSink::NasTcp { stream } => {
+                                    ActiveSink::NasTcp { stream, .. } => {
                                         let _ = stream.flush();
                                     }
                                 }
@@ -1297,7 +1484,12 @@ fn run_writer_thread(
             }
             Ok(WriterCmd::CloseSegment) => {
                 if let Some(prev) = sink.take() {
-                    close_sink(prev);
+                    if let Ok(Some(saved)) = close_sink(prev) {
+                        record_saved_status(&status, Some(saved));
+                        crate::win_native::refresh_known_nas_explorer_dirs(
+                            primary_refresh_dir(&opts.target).as_deref(),
+                        );
+                    }
                 }
                 let sync_req = force_sync_now.swap(false, Ordering::AcqRel);
                 maybe_flush_spool(&None, sync_req, &status);
@@ -1313,10 +1505,17 @@ fn run_writer_thread(
             }
             Ok(WriterCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 if let Some(prev) = sink.take() {
-                    close_sink(prev);
+                    if let Ok(Some(saved)) = close_sink(prev) {
+                        record_saved_status(&status, Some(saved));
+                        crate::win_native::refresh_known_nas_explorer_dirs(
+                            primary_refresh_dir(&opts.target).as_deref(),
+                        );
+                    }
                 }
                 live_stream_active.store(false, Ordering::Release);
-                let _ = flush_spool_dir(&opts.spool_dir, &opts.target, min_free_bytes, None, &on_log);
+                let (_, flushed_saved) =
+                    flush_spool_dir(&opts.spool_dir, &opts.target, min_free_bytes, None, &on_log);
+                record_saved_status(&status, flushed_saved);
                 if let Ok(mut g) = status.lock() {
                     g.pending_spool_files = count_pending_spool_files(&opts.spool_dir, None);
                     g.using_wifi_zero_lag_spool = false;
@@ -1989,7 +2188,10 @@ mod tests {
         let mut sink =
             open_primary_sink(&target, "LANStream_Test_Ping.mp4", 0).expect("LSNAS1 open ok");
         write_bytes_to_sink(&mut sink, &sample_payload).expect("write fMP4 init ok");
-        close_sink(sink);
+        let ack = close_sink(sink).expect("close_sink DONE ACK ok");
+        let (ack_name, ack_bytes) = ack.expect("NasTcp close_sink should return saved summary");
+        assert_eq!(ack_name, "LANStream_Test_Ping.mp4");
+        assert_eq!(ack_bytes, sample_payload.len() as u64);
 
         thread::sleep(Duration::from_millis(120));
         let stats = srv.stats();
@@ -2198,7 +2400,10 @@ mod tests {
             open_primary_sink(&target, "LANStream_Chunk_Test.mp4", 0).expect("open chunk sink ok");
         write_bytes_to_sink(&mut sink, &init).expect("write init ok");
         write_bytes_to_sink(&mut sink, &frag).expect("write multi-chunk 1.75MB frag ok");
-        close_sink(sink);
+        let ack = close_sink(sink).expect("chunked NasTcp close_sink DONE ACK ok");
+        let (ack_name, ack_bytes) = ack.expect("NasTcp close_sink must confirm disk write");
+        assert_eq!(ack_name, "LANStream_Chunk_Test.mp4");
+        assert_eq!(ack_bytes, (init.len() + frag.len()) as u64);
 
         let dest = vault_dir.join("LANStream_Chunk_Test.mp4");
         let expected_len = init.len() + frag.len();
@@ -2329,7 +2534,52 @@ mod tests {
 
         let _ = tx.send(WriterCmd::Shutdown);
         let _ = w_handle.join();
+        let final_st = live_status.lock().unwrap().clone();
+        assert_eq!(final_st.last_saved_file, "LANStream_Wifi_ZeroLag.mp4");
+        assert_eq!(final_st.last_saved_bytes, expected_len as u64);
         srv.stop();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn spool_kept_when_nas_reports_err_instead_of_done_ack() {
+        let base = std::env::temp_dir().join(format!("lanstream_ack_err_{}", now_epoch_ms()));
+        let spool_dir = base.join("spool");
+        fs::create_dir_all(&spool_dir).unwrap();
+        let spool_file = spool_dir.join("LANStream_Ack_Keep.mp4");
+        fs::write(&spool_file, vec![0x42u8; 4096]).unwrap();
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_handle = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = read_command_line(&mut sock);
+            let _ = sock.write_all(b"OK\n");
+            let _ = sock.flush();
+            let mut drain = [0u8; 4096];
+            while let Ok(n) = sock.read(&mut drain) {
+                if n == 0 {
+                    break;
+                }
+            }
+            let _ = sock.write_all(b"ERR simulated disk full\n");
+            let _ = sock.flush();
+        });
+
+        let target = RecordTarget::LanStreamNas {
+            endpoint: format!("127.0.0.1:{port}"),
+        };
+        let log_fn: Arc<dyn Fn(String) + Send + Sync> = Arc::new(|_| {});
+        let (pushed, saved) =
+            flush_spool_dir(&spool_dir, &target, 0, None, &log_fn);
+        assert_eq!(pushed, 0);
+        assert!(saved.is_none());
+        assert!(
+            spool_file.exists(),
+            "Spool file must stay intact when NAS rejects or fails DONE ACK"
+        );
+
+        let _ = server_handle.join();
         let _ = fs::remove_dir_all(&base);
     }
 }

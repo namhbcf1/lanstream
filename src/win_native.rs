@@ -380,7 +380,12 @@ extern "system" {
 #[link(name = "shell32")]
 extern "system" {
     fn ShellExecuteExW(pExecInfo: *mut ShellExecuteInfoW) -> i32;
+    fn SHChangeNotify(wEventId: i32, uFlags: u32, dwItem1: *const c_void, dwItem2: *const c_void);
 }
+
+const SHCNE_UPDATEDIR: i32 = 0x0000_1000;
+const SHCNF_PATHW: u32 = 0x0005;
+const SHCNF_FLUSHNOWAIT: u32 = 0x2000;
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -1963,6 +1968,77 @@ pub fn pick_folder_dialog(title: &str, initial: Option<&Path>) -> Option<PathBuf
     }
 }
 
+/// Invalidates Windows SMB redirector directory listing cache and notifies File Explorer shells.
+pub fn notify_explorer_dir_updated(dir: &Path) {
+    if !dir.exists() {
+        return;
+    }
+    if let Ok(mut rd) = std::fs::read_dir(dir) {
+        let _ = rd.next();
+    }
+    let dir_str = dir.to_string_lossy();
+    let trimmed = dir_str.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let wide = to_wide(trimmed);
+    unsafe {
+        SHChangeNotify(
+            SHCNE_UPDATEDIR,
+            SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
+            wide.as_ptr() as *const c_void,
+            null(),
+        );
+    }
+}
+
+/// Refreshes File Explorer views for the target recording directory and known mapped NAS paths.
+pub fn refresh_known_nas_explorer_dirs(extra_dir: Option<&Path>) {
+    let mut refreshed: Vec<PathBuf> = Vec::new();
+    let mut try_refresh = |p: &Path| {
+        if !p.exists() || refreshed.iter().any(|prev| prev.as_os_str().eq_ignore_ascii_case(p.as_os_str())) {
+            return;
+        }
+        notify_explorer_dir_updated(p);
+        refreshed.push(p.to_path_buf());
+    };
+    if let Some(extra) = extra_dir {
+        try_refresh(extra);
+    }
+    try_refresh(Path::new(r"Z:\LANStream"));
+    try_refresh(Path::new(r"Z:\Media\LANStream"));
+}
+
+/// Returns the newest non-empty `LANStream_*.mp4` recording inside `dir`.
+pub fn newest_lanstream_mp4_in_dir(dir: &Path) -> Option<PathBuf> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("LANStream_") || !name_str.ends_with(".mp4") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let replace = best
+            .as_ref()
+            .map(|(best_t, best_p)| (mtime, entry.path()) > (*best_t, best_p.clone()))
+            .unwrap_or(true);
+        if replace {
+            best = Some((mtime, entry.path()));
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2059,5 +2135,22 @@ mod tests {
         assert!(child_free > 0);
         assert!(extract_smb_share_root(r"\\192.168.1.99\LANStream\2026").as_deref() == Some(r"\\192.168.1.99\LANStream"));
         assert!(extract_smb_share_root(r"D:\Recordings").is_none());
+
+        let probe_dir = base.join(format!("lanstream_newest_mp4_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&probe_dir);
+        std::fs::create_dir_all(&probe_dir).unwrap();
+        assert!(newest_lanstream_mp4_in_dir(&probe_dir).is_none());
+        let empty_f = probe_dir.join("LANStream_empty.mp4");
+        let older_f = probe_dir.join("LANStream_2026_older.mp4");
+        let newer_f = probe_dir.join("LANStream_2026_newer.mp4");
+        let other_f = probe_dir.join("unrelated.mp4");
+        std::fs::write(&empty_f, b"").unwrap();
+        std::fs::write(&older_f, b"old").unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        std::fs::write(&newer_f, b"new").unwrap();
+        std::fs::write(&other_f, b"other").unwrap();
+        assert_eq!(newest_lanstream_mp4_in_dir(&probe_dir), Some(newer_f));
+        notify_explorer_dir_updated(&probe_dir);
+        let _ = std::fs::remove_dir_all(&probe_dir);
     }
 }

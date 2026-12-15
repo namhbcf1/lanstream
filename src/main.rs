@@ -235,6 +235,7 @@ enum UiEvent {
     UpdateFailed(String),
     TelemetryFlushed(Result<usize, String>),
     HostIssueUpdated(Option<String>),
+    RecorderStopped(Option<String>),
 }
 
 struct CliArgs {
@@ -462,6 +463,9 @@ struct LanStreamApp {
     receiver_connected: bool,
     receiver_status_detail: String,
     recorder_session: Option<recorder::RecorderSession>,
+    recorder_stopping: bool,
+    recorder_stop_handle: Option<thread::JoinHandle<()>>,
+    last_record_summary: Option<String>,
     nas_server: Option<recorder::NasVaultServer>,
     shm_reader: Option<lanstream_shm::ShmVideoReader>,
     vcam_telemetry: lanstream_shm::VideoTelemetry,
@@ -538,6 +542,9 @@ impl LanStreamApp {
             receiver_connected: false,
             receiver_status_detail: "Sẵn sàng".to_owned(),
             recorder_session: None,
+            recorder_stopping: false,
+            recorder_stop_handle: None,
+            last_record_summary: None,
             nas_server: None,
             shm_reader: lanstream_shm::ShmVideoReader::open_default().ok(),
             vcam_telemetry: lanstream_shm::VideoTelemetry::default(),
@@ -865,7 +872,7 @@ impl LanStreamApp {
 
     fn apply_downloaded_update(&mut self, ctx: &egui::Context, installer_path: PathBuf) {
         self.update_state = UpdateUiState::Applying;
-        self.stop_recorder();
+        self.stop_recorder_blocking();
         if let Some(sess) = self.receiver_session.take() {
             sess.stop();
         }
@@ -1143,6 +1150,13 @@ impl LanStreamApp {
         if self.recorder_session.is_some() {
             return;
         }
+        if self.recorder_stopping {
+            self.push_log(
+                "Đang đồng bộ bản ghi trước sang Kho NAS, vui lòng đợi xong rồi bấm Ghi Ngay."
+                    .to_owned(),
+            );
+            return;
+        }
         let target = match self.resolve_record_target() {
             Ok(t) => t,
             Err(e) => {
@@ -1172,6 +1186,7 @@ impl LanStreamApp {
             }),
         ) {
             Ok(rec) => {
+                self.last_record_summary = None;
                 self.recorder_session = Some(rec);
             }
             Err(e) => {
@@ -1183,7 +1198,30 @@ impl LanStreamApp {
 
     fn stop_recorder(&mut self) {
         if let Some(rec) = self.recorder_session.take() {
-            rec.stop();
+            if let Some(prev_h) = self.recorder_stop_handle.take() {
+                let _ = prev_h.join();
+            }
+            self.recorder_stopping = true;
+            let tx = self.tx.clone();
+            self.recorder_stop_handle = Some(thread::spawn(move || {
+                let summary = rec.stop_with_summary();
+                let _ = tx.send(UiEvent::RecorderStopped(summary));
+            }));
+        }
+    }
+
+    fn stop_recorder_blocking(&mut self) {
+        if let Some(rec) = self.recorder_session.take() {
+            let summary = rec.stop_with_summary();
+            self.recorder_stopping = false;
+            if let Some(msg) = summary {
+                self.push_log(msg.clone());
+                self.last_record_summary = Some(msg);
+            }
+        }
+        if let Some(h) = self.recorder_stop_handle.take() {
+            let _ = h.join();
+            self.recorder_stopping = false;
         }
     }
 
@@ -1295,7 +1333,31 @@ impl LanStreamApp {
         if !trimmed.starts_with(r"\\") && !Path::new(trimmed).exists() {
             let _ = std::fs::create_dir_all(trimmed);
         }
-        if let Err(e) = std::process::Command::new("explorer.exe").arg(trimmed).spawn() {
+        let dir_path = Path::new(trimmed);
+        win_native::refresh_known_nas_explorer_dirs(Some(dir_path));
+        let newest_mp4 = win_native::newest_lanstream_mp4_in_dir(dir_path);
+        if newest_mp4.is_none()
+            && self
+                .recorder_session
+                .as_ref()
+                .map(|r| r.status().using_wifi_zero_lag_spool)
+                .unwrap_or(false)
+        {
+            self.push_log(
+                "Đang ghi trên đệm SSD Máy 2 chống trễ Wi-Fi; tệp MP4 sẽ tự động sang Z:\\LANStream ngay khi bấm Dừng Lưu hoặc Ngắt Thu."
+                    .to_owned(),
+            );
+        }
+        let spawn_res = if let Some(ref mp4) = newest_mp4 {
+            std::process::Command::new("explorer.exe")
+                .arg(format!("/select,{}", mp4.display()))
+                .spawn()
+        } else {
+            std::process::Command::new("explorer.exe")
+                .arg(trimmed)
+                .spawn()
+        };
+        if let Err(e) = spawn_res {
             self.push_log(format!("Không mở được thư mục {trimmed}: {e}"));
         }
     }
@@ -1511,6 +1573,16 @@ impl LanStreamApp {
                         }
                     }
                     self.host_issue = issue;
+                }
+                UiEvent::RecorderStopped(summary) => {
+                    self.recorder_stopping = false;
+                    if let Some(h) = self.recorder_stop_handle.take() {
+                        let _ = h.join();
+                    }
+                    if let Some(msg) = summary {
+                        self.push_log(msg.clone());
+                        self.last_record_summary = Some(msg);
+                    }
                 }
             }
         }
@@ -2549,9 +2621,11 @@ impl LanStreamApp {
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if rec_active {
-                        if stop_button(ui, "Dừng Lưu", true).clicked() {
+                        if stop_button(ui, "Dừng Lưu", !self.recorder_stopping).clicked() {
                             self.stop_recorder();
                         }
+                    } else if self.recorder_stopping {
+                        let _ = compact_button(ui, "Đang đẩy NAS...", false, false);
                     } else if self.receiver_session.is_some()
                         && compact_button(ui, "Ghi Ngay", true, true).clicked()
                     {
@@ -2586,7 +2660,7 @@ impl LanStreamApp {
             });
 
             ui.add_space(6.0);
-            ui.add_enabled_ui(!rec_active, |ui| {
+            ui.add_enabled_ui(!rec_active && !self.recorder_stopping, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Đích lưu:").color(FG_DIM).size(11.5));
                     if ui
@@ -2765,17 +2839,26 @@ impl LanStreamApp {
                 ui.set_min_width(ui.available_width());
                 ui.set_max_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    let (rec_led, status_str) = if !rec_active {
+                    let (rec_led, status_str) = if self.recorder_stopping {
                         (
-                            FG_MUTE,
-                            "Sẵn sàng tự động ghi MP4 chuẩn gốc (0% nén lại) khi thu từ Máy 1."
-                                .to_owned(),
+                            AMBER,
+                            "ĐANG CHỐT MP4 & ĐỒNG BỘ TỪ ĐỆM SSD SANG KHO NAS...".to_owned(),
                         )
+                    } else if !rec_active {
+                        if let Some(ref summary) = self.last_record_summary {
+                            (OK, summary.clone())
+                        } else {
+                            (
+                                FG_MUTE,
+                                "Sẵn sàng tự động ghi MP4 chuẩn gốc (0% nén lại) khi thu từ Máy 1."
+                                    .to_owned(),
+                            )
+                        }
                     } else if rec_status.recording && rec_status.using_wifi_zero_lag_spool {
                         (
                             OK,
                             format!(
-                                "ĐANG GHI (ĐỆM SSD 0MS -> NAS) | {}x{} {} | {} | {} | {}",
+                                "ĐANG GHI ĐỆM SSD (TỰ ĐẨY SANG NAS KHI DỪNG) | {}x{} {} | {} | {} | {}",
                                 rec_status.width,
                                 rec_status.height,
                                 rec_status.codec_label,
@@ -2819,8 +2902,8 @@ impl LanStreamApp {
                     };
                     draw_led(ui, rec_led);
                     ui.label(
-                        RichText::new(truncate_text(&status_str, 88))
-                            .color(if rec_active { FG } else { FG_DIM })
+                        RichText::new(truncate_text(&status_str, 108))
+                            .color(if rec_active || self.recorder_stopping || self.last_record_summary.is_some() { FG } else { FG_DIM })
                             .monospace()
                             .size(11.0),
                     );
@@ -3147,6 +3230,7 @@ impl eframe::App for LanStreamApp {
             || self.recorder_session.is_some())
             && !self.sender_busy
             && !self.receiver_busy
+            && !self.recorder_stopping
             && matches!(
                 self.update_state,
                 UpdateUiState::Idle | UpdateUiState::UpToDate | UpdateUiState::Available(_)
@@ -3157,6 +3241,7 @@ impl eframe::App for LanStreamApp {
             || self.settings.mode == TabMode::NasVault
             || self.sender_busy
             || self.receiver_busy
+            || self.recorder_stopping
             || self.nas_server.is_some()
             || !matches!(
                 self.update_state,
@@ -3168,7 +3253,7 @@ impl eframe::App for LanStreamApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.stop_recorder();
+        self.stop_recorder_blocking();
         if let Some(sess) = self.receiver_session.take() {
             sess.stop();
         }

@@ -875,6 +875,10 @@ class NasTcpHandler(socketserver.BaseRequestHandler):
                     pass
                 if bytes_written >= 65_536:
                     state.enqueue_preview(dest_path.name)
+            try:
+                sock.sendall(f"DONE {bytes_written} {dest_path.name}\n".encode("utf-8"))
+            except OSError:
+                pass
 
 
 def run_udp_discovery_loop(state: NasState) -> None:
