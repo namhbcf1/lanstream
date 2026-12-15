@@ -20,7 +20,11 @@ const IMAGE_NT_SIGNATURE: u32 = 0x0000_4550;
 const IMAGE_NT_OPTIONAL_HDR64_MAGIC: u16 = 0x020B;
 
 const AV_PIX_FMT_YUV420P: i32 = 0;
+const AV_PIX_FMT_YUV444P: i32 = 5;
+const AV_PIX_FMT_YUVJ420P: i32 = 12;
+const AV_PIX_FMT_YUVJ444P: i32 = 14;
 const AV_PIX_FMT_NV12: i32 = 23;
+const AV_PIX_FMT_YUV420P10LE: i32 = 62;
 const AV_PIX_FMT_P010LE: i32 = 158;
 
 const SDL_AUDIO_S16LSB: u16 = 0x8010;
@@ -115,6 +119,39 @@ static MUTE_LOCAL_SPEAKERS: AtomicBool = AtomicBool::new(false);
 static RUNTIME_HOOKED: AtomicBool = AtomicBool::new(false);
 static CLOAKER_STARTED: AtomicBool = AtomicBool::new(false);
 static TARGET_FPS: AtomicU32 = AtomicU32::new(60);
+static LOGGED_HOOKS_OK: AtomicBool = AtomicBool::new(false);
+static LOGGED_FIRST_VIDEO: AtomicBool = AtomicBool::new(false);
+static LOGGED_HW_XFER_FAIL: AtomicBool = AtomicBool::new(false);
+static LOGGED_UNSUPPORTED_FMT: AtomicBool = AtomicBool::new(false);
+static LOGGED_AUDIO_OPEN: AtomicBool = AtomicBool::new(false);
+
+fn maybe_log_hooks_installed() {
+    if RUNTIME_HOOKED.load(Ordering::Acquire) && !LOGGED_HOOKS_OK.swap(true, Ordering::AcqRel) {
+        let cloak = CLOAK_WINDOW_ENABLED.load(Ordering::Acquire);
+        let mute_local = MUTE_LOCAL_SPEAKERS.load(Ordering::Acquire);
+        let fps = TARGET_FPS.load(Ordering::Relaxed);
+        lanstream_shm::append_diag_event(
+            "lanstream_tap",
+            "INFO",
+            "TapHooksInstalled",
+            &format!("Moonlight tap hooks active (cloak={cloak} target_fps={fps})"),
+            &format!("{{\"cloak\":{cloak},\"mute_local\":{mute_local},\"fps\":{fps}}}"),
+        );
+    }
+}
+
+fn note_first_video_frame(ok: bool, w: u32, h: u32, fps: u32, pix_fmt: i32) {
+    maybe_log_hooks_installed();
+    if ok && !LOGGED_FIRST_VIDEO.swap(true, Ordering::AcqRel) {
+        lanstream_shm::append_diag_event(
+            "lanstream_tap",
+            "INFO",
+            "TapFirstVideoFrame",
+            &format!("Moonlight tap streaming {w}x{h} @ {fps} FPS (pix_fmt={pix_fmt}) to SHM"),
+            &format!("{{\"width\":{w},\"height\":{h},\"fps\":{fps},\"pix_fmt\":{pix_fmt}}}"),
+        );
+    }
+}
 
 static ORIG_SDL_SET_MAIN_READY: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SDL_INIT_SUBSYSTEM: AtomicUsize = AtomicUsize::new(0);
@@ -787,6 +824,74 @@ fn convert_p010le_to_nv12(
     (scratch_y.as_ptr(), w, scratch_uv.as_ptr(), w)
 }
 
+fn convert_yuv420p10le_to_nv12(
+    w: usize,
+    h: usize,
+    y_ptr: *const u8,
+    y_stride: usize,
+    u_ptr: *const u8,
+    u_stride: usize,
+    v_ptr: *const u8,
+    v_stride: usize,
+    scratch_y: &mut Vec<u8>,
+    scratch_uv: &mut Vec<u8>,
+) -> (*const u8, usize, *const u8, usize) {
+    scratch_y.resize(w * h, 0);
+    let uv_rows = h / 2;
+    let half_w = w / 2;
+    scratch_uv.resize(w * uv_rows, 128);
+    unsafe {
+        for r in 0..h {
+            let src = y_ptr.add(r * y_stride) as *const u16;
+            let dst = scratch_y.as_mut_ptr().add(r * w);
+            for c in 0..w {
+                let sample = u16::from_le(*src.add(c));
+                *dst.add(c) = (sample >> 2).min(255) as u8;
+            }
+        }
+        for r in 0..uv_rows {
+            let u_row = u_ptr.add(r * u_stride) as *const u16;
+            let v_row = v_ptr.add(r * v_stride) as *const u16;
+            let dst = scratch_uv.as_mut_ptr().add(r * w);
+            for c in 0..half_w {
+                let u_s = (u16::from_le(*u_row.add(c)) >> 2).min(255) as u8;
+                let v_s = (u16::from_le(*v_row.add(c)) >> 2).min(255) as u8;
+                *dst.add(c * 2) = u_s;
+                *dst.add(c * 2 + 1) = v_s;
+            }
+        }
+    }
+    (scratch_y.as_ptr(), w, scratch_uv.as_ptr(), w)
+}
+
+fn convert_yuv444p_to_nv12(
+    w: usize,
+    h: usize,
+    y_ptr: *const u8,
+    y_stride: usize,
+    u_ptr: *const u8,
+    u_stride: usize,
+    v_ptr: *const u8,
+    v_stride: usize,
+    scratch_uv: &mut Vec<u8>,
+) -> (*const u8, usize, *const u8, usize) {
+    let uv_rows = h / 2;
+    let half_w = w / 2;
+    scratch_uv.resize(w * uv_rows, 128);
+    unsafe {
+        for r in 0..uv_rows {
+            let u_row = u_ptr.add((r * 2) * u_stride);
+            let v_row = v_ptr.add((r * 2) * v_stride);
+            let dst = scratch_uv.as_mut_ptr().add(r * w);
+            for c in 0..half_w {
+                *dst.add(c * 2) = *u_row.add(c * 2);
+                *dst.add(c * 2 + 1) = *v_row.add(c * 2);
+            }
+        }
+    }
+    (y_ptr, y_stride, scratch_uv.as_ptr(), w)
+}
+
 unsafe fn process_software_avframe(state: &mut TapVideoState, f: &AVFrameRaw, fps: u32) {
     let Some(ref writer) = state.writer else {
         return;
@@ -800,7 +905,7 @@ unsafe fn process_software_avframe(state: &mut TapVideoState, f: &AVFrameRaw, fp
     match f.format {
         AV_PIX_FMT_NV12 => {
             if !f.data[0].is_null() && !f.data[1].is_null() && f.linesize[0] > 0 && f.linesize[1] > 0 {
-                writer.write_nv12_planes(
+                let ok = writer.write_nv12_planes(
                     w,
                     h,
                     fps,
@@ -809,9 +914,10 @@ unsafe fn process_software_avframe(state: &mut TapVideoState, f: &AVFrameRaw, fp
                     f.data[1],
                     f.linesize[1] as usize,
                 );
+                note_first_video_frame(ok, w, h, fps, f.format);
             }
         }
-        AV_PIX_FMT_YUV420P => {
+        AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUVJ420P => {
             if !f.data[0].is_null()
                 && !f.data[1].is_null()
                 && !f.data[2].is_null()
@@ -830,7 +936,55 @@ unsafe fn process_software_avframe(state: &mut TapVideoState, f: &AVFrameRaw, fp
                     f.linesize[2] as usize,
                     &mut state.scratch_uv,
                 );
-                writer.write_nv12_planes(w, h, fps, yp, ys, uvp, uvs);
+                let ok = writer.write_nv12_planes(w, h, fps, yp, ys, uvp, uvs);
+                note_first_video_frame(ok, w, h, fps, f.format);
+            }
+        }
+        AV_PIX_FMT_YUV420P10LE => {
+            if !f.data[0].is_null()
+                && !f.data[1].is_null()
+                && !f.data[2].is_null()
+                && f.linesize[0] > 0
+                && f.linesize[1] > 0
+                && f.linesize[2] > 0
+            {
+                let (yp, ys, uvp, uvs) = convert_yuv420p10le_to_nv12(
+                    w as usize,
+                    h as usize,
+                    f.data[0],
+                    f.linesize[0] as usize,
+                    f.data[1],
+                    f.linesize[1] as usize,
+                    f.data[2],
+                    f.linesize[2] as usize,
+                    &mut state.scratch_y,
+                    &mut state.scratch_uv,
+                );
+                let ok = writer.write_nv12_planes(w, h, fps, yp, ys, uvp, uvs);
+                note_first_video_frame(ok, w, h, fps, f.format);
+            }
+        }
+        AV_PIX_FMT_YUV444P | AV_PIX_FMT_YUVJ444P => {
+            if !f.data[0].is_null()
+                && !f.data[1].is_null()
+                && !f.data[2].is_null()
+                && f.linesize[0] > 0
+                && f.linesize[1] > 0
+                && f.linesize[2] > 0
+            {
+                let (yp, ys, uvp, uvs) = convert_yuv444p_to_nv12(
+                    w as usize,
+                    h as usize,
+                    f.data[0],
+                    f.linesize[0] as usize,
+                    f.data[1],
+                    f.linesize[1] as usize,
+                    f.data[2],
+                    f.linesize[2] as usize,
+                    &mut state.scratch_uv,
+                );
+                let ok = writer.write_nv12_planes(w, h, fps, yp, ys, uvp, uvs);
+                note_first_video_frame(ok, w, h, fps, f.format);
             }
         }
         AV_PIX_FMT_P010LE => {
@@ -845,10 +999,21 @@ unsafe fn process_software_avframe(state: &mut TapVideoState, f: &AVFrameRaw, fp
                     &mut state.scratch_y,
                     &mut state.scratch_uv,
                 );
-                writer.write_nv12_planes(w, h, fps, yp, ys, uvp, uvs);
+                let ok = writer.write_nv12_planes(w, h, fps, yp, ys, uvp, uvs);
+                note_first_video_frame(ok, w, h, fps, f.format);
             }
         }
-        _ => {}
+        _ => {
+            if !LOGGED_UNSUPPORTED_FMT.swap(true, Ordering::AcqRel) {
+                lanstream_shm::append_diag_event(
+                    "lanstream_tap",
+                    "WARN",
+                    "TapUnsupportedPixFmt",
+                    &format!("Unsupported software AVPixelFormat={} ({}x{})", f.format, f.width, f.height),
+                    &format!("{{\"pix_fmt\":{},\"width\":{},\"height\":{}}}", f.format, f.width, f.height),
+                );
+            }
+        }
     }
 }
 
@@ -867,7 +1032,13 @@ unsafe fn tap_decoded_avframe(frame_ptr: *mut AVFrameRaw) {
     with_video_state(|state| {
         if matches!(
             f.format,
-            AV_PIX_FMT_NV12 | AV_PIX_FMT_YUV420P | AV_PIX_FMT_P010LE
+            AV_PIX_FMT_NV12
+                | AV_PIX_FMT_YUV420P
+                | AV_PIX_FMT_YUVJ420P
+                | AV_PIX_FMT_P010LE
+                | AV_PIX_FMT_YUV420P10LE
+                | AV_PIX_FMT_YUV444P
+                | AV_PIX_FMT_YUVJ444P
         ) {
             process_software_avframe(state, f, fps);
             return;
@@ -893,8 +1064,20 @@ unsafe fn tap_decoded_avframe(frame_ptr: *mut AVFrameRaw) {
         }
 
         frame_unref(state.sw_frame);
-        if hwframe_xfer(state.sw_frame, frame_ptr as *const AVFrameRaw, 0) >= 0 {
+        let rc = hwframe_xfer(state.sw_frame, frame_ptr as *const AVFrameRaw, 0);
+        if rc >= 0 {
             process_software_avframe(state, &*state.sw_frame, fps);
+        } else if !LOGGED_HW_XFER_FAIL.swap(true, Ordering::AcqRel) {
+            lanstream_shm::append_diag_event(
+                "lanstream_tap",
+                "ERROR",
+                "TapHwFrameTransferFailed",
+                &format!("av_hwframe_transfer_data failed rc={rc} fmt={}", f.format),
+                &format!(
+                    "{{\"rc\":{rc},\"fmt\":{},\"width\":{},\"height\":{}}}",
+                    f.format, f.width, f.height
+                ),
+            );
         }
         frame_unref(state.sw_frame);
     });
@@ -968,6 +1151,22 @@ unsafe extern "C" fn hook_SDL_OpenAudioDevice(
                 st.format = spec.format;
                 st.channels = spec.channels;
             });
+            maybe_log_hooks_installed();
+            if !LOGGED_AUDIO_OPEN.swap(true, Ordering::AcqRel) {
+                lanstream_shm::append_diag_event(
+                    "lanstream_tap",
+                    "INFO",
+                    "TapAudioOpened",
+                    &format!(
+                        "Moonlight audio stream opened: {} Hz {} ch fmt=0x{:x}",
+                        spec.freq, spec.channels, spec.format
+                    ),
+                    &format!(
+                        "{{\"freq\":{},\"channels\":{},\"format\":{}}}",
+                        spec.freq, spec.channels, spec.format
+                    ),
+                );
+            }
         }
     }
     dev_id
@@ -1017,6 +1216,7 @@ pub extern "C" fn Discord_Initialize(
     _optional_steam_id: *const i8,
 ) {
     ensure_runtime_hooks_installed();
+    maybe_log_hooks_installed();
 }
 
 #[no_mangle]
@@ -1143,6 +1343,51 @@ mod tests {
         let out_uv2 = unsafe { std::slice::from_raw_parts(uvp2, 4) };
         assert_eq!(out_y2, &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
         assert_eq!(out_uv2, &[0x80, 0x90, 0x7F, 0xA0]);
+    }
+
+    #[test]
+    fn converts_yuv420p10le_and_yuv444p_to_nv12() {
+        // 4x2 YUV420P10LE (10-bit values shifted right by 2)
+        let y10: Vec<u16> = (0..8).map(|i| (((i + 1) * 20) << 2) as u16).map(u16::to_le).collect();
+        let u10: Vec<u16> = vec![(100u16 << 2).to_le(), (110u16 << 2).to_le()];
+        let v10: Vec<u16> = vec![(200u16 << 2).to_le(), (210u16 << 2).to_le()];
+        let mut sy = Vec::new();
+        let mut suv = Vec::new();
+        let (yp, _, uvp, _) = convert_yuv420p10le_to_nv12(
+            4,
+            2,
+            y10.as_ptr() as *const u8,
+            8,
+            u10.as_ptr() as *const u8,
+            4,
+            v10.as_ptr() as *const u8,
+            4,
+            &mut sy,
+            &mut suv,
+        );
+        let out_y = unsafe { std::slice::from_raw_parts(yp, 8) };
+        let out_uv = unsafe { std::slice::from_raw_parts(uvp, 4) };
+        assert_eq!(out_y, &[20, 40, 60, 80, 100, 120, 140, 160]);
+        assert_eq!(out_uv, &[100, 200, 110, 210]);
+
+        // 4x2 YUV444P
+        let y444 = [11u8; 8];
+        let u444 = [50u8, 51, 60, 61, 70, 71, 80, 81];
+        let v444 = [150u8, 151, 160, 161, 170, 171, 180, 181];
+        let mut suv2 = Vec::new();
+        let (_, _, uvp2, _) = convert_yuv444p_to_nv12(
+            4,
+            2,
+            y444.as_ptr(),
+            4,
+            u444.as_ptr(),
+            4,
+            v444.as_ptr(),
+            4,
+            &mut suv2,
+        );
+        let out_uv2 = unsafe { std::slice::from_raw_parts(uvp2, 4) };
+        assert_eq!(out_uv2, &[50, 150, 60, 160]);
     }
 
     #[test]

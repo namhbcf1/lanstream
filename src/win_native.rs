@@ -1231,6 +1231,122 @@ pub fn winhttp_https_get(url: &str, timeout_ms: i32) -> Result<(u16, String), St
     }
 }
 
+pub fn winhttp_https_post_json(
+    url: &str,
+    json_body: &str,
+    timeout_ms: i32,
+) -> Result<(u16, String), String> {
+    const MAX_RESP_BYTES: usize = 64 * 1024;
+    let (is_https, host, port, path) = parse_http_url(url)?;
+
+    unsafe {
+        let agent = to_wide("LANStream-Telemetry/1.2");
+        let mut h_session_raw = WinHttpOpen(agent.as_ptr(), 4, null(), null(), 0);
+        if h_session_raw.is_null() {
+            h_session_raw = WinHttpOpen(agent.as_ptr(), 0, null(), null(), 0);
+        }
+        if h_session_raw.is_null() {
+            return Err(format!("WinHttpOpen thất bại ({})", GetLastError()));
+        }
+        let session = WinHttpHandle(h_session_raw);
+        WinHttpSetTimeouts(session.0, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+
+        let host_w = to_wide(&host);
+        let h_conn_raw = WinHttpConnect(session.0, host_w.as_ptr(), port, 0);
+        if h_conn_raw.is_null() {
+            return Err(format!("WinHttpConnect thất bại ({})", GetLastError()));
+        }
+        let conn = WinHttpHandle(h_conn_raw);
+
+        let verb_w = to_wide("POST");
+        let path_w = to_wide(&path);
+        let flags = if is_https { 0x0080_0000 } else { 0 };
+        let h_req_raw = WinHttpOpenRequest(
+            conn.0,
+            verb_w.as_ptr(),
+            path_w.as_ptr(),
+            null(),
+            null(),
+            null(),
+            flags,
+        );
+        if h_req_raw.is_null() {
+            return Err(format!("WinHttpOpenRequest thất bại ({})", GetLastError()));
+        }
+        let req = WinHttpHandle(h_req_raw);
+
+        if is_https {
+            let policy: u32 = 2;
+            WinHttpSetOption(
+                req.0,
+                88,
+                &policy as *const u32 as *const c_void,
+                size_of::<u32>() as u32,
+            );
+        }
+
+        let hdrs_w = to_wide("Content-Type: application/json; charset=utf-8\r\nAccept: application/json\r\n");
+        let body_bytes = json_body.as_bytes();
+        let body_ptr = if body_bytes.is_empty() {
+            null()
+        } else {
+            body_bytes.as_ptr() as *const c_void
+        };
+        let body_len = body_bytes.len().min(u32::MAX as usize) as u32;
+        let sent = WinHttpSendRequest(
+            req.0,
+            hdrs_w.as_ptr(),
+            u32::MAX,
+            body_ptr,
+            body_len,
+            body_len,
+            0,
+        );
+        if sent == 0 || WinHttpReceiveResponse(req.0, null_mut()) == 0 {
+            return Err(format!("Không gửi được dữ liệu lên máy chủ ({})", GetLastError()));
+        }
+
+        let mut status: u32 = 0;
+        let mut status_len = size_of::<u32>() as u32;
+        WinHttpQueryHeaders(
+            req.0,
+            19 | 0x2000_0000,
+            null(),
+            &mut status as *mut u32 as *mut c_void,
+            &mut status_len,
+            null_mut(),
+        );
+
+        let mut body_out = Vec::new();
+        while body_out.len() < MAX_RESP_BYTES {
+            let mut avail: u32 = 0;
+            if WinHttpQueryDataAvailable(req.0, &mut avail) == 0 {
+                break;
+            }
+            if avail == 0 {
+                break;
+            }
+            let remaining = MAX_RESP_BYTES - body_out.len();
+            let to_read = (avail as usize).min(remaining).min(16 * 1024) as u32;
+            let mut chunk = vec![0u8; to_read as usize];
+            let mut read_n: u32 = 0;
+            if WinHttpReadData(
+                req.0,
+                chunk.as_mut_ptr() as *mut c_void,
+                to_read,
+                &mut read_n,
+            ) == 0
+                || read_n == 0
+            {
+                break;
+            }
+            body_out.extend_from_slice(&chunk[..read_n as usize]);
+        }
+
+        Ok((status as u16, String::from_utf8_lossy(&body_out).into_owned()))
+    }
+}
+
 pub fn winhttp_download_to_file(
     url: &str,
     dest: &Path,
@@ -1500,47 +1616,87 @@ pub fn inspect_process_windows_cloaked(pid: u32) -> bool {
     ctx.all_cloaked
 }
 
+unsafe fn read_hklm_reg_sz(subkey: &str, value_name: Option<&str>) -> Option<String> {
+    const HKEY_LOCAL_MACHINE: isize = -2147483646;
+    const KEY_READ: u32 = 0x20019;
+
+    let subkey_w = to_wide(subkey);
+    let mut h_key = 0isize;
+    if RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey_w.as_ptr(), 0, KEY_READ, &mut h_key) != 0 {
+        return None;
+    }
+    let val_w = value_name.map(to_wide);
+    let mut buf = [0u16; 1024];
+    let mut bytes = (buf.len() * size_of::<u16>()) as u32;
+    let mut val_type = 0u32;
+    let rc = RegQueryValueExW(
+        h_key,
+        val_w.as_ref().map(|v| v.as_ptr()).unwrap_or(null()),
+        null_mut(),
+        &mut val_type,
+        buf.as_mut_ptr() as *mut u8,
+        &mut bytes,
+    );
+    RegCloseKey(h_key);
+    if rc != 0 || (val_type != 1 && val_type != 2) {
+        return None;
+    }
+    let s = from_wide_fixed(&buf);
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
 pub fn check_vcam_registered() -> bool {
     const HKEY_LOCAL_MACHINE: isize = -2147483646;
     const KEY_READ: u32 = 0x20019;
 
     unsafe {
-        let inproc_subkey = to_wide(
+        let Some(vid_dll) = read_hklm_reg_sz(
             r"SOFTWARE\Classes\CLSID\{B842F6E1-9D31-4E5C-A7F0-19C8E3405001}\InprocServer32",
-        );
-        let mut h_inproc = 0isize;
-        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, inproc_subkey.as_ptr(), 0, KEY_READ, &mut h_inproc) != 0 {
+            None,
+        ) else {
             return false;
-        }
-        let mut buf = [0u16; 1024];
-        let mut bytes = (buf.len() * size_of::<u16>()) as u32;
-        let mut val_type = 0u32;
-        let rc = RegQueryValueExW(
-            h_inproc,
-            null(),
-            null_mut(),
-            &mut val_type,
-            buf.as_mut_ptr() as *mut u8,
-            &mut bytes,
-        );
-        RegCloseKey(h_inproc);
-        if rc != 0 || (val_type != 1 && val_type != 2) {
-            return false;
-        }
-        let dll_path = from_wide_fixed(&buf);
-        if dll_path.is_empty() || !Path::new(&dll_path).exists() {
+        };
+        if !Path::new(&vid_dll).exists() {
             return false;
         }
 
-        let cat_subkey = to_wide(
+        let Some(aud_dll) = read_hklm_reg_sz(
+            r"SOFTWARE\Classes\CLSID\{B842F6E1-9D31-4E5C-A7F0-19C8E3405002}\InprocServer32",
+            None,
+        ) else {
+            return false;
+        };
+        if !Path::new(&aud_dll).exists() {
+            return false;
+        }
+
+        let vid_cat_subkey = to_wide(
             r"SOFTWARE\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\{B842F6E1-9D31-4E5C-A7F0-19C8E3405001}",
         );
         let mut h_cat = 0isize;
-        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, cat_subkey.as_ptr(), 0, KEY_READ, &mut h_cat) != 0 {
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            vid_cat_subkey.as_ptr(),
+            0,
+            KEY_READ,
+            &mut h_cat,
+        ) != 0
+        {
             return false;
         }
         RegCloseKey(h_cat);
-        true
+
+        match read_hklm_reg_sz(
+            r"SOFTWARE\Classes\CLSID\{33D9A762-90C8-11d0-BD43-00A0C911CE86}\Instance\{B842F6E1-9D31-4E5C-A7F0-19C8E3405002}",
+            Some("FriendlyName"),
+        ) {
+            Some(name) if name == "LANStream Capture Card" => true,
+            _ => false,
+        }
     }
 }
 

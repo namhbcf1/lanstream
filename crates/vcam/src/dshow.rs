@@ -46,7 +46,8 @@ pub const CLSID_LANSTREAM_AUDIO: GUID = GUID {
 pub const CLSID_LANSTREAM_VIDEO_STR: &str = "{B842F6E1-9D31-4E5C-A7F0-19C8E3405001}";
 pub const CLSID_LANSTREAM_AUDIO_STR: &str = "{B842F6E1-9D31-4E5C-A7F0-19C8E3405002}";
 pub const VIDEO_FRIENDLY_NAME: &str = "LANStream Capture Card";
-pub const AUDIO_FRIENDLY_NAME: &str = "LANStream Audio (Capture Card)";
+pub const AUDIO_FRIENDLY_NAME: &str = "LANStream Capture Card";
+pub const LEGACY_AUDIO_FRIENDLY_NAME: &str = "LANStream Audio (Capture Card)";
 
 pub const CLSID_VIDEO_INPUT_CATEGORY: GUID = GUID {
     data1: 0x860B_B310,
@@ -169,6 +170,12 @@ pub const IID_IFILTER_MAPPER2: GUID = GUID {
     data3: 0x11D1,
     data4: [0xAB, 0xE1, 0x00, 0xA0, 0xC9, 0x05, 0xF3, 0x75],
 };
+pub const IID_IAM_VIDEO_PROC_AMP: GUID = GUID {
+    data1: 0xC6E1_3360,
+    data2: 0x30AC,
+    data3: 0x11D0,
+    data4: [0xA1, 0x8C, 0x00, 0xA0, 0xC9, 0x11, 0x89, 0x56],
+};
 
 pub const AMPROPSETID_PIN: GUID = GUID {
     data1: 0x9B00_F101,
@@ -214,6 +221,12 @@ pub const MEDIASUBTYPE_RGB32: GUID = GUID {
     data3: 0x11CE,
     data4: [0x9F, 0x53, 0x00, 0x20, 0xAF, 0x0B, 0xA7, 0x70],
 };
+pub const MEDIASUBTYPE_MJPG: GUID = GUID {
+    data1: 0x4750_4A4D, // "MJPG"
+    data2: 0x0000,
+    data3: 0x0010,
+    data4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
+};
 pub const MEDIASUBTYPE_PCM: GUID = GUID {
     data1: 0x0000_0001,
     data2: 0x0000,
@@ -248,6 +261,7 @@ pub const GUID_NULL: GUID = GUID {
 
 pub const FOURCC_NV12: u32 = 0x3231_564E;
 pub const FOURCC_YUY2: u32 = 0x3259_5559;
+pub const FOURCC_MJPG: u32 = 0x4750_4A4D;
 pub const BI_RGB: u32 = 0;
 pub const WAVE_FORMAT_PCM: u16 = 1;
 
@@ -549,6 +563,24 @@ pub struct IAMBufferNegotiationVtbl {
 }
 
 #[repr(C)]
+pub struct IAMVideoProcAmpVtbl {
+    pub QueryInterface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32,
+    pub AddRef: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub Release: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub GetRange: unsafe extern "system" fn(
+        *mut c_void,
+        i32,
+        *mut i32,
+        *mut i32,
+        *mut i32,
+        *mut i32,
+        *mut i32,
+    ) -> i32,
+    pub Set: unsafe extern "system" fn(*mut c_void, i32, i32, i32) -> i32,
+    pub Get: unsafe extern "system" fn(*mut c_void, i32, *mut i32, *mut i32) -> i32,
+}
+
+#[repr(C)]
 pub struct IEnumPinsVtbl {
     pub QueryInterface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32,
     pub AddRef: unsafe extern "system" fn(*mut c_void) -> u32,
@@ -695,6 +727,8 @@ pub unsafe fn create_video_media_type(
         (12u16, FOURCC_NV12, (w * abs_h * 3) / 2)
     } else if subtype == MEDIASUBTYPE_YUY2 {
         (16u16, FOURCC_YUY2, w * abs_h * 2)
+    } else if subtype == MEDIASUBTYPE_MJPG {
+        (24u16, FOURCC_MJPG, w * abs_h * 2)
     } else {
         (32u16, BI_RGB, w * abs_h * 4)
     };

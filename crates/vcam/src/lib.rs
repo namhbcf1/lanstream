@@ -61,15 +61,18 @@ mod tests {
     use super::*;
     use dshow::{
         com_release, delete_media_type, AM_MEDIA_TYPE, CLSID_LANSTREAM_AUDIO,
-        CLSID_LANSTREAM_VIDEO, IBaseFilterVtbl, IClassFactoryVtbl, IID_IBASE_FILTER,
-        IID_ICLASS_FACTORY, IID_IAM_FILTER_MISC_FLAGS, IID_IAM_STREAM_CONFIG,
-        IID_IKS_PROPERTY_SET, IID_IPIN, IKsPropertySetVtbl, IPinVtbl, PIN_CATEGORY_CAPTURE,
-        AMPROPSETID_PIN,
+        CLSID_LANSTREAM_VIDEO, IAMVideoProcAmpVtbl, IBaseFilterVtbl, IClassFactoryVtbl,
+        IID_IBASE_FILTER, IID_ICLASS_FACTORY, IID_IAM_FILTER_MISC_FLAGS, IID_IAM_STREAM_CONFIG,
+        IID_IAM_VIDEO_PROC_AMP, IID_IKS_PROPERTY_SET, IID_IPIN, IKsPropertySetVtbl, IPinVtbl,
+        PIN_CATEGORY_CAPTURE, AMPROPSETID_PIN, AUDIO_FRIENDLY_NAME, VIDEO_FRIENDLY_NAME,
     };
     use std::ptr::null_mut;
 
     #[test]
     fn com_class_factory_creates_video_and_audio_filters_and_enumerates_pins() {
+        assert_eq!(VIDEO_FRIENDLY_NAME, AUDIO_FRIENDLY_NAME);
+        assert_eq!(VIDEO_FRIENDLY_NAME, "LANStream Capture Card");
+
         for clsid in [CLSID_LANSTREAM_VIDEO, CLSID_LANSTREAM_AUDIO] {
             let mut cf_ptr: *mut c_void = null_mut();
             let hr = DllGetClassObject(&clsid, &IID_ICLASS_FACTORY, &mut cf_ptr);
@@ -87,6 +90,25 @@ mod tests {
             let mut misc_ptr: *mut c_void = null_mut();
             assert_eq!(unsafe { (bf_vt.QueryInterface)(bf_ptr, &IID_IAM_FILTER_MISC_FLAGS, &mut misc_ptr) }, S_OK);
             unsafe { com_release(misc_ptr) };
+
+            if clsid == CLSID_LANSTREAM_VIDEO {
+                let mut proc_ptr: *mut c_void = null_mut();
+                assert_eq!(
+                    unsafe { (bf_vt.QueryInterface)(bf_ptr, &IID_IAM_VIDEO_PROC_AMP, &mut proc_ptr) },
+                    S_OK
+                );
+                let proc_vt = unsafe { &**(proc_ptr as *const *const IAMVideoProcAmpVtbl) };
+                let (mut mn, mut mx, mut st, mut df, mut cf) = (0, 0, 0, 0, 0);
+                assert_eq!(
+                    unsafe { (proc_vt.GetRange)(proc_ptr, 10, &mut mn, &mut mx, &mut st, &mut df, &mut cf) },
+                    S_OK
+                );
+                assert_eq!(unsafe { (proc_vt.Set)(proc_ptr, 10, 1, 2) }, S_OK);
+                let (mut gv, mut gfl) = (0, 0);
+                assert_eq!(unsafe { (proc_vt.Get)(proc_ptr, 10, &mut gv, &mut gfl) }, S_OK);
+                assert_eq!((gv, gfl), (1, 2));
+                unsafe { com_release(proc_ptr) };
+            }
 
             let mut enum_ptr: *mut c_void = null_mut();
             assert_eq!(unsafe { (bf_vt.EnumPins)(bf_ptr, &mut enum_ptr) }, S_OK);

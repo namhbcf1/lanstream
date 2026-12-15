@@ -1,10 +1,14 @@
-use crate::dshow::{GUID, MEDIASUBTYPE_NV12, MEDIASUBTYPE_RGB32, MEDIASUBTYPE_YUY2};
+use crate::dshow::{
+    GUID, MEDIASUBTYPE_MJPG, MEDIASUBTYPE_NV12, MEDIASUBTYPE_RGB32, MEDIASUBTYPE_YUY2,
+};
+use std::io::Cursor;
 use std::ptr::copy_nonoverlapping;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
     Nv12,
     Yuy2,
+    Mjpg,
     Rgb32,
 }
 
@@ -14,6 +18,8 @@ impl PixelFormat {
             Some(Self::Nv12)
         } else if *st == MEDIASUBTYPE_YUY2 {
             Some(Self::Yuy2)
+        } else if *st == MEDIASUBTYPE_MJPG {
+            Some(Self::Mjpg)
         } else if *st == MEDIASUBTYPE_RGB32 {
             Some(Self::Rgb32)
         } else {
@@ -25,6 +31,7 @@ impl PixelFormat {
         match self {
             Self::Nv12 => MEDIASUBTYPE_NV12,
             Self::Yuy2 => MEDIASUBTYPE_YUY2,
+            Self::Mjpg => MEDIASUBTYPE_MJPG,
             Self::Rgb32 => MEDIASUBTYPE_RGB32,
         }
     }
@@ -34,7 +41,7 @@ impl PixelFormat {
         let hu = h as usize;
         match self {
             Self::Nv12 => (wu * hu * 3) / 2,
-            Self::Yuy2 => wu * hu * 2,
+            Self::Yuy2 | Self::Mjpg => wu * hu * 2,
             Self::Rgb32 => wu * hu * 4,
         }
     }
@@ -55,7 +62,7 @@ impl VideoOutFormat {
             width: 1920,
             height: 1080,
             fps: 60,
-            pix: PixelFormat::Nv12,
+            pix: PixelFormat::Yuy2,
             bottom_up_rgb: true,
         }
     }
@@ -70,13 +77,15 @@ impl VideoOutFormat {
 }
 
 /// Converts/resizes planar `NV12` (`src_w x src_h`) into the negotiated DirectShow format.
+/// Returns actual byte count written to `dst` (`<= dst.len()`).
 pub fn write_nv12_into_output(
     src_nv12: &[u8],
     src_w: u32,
     src_h: u32,
     fmt: &VideoOutFormat,
     dst: &mut [u8],
-) {
+    ycbcr_scratch: &mut Vec<u8>,
+) -> usize {
     let sw = src_w as usize;
     let sh = src_h as usize;
     let dw = fmt.width as usize;
@@ -84,7 +93,7 @@ pub fn write_nv12_into_output(
     let src_needed = (sw * sh * 3) / 2;
     let dst_needed = fmt.byte_len();
     if src_nv12.len() < src_needed || dst.len() < dst_needed || sw < 2 || sh < 2 || dw < 2 || dh < 2 {
-        return;
+        return 0;
     }
 
     let src_y = &src_nv12[..sw * sh];
@@ -96,7 +105,7 @@ pub fn write_nv12_into_output(
                 unsafe {
                     copy_nonoverlapping(src_nv12.as_ptr(), dst.as_mut_ptr(), dst_needed);
                 }
-                return;
+                return dst_needed;
             }
             let (dst_y, dst_uv) = dst[..dst_needed].split_at_mut(dw * dh);
             for dy in 0..dh {
@@ -122,6 +131,7 @@ pub fn write_nv12_into_output(
                     drow[dx_pair * 2 + 1] = srow[sx_pair + 1];
                 }
             }
+            dst_needed
         }
         PixelFormat::Yuy2 => {
             let dw2 = dw / 2;
@@ -142,6 +152,43 @@ pub fn write_nv12_into_output(
                     drow[out_off + 2] = src_y[sy_row + sx1];
                     drow[out_off + 3] = src_uv[uv_idx + 1];
                 }
+            }
+            dst_needed
+        }
+        PixelFormat::Mjpg => {
+            let ycbcr_len = dw * dh * 3;
+            if ycbcr_scratch.len() != ycbcr_len {
+                ycbcr_scratch.resize(ycbcr_len, 0);
+            }
+            for dy in 0..dh {
+                let sy = (dy * sh) / dh;
+                let suv_y = (sy / 2) * sw;
+                let sy_row = sy * sw;
+                let drow = &mut ycbcr_scratch[dy * dw * 3..(dy + 1) * dw * 3];
+                for dx in 0..dw {
+                    let sx = (dx * sw) / dw;
+                    let uv_idx = suv_y + (sx & !1);
+                    let o = dx * 3;
+                    drow[o] = src_y[sy_row + sx];
+                    drow[o + 1] = src_uv[uv_idx];
+                    drow[o + 2] = src_uv[uv_idx + 1];
+                }
+            }
+            let mut cursor = Cursor::new(&mut dst[..]);
+            let mut encoder = jpeg_encoder::Encoder::new(&mut cursor, 88);
+            encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_2_0);
+            if encoder
+                .encode(
+                    &ycbcr_scratch[..ycbcr_len],
+                    dw as u16,
+                    dh as u16,
+                    jpeg_encoder::ColorType::Ycbcr,
+                )
+                .is_ok()
+            {
+                cursor.position() as usize
+            } else {
+                0
             }
         }
         PixelFormat::Rgb32 => {
@@ -171,6 +218,7 @@ pub fn write_nv12_into_output(
                     drow[o + 3] = 255;
                 }
             }
+            dst_needed
         }
     }
 }
@@ -262,9 +310,26 @@ mod tests {
             pix: PixelFormat::Yuy2,
             bottom_up_rgb: false,
         };
+        let mut scratch = Vec::new();
         let mut out_yuy2 = vec![0u8; fmt_yuy2.byte_len()];
-        write_nv12_into_output(&nv12, 2, 2, &fmt_yuy2, &mut out_yuy2);
+        let w_yuy2 = write_nv12_into_output(&nv12, 2, 2, &fmt_yuy2, &mut out_yuy2, &mut scratch);
+        assert_eq!(w_yuy2, out_yuy2.len());
         assert_eq!(out_yuy2, vec![16, 128, 16, 128, 16, 128, 16, 128]);
+
+        // Test MJPG encoding produces valid JPEG SOI (FF D8) .. EOI (FF D9) markers!
+        let fmt_mjpg = VideoOutFormat {
+            width: 64,
+            height: 64,
+            fps: 60,
+            pix: PixelFormat::Mjpg,
+            bottom_up_rgb: false,
+        };
+        let nv12_64x64 = vec![128u8; (64 * 64 * 3) / 2];
+        let mut out_mjpg = vec![0u8; fmt_mjpg.byte_len()];
+        let w_mjpg = write_nv12_into_output(&nv12_64x64, 64, 64, &fmt_mjpg, &mut out_mjpg, &mut scratch);
+        assert!(w_mjpg > 20 && w_mjpg <= out_mjpg.len());
+        assert_eq!(&out_mjpg[0..2], &[0xFF, 0xD8]);
+        assert_eq!(&out_mjpg[w_mjpg - 2..w_mjpg], &[0xFF, 0xD9]);
 
         // White bottom row, black top row in 2x2 NV12 -> check bottom-up RGB32 flips rows!
         let split_nv12 = vec![
@@ -280,7 +345,8 @@ mod tests {
             bottom_up_rgb: true,
         };
         let mut out_rgb = vec![0u8; fmt_bu.byte_len()];
-        write_nv12_into_output(&split_nv12, 2, 2, &fmt_bu, &mut out_rgb);
+        let w_rgb = write_nv12_into_output(&split_nv12, 2, 2, &fmt_bu, &mut out_rgb, &mut scratch);
+        assert_eq!(w_rgb, out_rgb.len());
         // Bottom-up: buffer row 0 is image bottom row (white ~ 255)
         assert!(out_rgb[0] >= 250 && out_rgb[1] >= 250 && out_rgb[2] >= 250 && out_rgb[3] == 255);
         // Buffer row 1 is image top row (black ~ 0)

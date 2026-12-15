@@ -2,6 +2,7 @@
 
 mod discovery;
 mod engine;
+mod telemetry;
 mod theme;
 mod transport;
 mod updater;
@@ -168,10 +169,13 @@ enum UiEvent {
     },
     UpdateReadyToApply(PathBuf),
     UpdateFailed(String),
+    TelemetryFlushed(Result<usize, String>),
+    HostIssueUpdated(Option<String>),
 }
 
 struct CliArgs {
     smoke_test: bool,
+    send_diag_test: bool,
     status_file: Option<PathBuf>,
     screenshot_dir: Option<PathBuf>,
     mode_override: Option<TabMode>,
@@ -180,6 +184,7 @@ struct CliArgs {
 fn parse_cli() -> CliArgs {
     let mut args = CliArgs {
         smoke_test: false,
+        send_diag_test: false,
         status_file: None,
         screenshot_dir: None,
         mode_override: None,
@@ -188,6 +193,8 @@ fn parse_cli() -> CliArgs {
     while let Some(arg) = it.next() {
         if arg == "--smoke-test" {
             args.smoke_test = true;
+        } else if arg == "--send-diag-test" {
+            args.send_diag_test = true;
         } else if let Some(v) = arg.strip_prefix("--status-file=") {
             args.status_file = Some(PathBuf::from(v));
         } else if let Some(v) = arg.strip_prefix("--screenshot-test=") {
@@ -339,10 +346,37 @@ struct LanStreamApp {
     logs: Vec<String>,
     banner_error: Option<String>,
     update_state: UpdateUiState,
+    telemetry: Option<telemetry::TelemetryClient>,
+    host_issue: Option<String>,
+    telemetry_sending: bool,
+    last_status_push_ms: u64,
     smoke_mode: bool,
     status_file: Option<PathBuf>,
     smoke_frames: u8,
     screenshot: Option<ScreenshotState>,
+}
+
+fn build_snapshot_from(
+    caps: &SystemSnapshot,
+    mode: TabMode,
+    vcam_tel: &lanstream_shm::VideoTelemetry,
+    host_issue: Option<String>,
+) -> telemetry::HostStatusSnapshot {
+    telemetry::HostStatusSnapshot {
+        host: local_computer_name(),
+        role: match mode {
+            TabMode::Sender => "sender".to_owned(),
+            TabMode::Receiver => "receiver".to_owned(),
+        },
+        app_version: updater::APP_VERSION.to_owned(),
+        vcam_registered: caps.vcam_ready,
+        shm_active: vcam_tel.active,
+        shm_fps: if vcam_tel.active { vcam_tel.fps } else { 0 },
+        shm_width: if vcam_tel.active { vcam_tel.width } else { 0 },
+        shm_height: if vcam_tel.active { vcam_tel.height } else { 0 },
+        gpu: caps.hw.primary_gpu.clone(),
+        host_issue,
+    }
 }
 
 impl LanStreamApp {
@@ -379,6 +413,10 @@ impl LanStreamApp {
             logs: Vec::new(),
             banner_error: None,
             update_state: UpdateUiState::Idle,
+            telemetry: None,
+            host_issue: None,
+            telemetry_sending: false,
+            last_status_push_ms: 0,
             smoke_mode: cli.smoke_test,
             status_file: cli.status_file,
             smoke_frames: 0,
@@ -391,6 +429,36 @@ impl LanStreamApp {
         };
 
         if !app.smoke_mode && app.screenshot.is_none() {
+            let init_snap = build_snapshot_from(
+                &app.caps,
+                app.settings.mode,
+                &app.vcam_telemetry,
+                None,
+            );
+            let tx_issue = app.tx.clone();
+            let tc = telemetry::TelemetryClient::start(init_snap, move |issue| {
+                let _ = tx_issue.send(UiEvent::HostIssueUpdated(issue));
+            });
+            tc.record_event(
+                "INFO",
+                "lanstream_app",
+                "AppStarted",
+                &format!(
+                    "LANStream v{} started (GPU={} vcam={} fw={})",
+                    updater::APP_VERSION,
+                    app.caps.hw.primary_gpu,
+                    app.caps.vcam_ready,
+                    app.caps.firewall_ready
+                ),
+                serde_json::json!({
+                    "gpu": app.caps.hw.primary_gpu,
+                    "win_build": app.caps.win_build,
+                    "vcam_ready": app.caps.vcam_ready,
+                    "firewall_ready": app.caps.firewall_ready
+                }),
+            );
+            app.telemetry = Some(tc);
+
             if !app.caps.firewall_ready && app.caps.elevated {
                 app.spawn_install_firewall(true);
             }
@@ -412,11 +480,85 @@ impl LanStreamApp {
         app
     }
 
+    fn build_telemetry_status(&self) -> telemetry::HostStatusSnapshot {
+        build_snapshot_from(
+            &self.caps,
+            self.settings.mode,
+            &self.vcam_telemetry,
+            self.host_issue.clone(),
+        )
+    }
+
+    fn send_manual_diag_snapshot(&mut self) {
+        if self.telemetry_sending {
+            return;
+        }
+        self.telemetry_sending = true;
+        let status = self.build_telemetry_status();
+        let tx = self.tx.clone();
+        let recent_logs: Vec<String> = self.logs.iter().rev().take(25).cloned().collect();
+        let extra = vec![telemetry::PendingDiagEvent {
+            ts_ms: now_epoch_ms(),
+            source: "lanstream_app".to_owned(),
+            host_process: "LANStream.exe".to_owned(),
+            level: "INFO".to_owned(),
+            event: "ManualDiagSnapshot".to_owned(),
+            message: format!(
+                "User clicked Gui Loi (vcam={} shm={}x{}@{})",
+                status.vcam_registered, status.shm_width, status.shm_height, status.shm_fps
+            ),
+            details: serde_json::json!({
+                "recent_logs": recent_logs,
+                "firewall_ready": self.caps.firewall_ready,
+                "receiver_connected": self.receiver_connected,
+                "sender_active": self.sender_session.is_some()
+            }),
+        }];
+
+        if let Some(ref tc) = self.telemetry {
+            tc.update_status(status);
+            tc.flush_now(extra, move |res| {
+                let _ = tx.send(UiEvent::TelemetryFlushed(res));
+            });
+        } else {
+            thread::spawn(move || {
+                let res = telemetry::send_snapshot_sync(status, extra);
+                let _ = tx.send(UiEvent::TelemetryFlushed(res));
+            });
+        }
+    }
+
+    fn record_error_telemetry(&self, event: &str, err: &str) {
+        if let Some(ref tc) = self.telemetry {
+            tc.record_event(
+                "ERROR",
+                "lanstream_app",
+                event,
+                err,
+                serde_json::json!({
+                    "role": match self.settings.mode {
+                        TabMode::Sender => "sender",
+                        TabMode::Receiver => "receiver",
+                    }
+                }),
+            );
+        }
+    }
+
     fn push_log(&mut self, msg: String) {
         let now_s = now_epoch_ms() / 1000;
         let h = (now_s / 3600) % 24;
         let m = (now_s / 60) % 60;
         let s = now_s % 60;
+        if let Some(ref tc) = self.telemetry {
+            let lower = msg.to_lowercase();
+            let lvl = if lower.contains("thất bại") || lower.contains("lỗi") || lower.contains("treo") {
+                "WARN"
+            } else {
+                "INFO"
+            };
+            tc.record_event(lvl, "lanstream_app", "AppLog", &msg, serde_json::json!({}));
+        }
         self.logs.push(format!("[{h:02}:{m:02}:{s:02}] {msg}"));
         if self.logs.len() > 200 {
             self.logs.remove(0);
@@ -783,7 +925,10 @@ impl LanStreamApp {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 UiEvent::Log(m) => self.push_log(m),
-                UiEvent::Error(e) => self.banner_error = Some(e),
+                UiEvent::Error(e) => {
+                    self.record_error_telemetry("UiError", &e);
+                    self.banner_error = Some(e);
+                }
                 UiEvent::CapabilitiesRefreshed(caps) => {
                     self.caps = caps;
                     self.push_log(
@@ -801,6 +946,7 @@ impl LanStreamApp {
                 }
                 UiEvent::FirewallDone { result: Err(e), silent } => {
                     if !silent {
+                        self.record_error_telemetry("FirewallError", &e);
                         self.banner_error = Some(e);
                     }
                 }
@@ -814,6 +960,7 @@ impl LanStreamApp {
                 }
                 UiEvent::VcamRegistered { result: Err(e), silent } => {
                     if !silent {
+                        self.record_error_telemetry("VcamRegError", &e);
                         self.banner_error = Some(e);
                     }
                 }
@@ -824,6 +971,7 @@ impl LanStreamApp {
                 }
                 UiEvent::SenderFailed(e) => {
                     self.sender_busy = false;
+                    self.record_error_telemetry("SenderFailed", &e);
                     self.banner_error = Some(e);
                 }
                 UiEvent::SenderStopped => {
@@ -860,6 +1008,7 @@ impl LanStreamApp {
                     self.receiver_busy = false;
                     self.receiver_connected = false;
                     self.receiver_status_detail = "Sẵn sàng".to_owned();
+                    self.record_error_telemetry("ReceiverFailed", &e);
                     self.banner_error = Some(e);
                 }
                 UiEvent::ReceiverStatus(connected, detail) => {
@@ -924,8 +1073,28 @@ impl LanStreamApp {
                 }
                 UiEvent::UpdateFailed(e) => {
                     self.update_state = UpdateUiState::Idle;
+                    self.record_error_telemetry("UpdateFailed", &e);
                     self.banner_error = Some(e.clone());
                     self.push_log(format!("Cập nhật thất bại: {e}"));
+                }
+                UiEvent::TelemetryFlushed(res) => {
+                    self.telemetry_sending = false;
+                    match res {
+                        Ok(n) => self.push_log(format!(
+                            "Đã gửi {n} bản ghi lỗi lên trang Cloudflare online."
+                        )),
+                        Err(e) => self.push_log(format!(
+                            "Không gửi được log lên Cloudflare: {e}"
+                        )),
+                    }
+                }
+                UiEvent::HostIssueUpdated(issue) => {
+                    if issue.is_some() && issue != self.host_issue {
+                        if let Some(ref msg) = issue {
+                            self.push_log(format!("Cảnh báo host ngoài: {msg}"));
+                        }
+                    }
+                    self.host_issue = issue;
                 }
             }
         }
@@ -1046,6 +1215,30 @@ impl LanStreamApp {
                                 );
 
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let send_label = if self.telemetry_sending {
+                                        "Đang gửi..."
+                                    } else {
+                                        "Gửi Lỗi"
+                                    };
+                                    if compact_button(
+                                        ui,
+                                        send_label,
+                                        false,
+                                        !self.telemetry_sending,
+                                    )
+                                    .on_hover_text("Đẩy toàn bộ log lỗi lên Cloudflare Workers")
+                                    .clicked()
+                                    {
+                                        self.send_manual_diag_snapshot();
+                                    }
+
+                                    if compact_button(ui, "Lỗi Online", false, true)
+                                        .on_hover_text(telemetry::CLOUD_LOGS_URL)
+                                        .clicked()
+                                    {
+                                        telemetry::open_online_logs_browser();
+                                    }
+
                                     if compact_button(ui, "Làm mới", false, true).clicked() {
                                         self.spawn_refresh_caps();
                                     }
@@ -1714,7 +1907,7 @@ impl LanStreamApp {
                 let (sig_txt, sig_led) = if self.vcam_telemetry.active {
                     (
                         format!(
-                            "{}x{} @ {} FPS (NV12)",
+                            "{}x{} @ {} FPS (YUY2 / MJPEG / NV12)",
                             self.vcam_telemetry.width,
                             self.vcam_telemetry.height,
                             self.vcam_telemetry.fps
@@ -1730,12 +1923,25 @@ impl LanStreamApp {
                     ("Thiết bị Hình", "LANStream Capture Card".to_owned(), None),
                     (
                         "Thiết bị Tiếng",
-                        "LANStream Audio (Capture Card)".to_owned(),
+                        "LANStream Capture Card (Tự khớp)".to_owned(),
                         None,
                     ),
                     ("Tín hiệu Capture", sig_txt, Some(sig_led)),
                 ];
                 draw_kv_table(ui, "Mục", "Giá trị", &rows, None);
+
+                if let Some(ref issue) = self.host_issue {
+                    ui.add_space(6.0);
+                    Frame::none()
+                        .fill(WELL)
+                        .stroke(Stroke::new(1.0_f32, RED))
+                        .rounding(Rounding::same(RADIUS_CTRL))
+                        .inner_margin(Margin::symmetric(8.0, 5.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(RichText::new(issue).color(RED_TEXT).size(11.5));
+                        });
+                }
 
                 if !self.caps.vcam_ready {
                     ui.add_space(8.0);
@@ -1754,6 +1960,16 @@ impl eframe::App for LanStreamApp {
         if self.settings.mode == TabMode::Receiver {
             if let Some(ref reader) = self.shm_reader {
                 self.vcam_telemetry = reader.peek_telemetry();
+            }
+        }
+        let now_ms = now_epoch_ms();
+        if now_ms.saturating_sub(self.last_status_push_ms) >= 5000 {
+            self.last_status_push_ms = now_ms;
+            if self.telemetry.is_some() {
+                let st = self.build_telemetry_status();
+                if let Some(ref tc) = self.telemetry {
+                    tc.update_status(st);
+                }
             }
         }
         self.draw_topbar(ctx);
@@ -1880,6 +2096,51 @@ impl eframe::App for LanStreamApp {
 
 fn main() {
     let cli = parse_cli();
+    if cli.send_diag_test {
+        let caps = SystemSnapshot::collect();
+        let vcam_tel = lanstream_shm::peek_default_video_telemetry();
+        let role = if caps.hw.has_nvidia {
+            TabMode::Sender
+        } else {
+            TabMode::Receiver
+        };
+        let status = build_snapshot_from(&caps, role, &vcam_tel, telemetry::detect_external_host_issue());
+        let extra = vec![telemetry::PendingDiagEvent {
+            ts_ms: now_epoch_ms(),
+            source: "lanstream_app".to_owned(),
+            host_process: "LANStream.exe".to_owned(),
+            level: "INFO".to_owned(),
+            event: "DiagTestSnapshot".to_owned(),
+            message: format!(
+                "Diagnostic CLI ingest check (vcam_ready={} gpu={})",
+                caps.vcam_ready, caps.hw.primary_gpu
+            ),
+            details: serde_json::json!({
+                "win_build": caps.win_build,
+                "firewall_ready": caps.firewall_ready,
+                "shm_active": vcam_tel.active
+            }),
+        }];
+        let out_path = cli.status_file.unwrap_or_else(|| {
+            std::env::temp_dir()
+                .join("LANStream")
+                .join("diag_test_result.txt")
+        });
+        if let Some(dir) = out_path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        match telemetry::send_snapshot_sync(status, extra) {
+            Ok(n) => {
+                let _ = std::fs::write(&out_path, format!("LANSTREAM_DIAG_OK sent={n}\n"));
+                std::process::exit(0);
+            }
+            Err(e) => {
+                let _ = std::fs::write(&out_path, format!("LANSTREAM_DIAG_ERR {e}\n"));
+                std::process::exit(1);
+            }
+        }
+    }
+
     let _instance_guard = if cli.smoke_test || cli.screenshot_dir.is_some() {
         None
     } else {

@@ -1,0 +1,21 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "lanstream-logs",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-12-15",
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "lanstream-logs-db",
+      "database_id": "0237a3a3-712e-4181-9648-6ba8549f6497"
+    }
+  ]
+}

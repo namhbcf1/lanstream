@@ -617,6 +617,105 @@ pub fn peek_default_video_telemetry() -> VideoTelemetry {
     }
 }
 
+const DIAG_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+pub fn diag_events_file_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("LANStream").join("diag_events.jsonl")
+}
+
+pub fn diag_events_prev_file_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("LANStream").join("diag_events.prev.jsonl")
+}
+
+pub fn current_host_exe_name() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown.exe".to_string())
+}
+
+pub fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn json_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn append_diag_event(
+    source: &str,
+    level: &str,
+    event: &str,
+    message: &str,
+    details_json: &str,
+) {
+    let path = diag_events_file_path();
+    let prev = diag_events_prev_file_path();
+    append_diag_event_to_paths(&path, &prev, source, level, event, message, details_json);
+}
+
+pub fn append_diag_event_to_paths(
+    path: &std::path::Path,
+    prev_path: &std::path::Path,
+    source: &str,
+    level: &str,
+    event: &str,
+    message: &str,
+    details_json: &str,
+) {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() >= DIAG_MAX_FILE_BYTES {
+            let _ = std::fs::remove_file(prev_path);
+            let _ = std::fs::rename(path, prev_path);
+        }
+    }
+    let trimmed_details = details_json.trim();
+    let normalized_details = if trimmed_details.starts_with('{') && trimmed_details.ends_with('}') {
+        trimmed_details.to_string()
+    } else if trimmed_details.is_empty() {
+        "{}".to_string()
+    } else {
+        format!("{{\"raw\":\"{}\"}}", json_escape_str(trimmed_details))
+    };
+    let line = format!(
+        "{{\"ts_ms\":{},\"pid\":{},\"source\":\"{}\",\"host_process\":\"{}\",\"level\":\"{}\",\"event\":\"{}\",\"message\":\"{}\",\"details\":{}}}\n",
+        unix_now_ms(),
+        std::process::id(),
+        json_escape_str(source),
+        json_escape_str(&current_host_exe_name()),
+        json_escape_str(level),
+        json_escape_str(event),
+        json_escape_str(message),
+        normalized_details
+    );
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -706,5 +805,31 @@ mod tests {
         writer.mark_stopped();
         assert!(!r1.read_s16_stereo(&mut c1, &mut out1));
         assert!(out1.iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn diag_events_write_and_escape_cleanly() {
+        let dir = std::env::temp_dir().join(format!("lanstream_diag_test_{}", std::process::id()));
+        let path = dir.join("diag_events.jsonl");
+        let prev = dir.join("diag_events.prev.jsonl");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        append_diag_event_to_paths(
+            &path,
+            &prev,
+            "lanstream_test",
+            "ERROR",
+            "TestEvt",
+            "Line \"1\"\nLine 2",
+            "{\"hr\":\"0x887A0005\"}",
+        );
+
+        let content = std::fs::read_to_string(&path).expect("jsonl created");
+        assert!(content.contains("\"source\":\"lanstream_test\""));
+        assert!(content.contains("\"level\":\"ERROR\""));
+        assert!(content.contains("\"event\":\"TestEvt\""));
+        assert!(content.contains("Line \\\"1\\\"\\nLine 2"));
+        assert!(content.contains("\"details\":{\"hr\":\"0x887A0005\"}"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "lanstream_shm"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Shared-memory NV12 video and PCM audio IPC for LANStream Wireless Capture Card"
 

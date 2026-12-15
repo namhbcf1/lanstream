@@ -4,7 +4,7 @@ use crate::convert::{
     build_standby_nv12_640x360, write_nv12_into_output, PixelFormat, VideoOutFormat,
 };
 use crate::dshow::*;
-use lanstream_shm::{ShmAudioReader, ShmVideoReader, AUDIO_SAMPLE_RATE};
+use lanstream_shm::{append_diag_event, ShmAudioReader, ShmVideoReader, AUDIO_SAMPLE_RATE};
 use std::ffi::c_void;
 use std::mem::{offset_of, size_of, zeroed};
 use std::ptr::{copy_nonoverlapping, null, null_mut};
@@ -100,17 +100,20 @@ struct VideoPreset {
     pix: PixelFormat,
 }
 
-const VIDEO_CAP_COUNT: usize = 15;
+const VIDEO_CAP_COUNT: usize = 12;
 
 fn get_video_preset(index: usize) -> Option<VideoPreset> {
-    const RES_FPS: [(u32, u32, u32); 5] = [
+    const RES_FPS: [(u32, u32, u32); 3] = [
         (1920, 1080, 60),
-        (1920, 1080, 120),
         (2560, 1440, 60),
-        (1280, 720, 60),
         (1920, 1080, 30),
     ];
-    const PIXS: [PixelFormat; 3] = [PixelFormat::Nv12, PixelFormat::Yuy2, PixelFormat::Rgb32];
+    const PIXS: [PixelFormat; 4] = [
+        PixelFormat::Yuy2,
+        PixelFormat::Mjpg,
+        PixelFormat::Nv12,
+        PixelFormat::Rgb32,
+    ];
     let r_idx = index / PIXS.len();
     let p_idx = index % PIXS.len();
     RES_FPS.get(r_idx).map(|&(w, h, fps)| VideoPreset {
@@ -120,6 +123,36 @@ fn get_video_preset(index: usize) -> Option<VideoPreset> {
         pix: PIXS[p_idx],
     })
 }
+
+fn pixel_format_tag(pix: PixelFormat) -> &'static str {
+    match pix {
+        PixelFormat::Yuy2 => "YUY2",
+        PixelFormat::Mjpg => "MJPG",
+        PixelFormat::Nv12 => "NV12",
+        PixelFormat::Rgb32 => "RGB32",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AudioOutFormat {
+    sample_rate: u32,
+    channels: u16,
+}
+
+impl AudioOutFormat {
+    fn default_fmt() -> Self {
+        Self {
+            sample_rate: AUDIO_SAMPLE_RATE,
+            channels: 2,
+        }
+    }
+
+    fn byte_align(&self) -> usize {
+        (self.channels as usize) * 2
+    }
+}
+
+const AUDIO_CAP_PRESETS: [(u32, u16); 4] = [(44_100, 2), (48_000, 2), (44_100, 1), (48_000, 1)];
 
 fn copy_wide_fixed(s: &str, dst: &mut [u16]) {
     dst.fill(0);
@@ -175,7 +208,7 @@ fn parse_video_media_type(pmt: &AM_MEDIA_TYPE) -> Result<VideoOutFormat, i32> {
     })
 }
 
-fn validate_audio_media_type(pmt: &AM_MEDIA_TYPE) -> Result<(), i32> {
+fn validate_audio_media_type(pmt: &AM_MEDIA_TYPE) -> Result<AudioOutFormat, i32> {
     if pmt.majortype != MEDIATYPE_AUDIO
         || pmt.subtype != MEDIASUBTYPE_PCM
         || pmt.formattype != FORMAT_WAVE_FORMAT_EX
@@ -186,13 +219,16 @@ fn validate_audio_media_type(pmt: &AM_MEDIA_TYPE) -> Result<(), i32> {
     }
     let wfx = unsafe { std::ptr::read_unaligned(pmt.pbFormat as *const WAVEFORMATEX) };
     if wfx.wFormatTag != WAVE_FORMAT_PCM
-        || wfx.nSamplesPerSec != AUDIO_SAMPLE_RATE
-        || wfx.nChannels != 2
         || wfx.wBitsPerSample != 16
+        || (wfx.nChannels != 1 && wfx.nChannels != 2)
+        || (wfx.nSamplesPerSec != 44_100 && wfx.nSamplesPerSec != AUDIO_SAMPLE_RATE)
     {
         return Err(VFW_E_INVALIDMEDIATYPE);
     }
-    Ok(())
+    Ok(AudioOutFormat {
+        sample_rate: wfx.nSamplesPerSec,
+        channels: wfx.nChannels,
+    })
 }
 
 struct StreamConn {
@@ -201,6 +237,7 @@ struct StreamConn {
     allocator: *mut c_void,
     mt: AM_MEDIA_TYPE,
     video_fmt: VideoOutFormat,
+    audio_fmt: AudioOutFormat,
     audio_chunk_frames: usize,
 }
 
@@ -221,16 +258,25 @@ pub struct CapturePin {
     pub filter: *mut CaptureFilter,
     is_audio: bool,
     current_video_fmt: Mutex<VideoOutFormat>,
+    current_audio_fmt: Mutex<AudioOutFormat>,
     custom_video_fmt_set: AtomicBool,
     suggested_audio_props: Mutex<ALLOCATOR_PROPERTIES>,
     conn: Mutex<Option<StreamConn>>,
     worker: Mutex<Option<WorkerHandle>>,
 }
 
+fn default_proc_amp_vals() -> [(i32, i32); 14] {
+    let mut vals = [(128i32, 2i32); 14];
+    vals[6] = (1, 2); // ColorEnable = On
+    vals[10] = (2, 2); // PowerLineFrequency = 60Hz
+    vals
+}
+
 #[repr(C)]
 pub struct CaptureFilter {
     pub base_filter_vtbl: *const IBaseFilterVtbl,
     pub misc_flags_vtbl: *const IAMFilterMiscFlagsVtbl,
+    pub vid_proc_vtbl: *const IAMVideoProcAmpVtbl,
     pub ref_count: AtomicU32,
     is_audio: bool,
     clsid: GUID,
@@ -239,6 +285,7 @@ pub struct CaptureFilter {
     clock: Mutex<*mut c_void>,
     graph: Mutex<*mut c_void>,
     filter_name: Mutex<String>,
+    proc_amp_vals: Mutex<[(i32, i32); 14]>,
     pin: *mut CapturePin,
 }
 
@@ -258,6 +305,7 @@ impl CaptureFilter {
         let filter = Box::into_raw(Box::new(Self {
             base_filter_vtbl: &BASE_FILTER_VTBL,
             misc_flags_vtbl: &MISC_FLAGS_VTBL,
+            vid_proc_vtbl: &IAM_VIDEO_PROC_AMP_VTBL,
             ref_count: AtomicU32::new(1),
             is_audio,
             clsid,
@@ -270,6 +318,7 @@ impl CaptureFilter {
             } else {
                 VIDEO_FRIENDLY_NAME.to_owned()
             }),
+            proc_amp_vals: Mutex::new(default_proc_amp_vals()),
             pin: null_mut(),
         }));
 
@@ -282,6 +331,7 @@ impl CaptureFilter {
             filter,
             is_audio,
             current_video_fmt: Mutex::new(VideoOutFormat::default_1080p60()),
+            current_audio_fmt: Mutex::new(AudioOutFormat::default_fmt()),
             custom_video_fmt_set: AtomicBool::new(false),
             suggested_audio_props: Mutex::new(ALLOCATOR_PROPERTIES {
                 cBuffers: 12,
@@ -404,6 +454,7 @@ impl CapturePin {
 
         let is_audio = self.is_audio;
         let vfmt = conn.video_fmt;
+        let afmt = conn.audio_fmt;
         let chunk_frames = conn.audio_chunk_frames;
         let stop_flag = std::sync::Arc::new(AtomicBool::new(false));
         let th_stop = std::sync::Arc::clone(&stop_flag);
@@ -414,7 +465,7 @@ impl CapturePin {
             let alloc_ptr = alloc_addr as *mut c_void;
             let mem_in_ptr = mem_in_addr as *mut c_void;
             if is_audio {
-                run_audio_push_loop(th_stop, alloc_ptr, mem_in_ptr, chunk_frames);
+                run_audio_push_loop(th_stop, alloc_ptr, mem_in_ptr, afmt, chunk_frames);
             } else {
                 run_video_push_loop(th_stop, alloc_ptr, mem_in_ptr, vfmt);
             }
@@ -557,6 +608,60 @@ fn pace_until_qpc(target_qpc: i64, freq: i64, stop_flag: &AtomicBool) -> bool {
     }
 }
 
+fn resample_48k_stereo_chunk(
+    in_buf_with_hist: &[i16],
+    in_frames_new: usize,
+    out_buf: &mut [i16],
+    out_frames: usize,
+    afmt: AudioOutFormat,
+    phase_num: &mut u64,
+    prev_frame: &mut [i16; 2],
+) {
+    let out_rate = afmt.sample_rate as u64;
+    let out_ch = afmt.channels as usize;
+    let in_rate = AUDIO_SAMPLE_RATE as u64;
+
+    if out_rate == in_rate && out_ch == 2 {
+        let copy_samples = (out_frames * 2).min(in_buf_with_hist.len().saturating_sub(2));
+        out_buf[..copy_samples].copy_from_slice(&in_buf_with_hist[2..2 + copy_samples]);
+        if in_frames_new > 0 {
+            let last_off = in_frames_new * 2;
+            *prev_frame = [in_buf_with_hist[last_off], in_buf_with_hist[last_off + 1]];
+        }
+        return;
+    }
+
+    let max_idx = in_frames_new;
+    for k in 0..out_frames {
+        let pos = *phase_num + (k as u64) * in_rate;
+        let idx = ((pos / out_rate) as usize).min(max_idx);
+        let idx_next = (idx + 1).min(max_idx);
+        let frac = (pos % out_rate) as i64;
+        let inv = (out_rate as i64) - frac;
+
+        let l0 = in_buf_with_hist[idx * 2] as i64;
+        let r0 = in_buf_with_hist[idx * 2 + 1] as i64;
+        let l1 = in_buf_with_hist[idx_next * 2] as i64;
+        let r1 = in_buf_with_hist[idx_next * 2 + 1] as i64;
+
+        let l = ((l0 * inv + l1 * frac) / (out_rate as i64)) as i16;
+        let r = ((r0 * inv + r1 * frac) / (out_rate as i64)) as i16;
+        if out_ch == 1 {
+            out_buf[k] = (((l as i32) + (r as i32)) >> 1) as i16;
+        } else {
+            out_buf[k * 2] = l;
+            out_buf[k * 2 + 1] = r;
+        }
+    }
+
+    let end_pos = *phase_num + (out_frames as u64) * in_rate;
+    *phase_num = end_pos % out_rate;
+    let last_off = in_frames_new * 2;
+    if last_off + 1 < in_buf_with_hist.len() {
+        *prev_frame = [in_buf_with_hist[last_off], in_buf_with_hist[last_off + 1]];
+    }
+}
+
 unsafe fn run_video_push_loop(
     stop_flag: std::sync::Arc<AtomicBool>,
     alloc: *mut c_void,
@@ -566,11 +671,14 @@ unsafe fn run_video_push_loop(
     let shm = ShmVideoReader::open_default().ok();
     let standby_nv12 = build_standby_nv12_640x360();
     let mut scratch_nv12 = Vec::new();
+    let mut ycbcr_scratch = Vec::new();
     let frame_bytes = fmt.byte_len();
     let interval_100ns = fmt.interval_100ns();
     let freq = qpc_freq();
     let start_qpc = qpc_now();
     let mut frame_idx: i64 = 0;
+    let mut logged_first = false;
+    let mut logged_push_err = false;
 
     while !stop_flag.load(Ordering::Acquire) {
         let due_qpc = start_qpc + ((frame_idx * interval_100ns * freq) / 10_000_000);
@@ -588,17 +696,48 @@ unsafe fn run_video_push_loop(
         let cap = sample_get_size(sample).max(0) as usize;
         if sample_get_pointer(sample, &mut ptr) >= 0 && !ptr.is_null() && cap >= frame_bytes {
             let dst = std::slice::from_raw_parts_mut(ptr, frame_bytes);
-            if let Some((sw, sh, _seq)) = shm.as_ref().and_then(|r| r.read_latest_nv12(&mut scratch_nv12)) {
-                write_nv12_into_output(&scratch_nv12, sw, sh, &fmt, dst);
+            let live_frame = shm.as_ref().and_then(|r| r.read_latest_nv12(&mut scratch_nv12));
+            let is_live = live_frame.is_some();
+            let actual_len = if let Some((sw, sh, _seq)) = live_frame {
+                write_nv12_into_output(&scratch_nv12, sw, sh, &fmt, dst, &mut ycbcr_scratch)
             } else {
-                write_nv12_into_output(&standby_nv12, 640, 360, &fmt, dst);
+                write_nv12_into_output(&standby_nv12, 640, 360, &fmt, dst, &mut ycbcr_scratch)
+            };
+            if actual_len > 0 {
+                sample_set_actual_data_length(sample, actual_len as i32);
+                sample_set_sync_point(sample, 1);
+                let rt_start = frame_idx * interval_100ns;
+                let rt_end = rt_start + interval_100ns;
+                sample_set_time(sample, &rt_start, &rt_end);
+                let rx_hr = mem_input_receive(mem_in, sample);
+                if !logged_first {
+                    logged_first = true;
+                    let tag = pixel_format_tag(fmt.pix);
+                    append_diag_event(
+                        "lanstream_vcam64",
+                        "INFO",
+                        "VCamFirstFrame",
+                        &format!(
+                            "Video first frame delivered ({}x{}@{} {tag} live={is_live} bytes={actual_len})",
+                            fmt.width, fmt.height, fmt.fps
+                        ),
+                        &format!(
+                            "{{\"audio\":false,\"width\":{},\"height\":{},\"fps\":{},\"pix\":\"{tag}\",\"live\":{is_live},\"bytes\":{actual_len}}}",
+                            fmt.width, fmt.height, fmt.fps
+                        ),
+                    );
+                }
+                if rx_hr < 0 && !logged_push_err {
+                    logged_push_err = true;
+                    append_diag_event(
+                        "lanstream_vcam64",
+                        "ERROR",
+                        "VCamPushError",
+                        &format!("Video Receive returned hr=0x{:08X}", rx_hr as u32),
+                        &format!("{{\"audio\":false,\"hr\":\"0x{:08X}\"}}", rx_hr as u32),
+                    );
+                }
             }
-            sample_set_actual_data_length(sample, frame_bytes as i32);
-            sample_set_sync_point(sample, 1);
-            let rt_start = frame_idx * interval_100ns;
-            let rt_end = rt_start + interval_100ns;
-            sample_set_time(sample, &rt_start, &rt_end);
-            let _ = mem_input_receive(mem_in, sample);
         }
 
         com_release(sample);
@@ -610,16 +749,22 @@ unsafe fn run_audio_push_loop(
     stop_flag: std::sync::Arc<AtomicBool>,
     alloc: *mut c_void,
     mem_in: *mut c_void,
+    afmt: AudioOutFormat,
     chunk_frames: usize,
 ) {
     let shm = ShmAudioReader::open_default().ok();
     let mut cursor = 0u64;
-    let mut pcm_i16 = vec![0i16; chunk_frames * 2];
-    let byte_len = chunk_frames * 4;
-    let interval_100ns = (chunk_frames as i64 * 10_000_000) / (AUDIO_SAMPLE_RATE as i64);
+    let mut phase_num = 0u64;
+    let mut prev_frame = [0i16; 2];
+    let mut in_buf_with_hist = Vec::<i16>::new();
+    let mut out_pcm_i16 = vec![0i16; chunk_frames * (afmt.channels as usize)];
+    let byte_len = chunk_frames * afmt.byte_align();
+    let interval_100ns = (chunk_frames as i64 * 10_000_000) / (afmt.sample_rate as i64);
     let freq = qpc_freq();
     let start_qpc = qpc_now();
     let mut chunk_idx: i64 = 0;
+    let mut logged_first = false;
+    let mut logged_push_err = false;
 
     while !stop_flag.load(Ordering::Acquire) {
         let due_qpc = start_qpc + ((chunk_idx * interval_100ns * freq) / 10_000_000);
@@ -633,22 +778,66 @@ unsafe fn run_audio_push_loop(
             break;
         }
 
-        if let Some(ref r) = shm {
-            r.read_s16_stereo(&mut cursor, &mut pcm_i16);
-        } else {
-            pcm_i16.fill(0);
+        let in_frames_new = ((phase_num + (chunk_frames as u64) * (AUDIO_SAMPLE_RATE as u64))
+            / (afmt.sample_rate as u64)) as usize;
+        let needed_hist_len = (in_frames_new + 1) * 2;
+        if in_buf_with_hist.len() < needed_hist_len {
+            in_buf_with_hist.resize(needed_hist_len, 0);
         }
+        in_buf_with_hist[0] = prev_frame[0];
+        in_buf_with_hist[1] = prev_frame[1];
+        let is_live = if let Some(ref r) = shm {
+            r.read_s16_stereo(&mut cursor, &mut in_buf_with_hist[2..2 + in_frames_new * 2])
+        } else {
+            in_buf_with_hist[2..2 + in_frames_new * 2].fill(0);
+            false
+        };
+        resample_48k_stereo_chunk(
+            &in_buf_with_hist[..needed_hist_len],
+            in_frames_new,
+            &mut out_pcm_i16,
+            chunk_frames,
+            afmt,
+            &mut phase_num,
+            &mut prev_frame,
+        );
 
         let mut ptr: *mut u8 = null_mut();
         let cap = sample_get_size(sample).max(0) as usize;
         if sample_get_pointer(sample, &mut ptr) >= 0 && !ptr.is_null() && cap >= byte_len {
-            copy_nonoverlapping(pcm_i16.as_ptr() as *const u8, ptr, byte_len);
+            copy_nonoverlapping(out_pcm_i16.as_ptr() as *const u8, ptr, byte_len);
             sample_set_actual_data_length(sample, byte_len as i32);
             sample_set_sync_point(sample, 1);
             let rt_start = chunk_idx * interval_100ns;
             let rt_end = rt_start + interval_100ns;
             sample_set_time(sample, &rt_start, &rt_end);
-            let _ = mem_input_receive(mem_in, sample);
+            let rx_hr = mem_input_receive(mem_in, sample);
+            if !logged_first {
+                logged_first = true;
+                append_diag_event(
+                    "lanstream_vcam64",
+                    "INFO",
+                    "VCamFirstFrame",
+                    &format!(
+                        "Audio first chunk delivered ({} Hz {} ch live={is_live} bytes={byte_len})",
+                        afmt.sample_rate, afmt.channels
+                    ),
+                    &format!(
+                        "{{\"audio\":true,\"sample_rate\":{},\"channels\":{},\"live\":{is_live},\"bytes\":{byte_len}}}",
+                        afmt.sample_rate, afmt.channels
+                    ),
+                );
+            }
+            if rx_hr < 0 && !logged_push_err {
+                logged_push_err = true;
+                append_diag_event(
+                    "lanstream_vcam64",
+                    "ERROR",
+                    "VCamPushError",
+                    &format!("Audio Receive returned hr=0x{:08X}", rx_hr as u32),
+                    &format!("{{\"audio\":true,\"hr\":\"0x{:08X}\"}}", rx_hr as u32),
+                );
+            }
         }
 
         com_release(sample);
@@ -827,7 +1016,11 @@ unsafe extern "system" fn enum_mt_next(
     }
     let obj = &*(this as *const EnumMediaTypesObj);
     let pin = &*obj.pin;
-    let total = if pin.is_audio { 1usize } else { VIDEO_CAP_COUNT + 1 };
+    let total = if pin.is_audio {
+        AUDIO_CAP_PRESETS.len()
+    } else {
+        VIDEO_CAP_COUNT + 1
+    };
     let mut fetched = 0u32;
 
     for i in 0..c_mt as usize {
@@ -836,7 +1029,8 @@ unsafe extern "system" fn enum_mt_next(
             break;
         }
         let mt_res = if pin.is_audio {
-            create_audio_media_type(AUDIO_SAMPLE_RATE, 2)
+            let (rate, ch) = AUDIO_CAP_PRESETS[cur];
+            create_audio_media_type(rate, ch)
         } else if cur == 0 {
             let f = pin.preferred_video_format();
             create_video_media_type(f.width, f.height, f.fps, f.pix.to_subtype(), 0)
@@ -864,7 +1058,11 @@ unsafe extern "system" fn enum_mt_next(
 
 unsafe extern "system" fn enum_mt_skip(this: *mut c_void, c_mt: u32) -> i32 {
     let obj = &*(this as *const EnumMediaTypesObj);
-    let total = if (*obj.pin).is_audio { 1u32 } else { (VIDEO_CAP_COUNT + 1) as u32 };
+    let total = if (*obj.pin).is_audio {
+        AUDIO_CAP_PRESETS.len() as u32
+    } else {
+        (VIDEO_CAP_COUNT + 1) as u32
+    };
     let next = obj.pos.load(Ordering::Acquire).saturating_add(c_mt);
     if next <= total {
         obj.pos.store(next, Ordering::Release);
@@ -929,6 +1127,10 @@ unsafe extern "system" fn filter_qi(
         *ppv = &mut (*f).misc_flags_vtbl as *mut _ as *mut c_void;
         (*f).add_ref_inner();
         S_OK
+    } else if *g == IID_IAM_VIDEO_PROC_AMP && !(*f).is_audio {
+        *ppv = &mut (*f).vid_proc_vtbl as *mut _ as *mut c_void;
+        (*f).add_ref_inner();
+        S_OK
     } else {
         *ppv = null_mut();
         E_NOINTERFACE
@@ -957,6 +1159,13 @@ unsafe extern "system" fn filter_stop(this: *mut c_void) -> i32 {
     if !f.pin.is_null() {
         (*f.pin).stop_worker();
     }
+    append_diag_event(
+        "lanstream_vcam64",
+        "INFO",
+        "VCamStop",
+        &format!("Filter Stop (audio={})", f.is_audio),
+        &format!("{{\"audio\":{}}}", f.is_audio),
+    );
     S_OK
 }
 
@@ -973,10 +1182,19 @@ unsafe extern "system" fn filter_run(this: *mut c_void, t_start: i64) -> i32 {
     let f = &*(this as *const CaptureFilter);
     f.t_start.store(t_start, Ordering::Release);
     f.state.store(FILTER_STATE_RUNNING, Ordering::Release);
-    if !f.pin.is_null() {
-        return (*f.pin).start_worker();
-    }
-    S_OK
+    let hr = if !f.pin.is_null() {
+        (*f.pin).start_worker()
+    } else {
+        S_OK
+    };
+    append_diag_event(
+        "lanstream_vcam64",
+        if hr < 0 { "ERROR" } else { "INFO" },
+        "VCamRun",
+        &format!("Filter Run (audio={} hr=0x{:08X})", f.is_audio, hr as u32),
+        &format!("{{\"audio\":{},\"hr\":\"0x{:08X}\"}}", f.is_audio, hr as u32),
+    );
+    hr
 }
 
 unsafe extern "system" fn filter_get_state(
@@ -1177,6 +1395,108 @@ static MISC_FLAGS_VTBL: IAMFilterMiscFlagsVtbl = IAMFilterMiscFlagsVtbl {
     GetMiscFlags: misc_get_flags,
 };
 
+#[inline]
+unsafe fn filter_from_proc(this: *mut c_void) -> *mut CaptureFilter {
+    (this as *mut u8).sub(offset_of!(CaptureFilter, vid_proc_vtbl)) as *mut CaptureFilter
+}
+
+unsafe extern "system" fn proc_qi(
+    this: *mut c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    filter_qi(filter_from_proc(this) as *mut c_void, riid, ppv)
+}
+
+unsafe extern "system" fn proc_add_ref(this: *mut c_void) -> u32 {
+    (*filter_from_proc(this)).add_ref_inner()
+}
+
+unsafe extern "system" fn proc_release(this: *mut c_void) -> u32 {
+    CaptureFilter::release_inner(filter_from_proc(this))
+}
+
+unsafe extern "system" fn proc_get_range(
+    _this: *mut c_void,
+    property: i32,
+    p_min: *mut i32,
+    p_max: *mut i32,
+    p_stepping_delta: *mut i32,
+    p_default: *mut i32,
+    p_caps_flags: *mut i32,
+) -> i32 {
+    if !(0..14).contains(&property) {
+        return PROPSET_E_ID_NOTSUPPORTED;
+    }
+    let (mn, mx, step, def) = match property {
+        6 => (0, 1, 1, 1),   // ColorEnable
+        10 => (0, 2, 1, 2),  // PowerLineFrequency (0=Disabled, 1=50Hz, 2=60Hz)
+        _ => (0, 255, 1, 128),
+    };
+    if !p_min.is_null() {
+        *p_min = mn;
+    }
+    if !p_max.is_null() {
+        *p_max = mx;
+    }
+    if !p_stepping_delta.is_null() {
+        *p_stepping_delta = step;
+    }
+    if !p_default.is_null() {
+        *p_default = def;
+    }
+    if !p_caps_flags.is_null() {
+        *p_caps_flags = 0x0002; // VideoProcAmp_Flags_Manual
+    }
+    S_OK
+}
+
+unsafe extern "system" fn proc_set(
+    this: *mut c_void,
+    property: i32,
+    l_value: i32,
+    flags: i32,
+) -> i32 {
+    if !(0..14).contains(&property) {
+        return PROPSET_E_ID_NOTSUPPORTED;
+    }
+    let f = &*filter_from_proc(this);
+    if let Ok(mut g) = f.proc_amp_vals.lock() {
+        g[property as usize] = (l_value, flags);
+    }
+    S_OK
+}
+
+unsafe extern "system" fn proc_get(
+    this: *mut c_void,
+    property: i32,
+    l_value: *mut i32,
+    flags: *mut i32,
+) -> i32 {
+    if l_value.is_null() || flags.is_null() {
+        return E_POINTER;
+    }
+    if !(0..14).contains(&property) {
+        return PROPSET_E_ID_NOTSUPPORTED;
+    }
+    let f = &*filter_from_proc(this);
+    if let Ok(g) = f.proc_amp_vals.lock() {
+        let (v, fl) = g[property as usize];
+        *l_value = v;
+        *flags = fl;
+    }
+    S_OK
+}
+
+static IAM_VIDEO_PROC_AMP_VTBL: IAMVideoProcAmpVtbl = IAMVideoProcAmpVtbl {
+    QueryInterface: proc_qi,
+    AddRef: proc_add_ref,
+    Release: proc_release,
+    GetRange: proc_get_range,
+    Set: proc_set,
+    Get: proc_get,
+};
+
 // =========================================================================
 // CapturePin COM Interfaces (IPin, IAMStreamConfig, IKsPropertySet, IQualityControl, IAMBufferNegotiation)
 // =========================================================================
@@ -1278,12 +1598,24 @@ unsafe extern "system" fn pin_connect(
 
     let mut mem_input: *mut c_void = null_mut();
     if com_query_interface(p_receive_pin, &IID_IMEM_INPUT_PIN, &mut mem_input) < 0 || mem_input.is_null() {
+        append_diag_event(
+            "lanstream_vcam64",
+            "ERROR",
+            "VCamConnectFailed",
+            "Receive pin lacks IMemInputPin",
+            &format!("{{\"audio\":{},\"hr\":\"0x{:08X}\"}}", pin.is_audio, VFW_E_NO_ACCEPTABLE_TYPES as u32),
+        );
         return VFW_E_NO_ACCEPTABLE_TYPES;
     }
 
     let self_ipin = &(*pin).ipin_vtbl as *const _ as *mut c_void;
     let mut chosen_mt: *mut AM_MEDIA_TYPE = null_mut();
     let mut chosen_vfmt = pin.preferred_video_format();
+    let mut chosen_afmt = pin
+        .current_audio_fmt
+        .lock()
+        .map(|g| *g)
+        .unwrap_or_else(|_| AudioOutFormat::default_fmt());
 
     let try_mt = |mt_ptr: *mut AM_MEDIA_TYPE| -> bool {
         if !pmt.is_null() && !media_type_matches_filter(&*mt_ptr, &*pmt) {
@@ -1294,10 +1626,11 @@ unsafe extern "system" fn pin_connect(
 
     if pin.is_audio {
         if !pmt.is_null() && (*pmt).majortype != GUID_NULL && !(*pmt).pbFormat.is_null() {
-            if validate_audio_media_type(&*pmt).is_ok() {
-                if let Ok(copy_mt) = create_audio_media_type(AUDIO_SAMPLE_RATE, 2) {
+            if let Ok(req_afmt) = validate_audio_media_type(&*pmt) {
+                if let Ok(copy_mt) = create_audio_media_type(req_afmt.sample_rate, req_afmt.channels) {
                     if try_mt(copy_mt) {
                         chosen_mt = copy_mt;
+                        chosen_afmt = req_afmt;
                     } else {
                         delete_media_type(copy_mt);
                     }
@@ -1305,11 +1638,26 @@ unsafe extern "system" fn pin_connect(
             }
         }
         if chosen_mt.is_null() {
-            if let Ok(def_mt) = create_audio_media_type(AUDIO_SAMPLE_RATE, 2) {
+            if let Ok(def_mt) = create_audio_media_type(chosen_afmt.sample_rate, chosen_afmt.channels) {
                 if try_mt(def_mt) {
                     chosen_mt = def_mt;
                 } else {
                     delete_media_type(def_mt);
+                }
+            }
+        }
+        if chosen_mt.is_null() {
+            for &(rate, ch) in &AUDIO_CAP_PRESETS {
+                if let Ok(mt) = create_audio_media_type(rate, ch) {
+                    if try_mt(mt) {
+                        chosen_mt = mt;
+                        chosen_afmt = AudioOutFormat {
+                            sample_rate: rate,
+                            channels: ch,
+                        };
+                        break;
+                    }
+                    delete_media_type(mt);
                 }
             }
         }
@@ -1350,7 +1698,7 @@ unsafe extern "system" fn pin_connect(
                 }
             }
         }
-        // 3. Fallback capability sweep across NV12 -> YUY2 -> RGB32 and resolutions
+        // 3. Fallback capability sweep across YUY2 -> MJPG -> NV12 -> RGB32 and resolutions
         if chosen_mt.is_null() {
             for idx in 0..VIDEO_CAP_COUNT {
                 let p = get_video_preset(idx).unwrap();
@@ -1375,6 +1723,13 @@ unsafe extern "system" fn pin_connect(
 
     if chosen_mt.is_null() {
         com_release(mem_input);
+        append_diag_event(
+            "lanstream_vcam64",
+            "ERROR",
+            "VCamConnectFailed",
+            "No acceptable media type negotiated",
+            &format!("{{\"audio\":{},\"hr\":\"0x{:08X}\"}}", pin.is_audio, VFW_E_NO_ACCEPTABLE_TYPES as u32),
+        );
         return VFW_E_NO_ACCEPTABLE_TYPES;
     }
 
@@ -1392,6 +1747,13 @@ unsafe extern "system" fn pin_connect(
         {
             delete_media_type(chosen_mt);
             com_release(mem_input);
+            append_diag_event(
+                "lanstream_vcam64",
+                "ERROR",
+                "VCamConnectFailed",
+                "CoCreateInstance IMemAllocator failed",
+                &format!("{{\"audio\":{},\"hr\":\"0x{:08X}\"}}", pin.is_audio, E_OUTOFMEMORY as u32),
+            );
             return E_OUTOFMEMORY;
         }
     }
@@ -1407,8 +1769,10 @@ unsafe extern "system" fn pin_connect(
                 cbAlign: 1,
                 cbPrefix: 0,
             });
-        let cb_buf = sug.cbBuffer.clamp(1920, 19_200) & !3;
-        let frames = (cb_buf as usize) / 4;
+        let align = chosen_afmt.byte_align();
+        let cb_raw = sug.cbBuffer.clamp(1764, 19_200) as usize;
+        let frames = (cb_raw / align).max(441);
+        let cb_buf = (frames * align) as i32;
         (
             ALLOCATOR_PROPERTIES {
                 cBuffers: sug.cBuffers.clamp(4, 32),
@@ -1431,10 +1795,18 @@ unsafe extern "system" fn pin_connect(
     };
 
     let mut actual: ALLOCATOR_PROPERTIES = zeroed();
-    if allocator_set_properties(alloc, &desired, &mut actual) < 0 {
+    let set_hr = allocator_set_properties(alloc, &desired, &mut actual);
+    if set_hr < 0 {
         com_release(alloc);
         delete_media_type(chosen_mt);
         com_release(mem_input);
+        append_diag_event(
+            "lanstream_vcam64",
+            "ERROR",
+            "VCamConnectFailed",
+            &format!("IMemAllocator::SetProperties failed hr=0x{:08X}", set_hr as u32),
+            &format!("{{\"audio\":{},\"hr\":\"0x{:08X}\"}}", pin.is_audio, set_hr as u32),
+        );
         return E_FAIL;
     }
     let _ = mem_input_notify_allocator(mem_input, alloc, 0);
@@ -1451,8 +1823,36 @@ unsafe extern "system" fn pin_connect(
             allocator: alloc,
             mt: stored_mt,
             video_fmt: chosen_vfmt,
+            audio_fmt: chosen_afmt,
             audio_chunk_frames: audio_frames,
         });
+    }
+    if pin.is_audio {
+        append_diag_event(
+            "lanstream_vcam64",
+            "INFO",
+            "VCamConnected",
+            &format!("Audio pin connected ({} Hz {} ch)", chosen_afmt.sample_rate, chosen_afmt.channels),
+            &format!(
+                "{{\"audio\":true,\"sample_rate\":{},\"channels\":{},\"frames\":{audio_frames}}}",
+                chosen_afmt.sample_rate, chosen_afmt.channels
+            ),
+        );
+    } else {
+        let tag = pixel_format_tag(chosen_vfmt.pix);
+        append_diag_event(
+            "lanstream_vcam64",
+            "INFO",
+            "VCamConnected",
+            &format!(
+                "Video pin connected ({}x{}@{} {tag})",
+                chosen_vfmt.width, chosen_vfmt.height, chosen_vfmt.fps
+            ),
+            &format!(
+                "{{\"audio\":false,\"width\":{},\"height\":{},\"fps\":{},\"pix\":\"{tag}\"}}",
+                chosen_vfmt.width, chosen_vfmt.height, chosen_vfmt.fps
+            ),
+        );
     }
     S_OK
 }
@@ -1631,7 +2031,25 @@ unsafe extern "system" fn sc_set_format(this: *mut c_void, pmt: *const AM_MEDIA_
         return S_OK;
     }
     if pin.is_audio {
-        return validate_audio_media_type(&*pmt).err().unwrap_or(S_OK);
+        return match validate_audio_media_type(&*pmt) {
+            Ok(afmt) => {
+                if let Ok(mut g) = pin.current_audio_fmt.lock() {
+                    *g = afmt;
+                }
+                append_diag_event(
+                    "lanstream_vcam64",
+                    "INFO",
+                    "VCamSetFormat",
+                    &format!("Audio SetFormat {} Hz {} ch", afmt.sample_rate, afmt.channels),
+                    &format!(
+                        "{{\"audio\":true,\"sample_rate\":{},\"channels\":{}}}",
+                        afmt.sample_rate, afmt.channels
+                    ),
+                );
+                S_OK
+            }
+            Err(hr) => hr,
+        };
     }
     match parse_video_media_type(&*pmt) {
         Ok(fmt) => {
@@ -1639,6 +2057,17 @@ unsafe extern "system" fn sc_set_format(this: *mut c_void, pmt: *const AM_MEDIA_
                 *g = fmt;
             }
             pin.custom_video_fmt_set.store(true, Ordering::Release);
+            let tag = pixel_format_tag(fmt.pix);
+            append_diag_event(
+                "lanstream_vcam64",
+                "INFO",
+                "VCamSetFormat",
+                &format!("Video SetFormat {}x{}@{} {tag}", fmt.width, fmt.height, fmt.fps),
+                &format!(
+                    "{{\"audio\":false,\"width\":{},\"height\":{},\"fps\":{},\"pix\":\"{tag}\"}}",
+                    fmt.width, fmt.height, fmt.fps
+                ),
+            );
             S_OK
         }
         Err(hr) => hr,
@@ -1651,7 +2080,12 @@ unsafe extern "system" fn sc_get_format(this: *mut c_void, ppmt: *mut *mut AM_ME
     }
     let pin = &*pin_from_sc(this);
     let mt_res = if pin.is_audio {
-        create_audio_media_type(AUDIO_SAMPLE_RATE, 2)
+        let afmt = pin
+            .current_audio_fmt
+            .lock()
+            .map(|g| *g)
+            .unwrap_or_else(|_| AudioOutFormat::default_fmt());
+        create_audio_media_type(afmt.sample_rate, afmt.channels)
     } else {
         let f = pin.preferred_video_format();
         create_video_media_type(f.width, f.height, f.fps, f.pix.to_subtype(), 0)
@@ -1675,7 +2109,7 @@ unsafe extern "system" fn sc_get_num_caps(
     }
     let pin = &*pin_from_sc(this);
     if pin.is_audio {
-        *pi_count = 1;
+        *pi_count = AUDIO_CAP_PRESETS.len() as i32;
         *pi_size = size_of::<AUDIO_STREAM_CONFIG_CAPS>() as i32;
     } else {
         *pi_count = VIDEO_CAP_COUNT as i32;
@@ -1698,25 +2132,25 @@ unsafe extern "system" fn sc_get_stream_caps(
     }
     let pin = &*pin_from_sc(this);
     if pin.is_audio {
-        if index != 0 {
+        let Some(&(rate, ch)) = AUDIO_CAP_PRESETS.get(index as usize) else {
             return S_FALSE;
-        }
-        let Ok(mt) = create_audio_media_type(AUDIO_SAMPLE_RATE, 2) else {
+        };
+        let Ok(mt) = create_audio_media_type(rate, ch) else {
             return E_OUTOFMEMORY;
         };
         *ppmt = mt;
         let caps = &mut *(p_scc as *mut AUDIO_STREAM_CONFIG_CAPS);
         *caps = AUDIO_STREAM_CONFIG_CAPS {
             guid: FORMAT_WAVE_FORMAT_EX,
-            MinimumChannels: 2,
+            MinimumChannels: 1,
             MaximumChannels: 2,
             ChannelsGranularity: 1,
             MinimumBitsPerSample: 16,
             MaximumBitsPerSample: 16,
             BitsPerSampleGranularity: 16,
-            MinimumSampleFrequency: AUDIO_SAMPLE_RATE,
+            MinimumSampleFrequency: 44_100,
             MaximumSampleFrequency: AUDIO_SAMPLE_RATE,
-            SampleFrequencyGranularity: AUDIO_SAMPLE_RATE,
+            SampleFrequencyGranularity: 0,
         };
         return S_OK;
     }
@@ -1735,6 +2169,9 @@ unsafe extern "system" fn sc_get_stream_caps(
     };
     *ppmt = mt;
     let caps = &mut *(p_scc as *mut VIDEO_STREAM_CONFIG_CAPS);
+    let interval = 10_000_000i64 / (preset.fps.max(1) as i64);
+    let bps = (preset.pix.frame_bytes(preset.width, preset.height) as i32).saturating_mul(8)
+        * (preset.fps as i32);
     *caps = VIDEO_STREAM_CONFIG_CAPS {
         guid: FORMAT_VIDEO_INFO,
         VideoStandard: 0,
@@ -1750,22 +2187,28 @@ unsafe extern "system" fn sc_get_stream_caps(
             cx: preset.width as i32,
             cy: preset.height as i32,
         },
-        CropGranularityX: 2,
-        CropGranularityY: 2,
-        CropAlignX: 1,
-        CropAlignY: 1,
-        MinOutputSize: SIZE { cx: 640, cy: 360 },
-        MaxOutputSize: SIZE { cx: 3840, cy: 2160 },
-        OutputGranularityX: 2,
-        OutputGranularityY: 2,
+        CropGranularityX: 0,
+        CropGranularityY: 0,
+        CropAlignX: 0,
+        CropAlignY: 0,
+        MinOutputSize: SIZE {
+            cx: preset.width as i32,
+            cy: preset.height as i32,
+        },
+        MaxOutputSize: SIZE {
+            cx: preset.width as i32,
+            cy: preset.height as i32,
+        },
+        OutputGranularityX: 0,
+        OutputGranularityY: 0,
         StretchTapsX: 0,
         StretchTapsY: 0,
         ShrinkTapsX: 0,
         ShrinkTapsY: 0,
-        MinFrameInterval: 41_666,    // 240 FPS
-        MaxFrameInterval: 1_000_000, // 10 FPS
-        MinBitsPerSecond: 10_000_000,
-        MaxBitsPerSecond: 1_000_000_000,
+        MinFrameInterval: interval,
+        MaxFrameInterval: interval,
+        MinBitsPerSecond: bps,
+        MaxBitsPerSecond: bps,
     };
     S_OK
 }
@@ -1983,6 +2426,13 @@ unsafe extern "system" fn cf_create_instance(
         return E_POINTER;
     }
     let cf = &*(this as *const ClassFactoryObj);
+    append_diag_event(
+        "lanstream_vcam64",
+        "INFO",
+        "VCamOpened",
+        &format!("COM filter created (audio={})", cf.is_audio),
+        &format!("{{\"audio\":{}}}", cf.is_audio),
+    );
     let filter = CaptureFilter::new_boxed(cf.is_audio);
     let hr = filter_qi(filter as *mut c_void, riid, ppv);
     CaptureFilter::release_inner(filter);
@@ -2126,7 +2576,7 @@ unsafe fn mapper_register_filter(mapper: *mut c_void, is_audio: bool) -> i32 {
         };
         let pin_reg = REGFILTERPINS2 {
             dwFlags: REG_PINFLAG_B_OUTPUT,
-            cInstances: 1,
+            cInstances: 4,
             nMediaTypes: 1,
             lpMediaType: &pin_types,
             nMediums: 0,
@@ -2153,11 +2603,15 @@ unsafe fn mapper_register_filter(mapper: *mut c_void, is_audio: bool) -> i32 {
         let pin_types = [
             REGPINTYPES {
                 clsMajorType: &MEDIATYPE_VIDEO,
-                clsMinorType: &MEDIASUBTYPE_NV12,
+                clsMinorType: &MEDIASUBTYPE_YUY2,
             },
             REGPINTYPES {
                 clsMajorType: &MEDIATYPE_VIDEO,
-                clsMinorType: &MEDIASUBTYPE_YUY2,
+                clsMinorType: &MEDIASUBTYPE_MJPG,
+            },
+            REGPINTYPES {
+                clsMajorType: &MEDIATYPE_VIDEO,
+                clsMinorType: &MEDIASUBTYPE_NV12,
             },
             REGPINTYPES {
                 clsMajorType: &MEDIATYPE_VIDEO,
@@ -2166,7 +2620,7 @@ unsafe fn mapper_register_filter(mapper: *mut c_void, is_audio: bool) -> i32 {
         ];
         let pin_reg = REGFILTERPINS2 {
             dwFlags: REG_PINFLAG_B_OUTPUT,
-            cInstances: 1,
+            cInstances: 4,
             nMediaTypes: pin_types.len() as u32,
             lpMediaType: pin_types.as_ptr(),
             nMediums: 0,
@@ -2280,4 +2734,60 @@ pub unsafe fn unregister_filters_in_registry() -> i32 {
         CoUninitialize();
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resamples_48khz_stereo_to_44100hz_stereo_and_mono_without_drift() {
+        let mut prev = [0i16; 2];
+        let mut phase = 0u64;
+        let out_frames = 441usize;
+        let afmt_stereo = AudioOutFormat {
+            sample_rate: 44_100,
+            channels: 2,
+        };
+        let in_frames = 480usize;
+        let mut hist = vec![0i16; (in_frames + 1) * 2];
+        for i in 0..in_frames {
+            hist[(i + 1) * 2] = (i as i16) * 10;
+            hist[(i + 1) * 2 + 1] = -(i as i16) * 10;
+        }
+        let mut out_stereo = vec![0i16; out_frames * 2];
+        resample_48k_stereo_chunk(
+            &hist,
+            in_frames,
+            &mut out_stereo,
+            out_frames,
+            afmt_stereo,
+            &mut phase,
+            &mut prev,
+        );
+        assert_eq!(phase, 0);
+        assert_eq!(prev, [479 * 10, -479 * 10]);
+        assert!(out_stereo[out_frames * 2 - 2] > 4000);
+        assert!(out_stereo[out_frames * 2 - 1] < -4000);
+
+        let afmt_mono = AudioOutFormat {
+            sample_rate: 48_000,
+            channels: 1,
+        };
+        let mono_hist = vec![0i16, 0i16, 1000, 3000, 2000, 4000];
+        let mut out_mono = vec![0i16; 2];
+        let mut mono_phase = 0u64;
+        let mut mono_prev = [0i16; 2];
+        resample_48k_stereo_chunk(
+            &mono_hist,
+            2,
+            &mut out_mono,
+            2,
+            afmt_mono,
+            &mut mono_phase,
+            &mut mono_prev,
+        );
+        // k=0 uses index 0 (0,0) -> 0; k=1 uses index 1 (1000,3000) -> avg 2000
+        assert_eq!(out_mono, vec![0, 2000]);
+    }
 }

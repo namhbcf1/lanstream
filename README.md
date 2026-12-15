@@ -1,6 +1,6 @@
 # LANStream
 
-Cầu nối truyền hình ảnh & âm thanh Dual-PC qua mạng LAN biến toàn bộ màn hình Máy 1 thành một thiết bị **Capture Card không dây (`LANStream Capture Card` + `LANStream Audio (Capture Card)`)** ngay trên Máy 2, không cần dây HDMI Capture Card vật lý và giữ nguyên `420Hz / 900 FPS` trên PC Gaming.
+Cầu nối truyền hình ảnh & âm thanh Dual-PC qua mạng LAN biến toàn bộ màn hình Máy 1 thành một thiết bị **Capture Card không dây (`LANStream Capture Card`)** ngay trên Máy 2, không cần dây HDMI Capture Card vật lý và giữ nguyên `420Hz / 900 FPS` trên PC Gaming.
 
 ## Mô hình sử dụng Dual-PC (Wireless Capture Card)
 
@@ -12,10 +12,11 @@ Cầu nối truyền hình ảnh & âm thanh Dual-PC qua mạng LAN biến toàn
 - **Máy 2: Capture Card Không Dây (PC Stream -> OBS / TikTok LIVE Studio)**
   - Mở tab **Máy 2: Capture Card Không Dây**, LANStream tự quét máy phát trong mạng LAN (hoặc nhập tay **IP Máy 1** rồi bấm **Kết nối IP**).
   - Chọn độ phân giải & FPS (`1920x1080 @ 60 FPS`, `1920x1080 @ 120 FPS`, `1280x720 @ 60 FPS`, `2560x1440 @ 60 FPS`), băng thông (`20` / `35` / `50` / `80 Mbps`) và chế độ **Capture Card Ảo (Ẩn cửa sổ)**.
-  - Bấm **Bắt Đầu Thu**: máy thu chạy ngầm hoàn toàn không mở cửa sổ che desktop hay chiếm tiêu điểm, đẩy khung hình `NV12` và âm thanh `48kHz Stereo` trực tiếp vào driver ảo DirectShow.
+  - Bấm **Bắt Đầu Thu**: máy thu giải mã bằng CPU (`software` decoder) để tránh tranh chấp D3D11/GPU trên iGPU (`Intel Iris Xe` / `0x887A0005`), đẩy khung hình (`YUY2` / `MJPEG` / `NV12`) và âm thanh (`44.1 / 48 kHz PCM`) trực tiếp vào driver ảo DirectShow.
   - Trong **OBS Studio** (`Video Capture Device`) hoặc **TikTok LIVE Studio** (`Add source -> Capture card`):
     - **Video device**: chọn **`LANStream Capture Card`**.
-    - **Audio capture**: chọn **`LANStream Audio (Capture Card)`**.
+    - **Audio capture**: tự động khớp **`LANStream Capture Card`** (giống Capture Card cắm dây UVC).
+  - Bấm **`Lỗi Online`** hoặc **`Gửi Lỗi`** ở thanh trên để đẩy và xem nhật ký chẩn đoán đa tiến trình trực tuyến tại **`https://lanstream-logs.bangachieu2.workers.dev`**.
 
 ## Kiến trúc Zero-Auth / Zero-Password
 
@@ -48,7 +49,7 @@ Yêu cầu: Windows, Rust toolchain (`cargo`), PowerShell và NSIS (`makensis.ex
 4. Đóng gói bộ cài NSIS (tạo thư mục `dist\` trước nếu chưa có):
    ```powershell
    New-Item -ItemType Directory -Force -Path dist | Out-Null
-   & "C:\Program Files (x86)\NSIS\makensis.exe" "/DAPP_VERSION=1.1.0" "installer.nsi"
+   & "C:\Program Files (x86)\NSIS\makensis.exe" "/DAPP_VERSION=1.2.0" "installer.nsi"
    ```
 5. Dọn tệp build/tạm (`target\`, tệp `.tmp`/`.log`/`.part` và cache cấu hình Moonlight tạm) mà vẫn giữ `dist\`, `src\`, `crates\`, `assets\` và `vendor\`:
    ```powershell

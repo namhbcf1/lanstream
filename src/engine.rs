@@ -558,7 +558,13 @@ pub fn build_moonlight_stream_args(
     bitrate_kbps: u32,
     display_mode: &str,
     video_codec: &str,
+    software_decoder: bool,
 ) -> Vec<String> {
+    let decoder = if software_decoder {
+        "software"
+    } else {
+        "hardware"
+    };
     vec![
         "stream".to_owned(),
         host_target.to_owned(),
@@ -574,7 +580,7 @@ pub fn build_moonlight_stream_args(
         "--display-mode".to_owned(),
         display_mode.to_owned(),
         "--video-decoder".to_owned(),
-        "hardware".to_owned(),
+        decoder.to_owned(),
         "--video-codec".to_owned(),
         video_codec.to_owned(),
         "--audio-on-host".to_owned(),
@@ -904,6 +910,7 @@ impl ReceiverSession {
                     opts.bitrate_kbps,
                     &opts.display_mode,
                     &opts.video_codec,
+                    opts.virtual_capture_card,
                 );
 
                 let bin_dir = moonlight_exe.parent().unwrap_or_else(|| Path::new("."));
@@ -915,6 +922,13 @@ impl ReceiverSession {
                     if opts.virtual_capture_card { "1" } else { "0" },
                 );
                 cmd.env("LANSTREAM_VCAM_FPS", opts.fps.to_string());
+                if opts.virtual_capture_card {
+                    cmd.env("SDL_RENDER_DRIVER", "software");
+                    cmd.env("QT_QUICK_BACKEND", "software");
+                } else {
+                    cmd.env_remove("SDL_RENDER_DRIVER");
+                    cmd.env_remove("QT_QUICK_BACKEND");
+                }
                 if active_audio == "vcam" {
                     cmd.env("LANSTREAM_MUTE_LOCAL_SPEAKERS", "1");
                     cmd.env_remove("SDL_AUDIO_DEVICE_NAME");
@@ -959,11 +973,33 @@ impl ReceiverSession {
                         };
 
                         let aud_label = if active_audio == "vcam" {
-                            "LANStream Audio (Capture Card)"
+                            "LANStream Capture Card"
                         } else {
                             active_audio.as_str()
                         };
                         on_status(true, format!("{} -> {}", active_host.ip, aud_label));
+                        lanstream_shm::append_diag_event(
+                            "lanstream_app",
+                            "INFO",
+                            "ReceiverStarted",
+                            &format!(
+                                "Moonlight receiver PID {} started ({}x{} @ {} FPS decoder={})",
+                                pid,
+                                opts.width,
+                                opts.height,
+                                opts.fps,
+                                if opts.virtual_capture_card { "software" } else { "hardware" }
+                            ),
+                            &format!(
+                                "{{\"pid\":{},\"host\":\"{}\",\"vcam\":{},\"width\":{},\"height\":{},\"fps\":{}}}",
+                                pid,
+                                lanstream_shm::json_escape_str(&active_host.ip),
+                                opts.virtual_capture_card,
+                                opts.width,
+                                opts.height,
+                                opts.fps
+                            ),
+                        );
 
                         loop {
                             if sup_stop.load(Ordering::Relaxed) {
@@ -1120,16 +1156,21 @@ mod tests {
     }
 
     #[test]
-    fn moonlight_args_include_host_audio_no_mute_and_hardware_decoder() {
+    fn moonlight_args_include_host_audio_no_mute_and_decoder_mode() {
         let target = build_host_target("192.168.1.50", 47989);
         assert_eq!(target, "192.168.1.50");
         assert_eq!(build_host_target("192.168.1.50", 48189), "192.168.1.50:48189");
 
-        let args = build_moonlight_stream_args(&target, 1920, 1080, 60, 50000, "windowed", "H.264");
-        assert!(args.contains(&"--audio-on-host".to_owned()));
-        assert!(args.contains(&"--no-mute-on-focus-loss".to_owned()));
-        assert!(args.contains(&"1392".to_owned()));
-        assert!(args.contains(&"hardware".to_owned()));
+        let hw_args =
+            build_moonlight_stream_args(&target, 1920, 1080, 60, 50000, "windowed", "H.264", false);
+        assert!(hw_args.contains(&"--audio-on-host".to_owned()));
+        assert!(hw_args.contains(&"--no-mute-on-focus-loss".to_owned()));
+        assert!(hw_args.contains(&"1392".to_owned()));
+        assert!(hw_args.contains(&"hardware".to_owned()));
+
+        let sw_args =
+            build_moonlight_stream_args(&target, 1920, 1080, 60, 50000, "windowed", "H.264", true);
+        assert!(sw_args.contains(&"software".to_owned()));
     }
 
     #[test]
@@ -1404,6 +1445,30 @@ size=0
             d3: 0x0010,
             d4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
         };
+        const MEDIASUBTYPE_YUY2: Guid = Guid {
+            d1: 0x3259_5559,
+            d2: 0x0000,
+            d3: 0x0010,
+            d4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
+        };
+        const MEDIASUBTYPE_MJPG: Guid = Guid {
+            d1: 0x4750_4A4D,
+            d2: 0x0000,
+            d3: 0x0010,
+            d4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
+        };
+        const MEDIASUBTYPE_PCM: Guid = Guid {
+            d1: 0x0000_0001,
+            d2: 0x0000,
+            d3: 0x0010,
+            d4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
+        };
+        const IID_IAM_VIDEO_PROC_AMP: Guid = Guid {
+            d1: 0xC6E1_3360,
+            d2: 0x30AC,
+            d3: 0x11D0,
+            d4: [0xA1, 0x8C, 0x00, 0xA0, 0xC9, 0x11, 0x89, 0x56],
+        };
 
         unsafe fn com_rel(obj: *mut c_void) {
             if !obj.is_null() {
@@ -1418,14 +1483,17 @@ size=0
             f(obj)
         }
 
-        // Minimal in-memory DirectShow IPin + IMemInputPin sink to receive real NV12 IMediaSamples.
+        // Minimal in-memory DirectShow IPin + IMemInputPin sink to receive real Video/Audio IMediaSamples.
         #[repr(C)]
         struct TestSink {
             ipin_vt: *const [*const c_void; 18],
             mem_vt: *const [*const c_void; 9],
             refs: std::sync::atomic::AtomicU32,
+            accept_subtype: Guid,
+            req_audio_hz: u32,
             received_count: std::sync::atomic::AtomicU32,
             last_byte_len: std::sync::atomic::AtomicI32,
+            head_magic: std::sync::atomic::AtomicU16,
             has_variance: std::sync::atomic::AtomicBool,
             upstream_pin: Mutex<*mut c_void>,
             allocator: Mutex<*mut c_void>,
@@ -1472,10 +1540,16 @@ size=0
             rem
         }
         unsafe extern "system" fn sink_recv_conn(this: *mut c_void, pin: *mut c_void, mt: *const AmMediaTypeRaw) -> i32 {
-            if (*mt).subtype != MEDIASUBTYPE_NV12 {
-                return -2147220992; // only test NV12 direct stream here!
-            }
             let s = &*(this as *const TestSink);
+            if (*mt).subtype != s.accept_subtype {
+                return -2147220992;
+            }
+            if s.req_audio_hz > 0 && !(*mt).pb_format.is_null() && (*mt).cb_format >= 8 {
+                let sample_rate = std::ptr::read_unaligned((*mt).pb_format.add(4) as *const u32);
+                if sample_rate != s.req_audio_hz {
+                    return -2147220992;
+                }
+            }
             com_add(pin);
             *s.upstream_pin.lock().unwrap() = pin;
             0
@@ -1528,6 +1602,11 @@ size=0
             let actual = get_len(sample);
             if get_ptr(sample, &mut ptr) >= 0 && !ptr.is_null() && actual > 0 {
                 s.last_byte_len.store(actual, Ordering::Relaxed);
+                if actual >= 2 {
+                    let b0 = *ptr;
+                    let b1 = *ptr.add(1);
+                    s.head_magic.store(((b0 as u16) << 8) | (b1 as u16), Ordering::Relaxed);
+                }
                 let sample_bytes = std::slice::from_raw_parts(ptr, (actual as usize).min(1920 * 1080));
                 let min_y = *sample_bytes.iter().step_by(97).min().unwrap_or(&0);
                 let max_y = *sample_bytes.iter().step_by(97).max().unwrap_or(&0);
@@ -1540,19 +1619,19 @@ size=0
         }
         unsafe extern "system" fn mem_can_block(_this: *mut c_void) -> i32 { 0 }
 
-        let sink_ipin_vt: [*const c_void; 18] = [
+        let sink_ipin_vt: &'static [*const c_void; 18] = Box::leak(Box::new([
             sink_qi as *const c_void, sink_add_ref as *const c_void, sink_rel as *const c_void,
             sink_notimpl as *const c_void, sink_recv_conn as *const c_void, sink_disconnect as *const c_void,
             sink_notimpl as *const c_void, sink_notimpl as *const c_void, sink_notimpl as *const c_void,
             sink_q_dir as *const c_void, sink_notimpl as *const c_void, sink_ok as *const c_void,
             sink_notimpl as *const c_void, sink_notimpl as *const c_void, sink_ok as *const c_void,
             sink_ok as *const c_void, sink_ok as *const c_void, sink_new_seg as *const c_void,
-        ];
-        let sink_mem_vt: [*const c_void; 9] = [
+        ]));
+        let sink_mem_vt: &'static [*const c_void; 9] = Box::leak(Box::new([
             mem_qi as *const c_void, mem_add as *const c_void, mem_rel as *const c_void,
             mem_get_alloc as *const c_void, mem_notify_alloc as *const c_void, sink_notimpl as *const c_void,
             mem_receive as *const c_void, sink_notimpl as *const c_void, mem_can_block as *const c_void,
-        ];
+        ]));
 
         let vendor = resolve_vendor_paths();
         assert!(vendor.vcam_dll.exists(), "vcam DLL not found at {}", vendor.vcam_dll.display());
@@ -1630,13 +1709,21 @@ size=0
 
             let video_filter = find_filter(&CLSID_VIDEO_INPUT, "LANStream Capture Card");
             assert!(!video_filter.is_null(), "OBS/TikTok DirectShow must enumerate LANStream Capture Card");
-            let audio_filter = find_filter(&CLSID_AUDIO_INPUT, "LANStream Audio (Capture Card)");
-            assert!(!audio_filter.is_null(), "OBS/TikTok DirectShow must enumerate LANStream Audio (Capture Card)");
-            com_rel(audio_filter);
+            let audio_filter = find_filter(&CLSID_AUDIO_INPUT, "LANStream Capture Card");
+            assert!(!audio_filter.is_null(), "TikTok EnumAudioCapFormatWithDShowName must enumerate LANStream Capture Card");
             com_rel(dev_enum);
 
-            // Connect video filter output pin to our test sink & start live Sunshine + Cloaked Moonlight!
+            // Verify IAMVideoProcAmp succeeds on Video filter (required by TikTok SetAntiFlickerInCaptureFilter)
             let vf_vt = *(video_filter as *const *const *const c_void);
+            let vf_qi: extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 = std::mem::transmute(*vf_vt.add(0));
+            let mut proc_amp: *mut c_void = null_mut();
+            assert_eq!(vf_qi(video_filter, &IID_IAM_VIDEO_PROC_AMP, &mut proc_amp), 0);
+            assert!(!proc_amp.is_null());
+            let pa_vt = *(proc_amp as *const *const *const c_void);
+            let pa_set: extern "system" fn(*mut c_void, i32, i32, i32) -> i32 = std::mem::transmute(*pa_vt.add(4));
+            assert_eq!(pa_set(proc_amp, 10, 2, 2), 0);
+            com_rel(proc_amp);
+
             let enum_pins: extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 = std::mem::transmute(*vf_vt.add(10));
             let vf_stop: extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(*vf_vt.add(4));
             let vf_run: extern "system" fn(*mut c_void, i64) -> i32 = std::mem::transmute(*vf_vt.add(6));
@@ -1651,23 +1738,80 @@ size=0
             assert_eq!(ep_next(ep, 1, &mut out_pin, &mut pf), 0);
             com_rel(ep);
 
-            let sink = Box::into_raw(Box::new(TestSink {
-                ipin_vt: &sink_ipin_vt,
-                mem_vt: &sink_mem_vt,
-                refs: std::sync::atomic::AtomicU32::new(1),
-                received_count: std::sync::atomic::AtomicU32::new(0),
-                last_byte_len: std::sync::atomic::AtomicI32::new(0),
-                has_variance: std::sync::atomic::AtomicBool::new(false),
-                upstream_pin: Mutex::new(null_mut()),
-                allocator: Mutex::new(null_mut()),
-            }));
+            let make_sink = |accept_subtype: Guid, req_audio_hz: u32| -> *mut TestSink {
+                Box::into_raw(Box::new(TestSink {
+                    ipin_vt: sink_ipin_vt,
+                    mem_vt: sink_mem_vt,
+                    refs: std::sync::atomic::AtomicU32::new(1),
+                    accept_subtype,
+                    req_audio_hz,
+                    received_count: std::sync::atomic::AtomicU32::new(0),
+                    last_byte_len: std::sync::atomic::AtomicI32::new(0),
+                    head_magic: std::sync::atomic::AtomicU16::new(0),
+                    has_variance: std::sync::atomic::AtomicBool::new(false),
+                    upstream_pin: Mutex::new(null_mut()),
+                    allocator: Mutex::new(null_mut()),
+                }))
+            };
+
             let op_vt = *(out_pin as *const *const *const c_void);
             let op_connect: extern "system" fn(*mut c_void, *mut c_void, *const c_void) -> i32 =
                 std::mem::transmute(*op_vt.add(3));
             let op_disconnect: extern "system" fn(*mut c_void) -> i32 =
                 std::mem::transmute(*op_vt.add(5));
+
+            // 1. Verify YUY2 default capture mode
+            let yuy2_sink = make_sink(MEDIASUBTYPE_YUY2, 0);
+            assert_eq!(op_connect(out_pin, yuy2_sink as *mut c_void, null()), 0);
+            assert_eq!(vf_run(video_filter, 0), 0);
+            for _ in 0..20 {
+                if (*yuy2_sink).received_count.load(Ordering::Acquire) >= 2 { break; }
+                thread::sleep(Duration::from_millis(25));
+            }
+            assert!((*yuy2_sink).received_count.load(Ordering::Acquire) >= 2);
+            assert_eq!((*yuy2_sink).last_byte_len.load(Ordering::Acquire), 1920 * 1080 * 2);
+            assert_eq!(vf_stop(video_filter), 0);
+            assert_eq!(op_disconnect(out_pin), 0);
+            sink_rel(yuy2_sink as *mut c_void);
+
+            // 2. Verify MJPG wired capture card mode produces JPEG SOI (FF D8)
+            let mjpg_sink = make_sink(MEDIASUBTYPE_MJPG, 0);
+            assert_eq!(op_connect(out_pin, mjpg_sink as *mut c_void, null()), 0);
+            assert_eq!(vf_run(video_filter, 0), 0);
+            for _ in 0..30 {
+                if (*mjpg_sink).received_count.load(Ordering::Acquire) >= 2 { break; }
+                thread::sleep(Duration::from_millis(30));
+            }
+            assert!((*mjpg_sink).received_count.load(Ordering::Acquire) >= 2);
+            assert_eq!((*mjpg_sink).head_magic.load(Ordering::Acquire), 0xFFD8);
+            assert_eq!(vf_stop(video_filter), 0);
+            assert_eq!(op_disconnect(out_pin), 0);
+            sink_rel(mjpg_sink as *mut c_void);
+
+            // 3. Connect NV12 sink & start live Sunshine + Cloaked Moonlight!
+            let sink = make_sink(MEDIASUBTYPE_NV12, 0);
             assert_eq!(op_connect(out_pin, sink as *mut c_void, null()), 0);
             assert_eq!(vf_run(video_filter, 0), 0);
+
+            // Verify Audio filter also connects & streams 44100 Hz 2ch PCM (TikTok default)
+            let af_vt = *(audio_filter as *const *const *const c_void);
+            let a_enum_pins: extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 = std::mem::transmute(*af_vt.add(10));
+            let a_stop: extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(*af_vt.add(4));
+            let a_run: extern "system" fn(*mut c_void, i64) -> i32 = std::mem::transmute(*af_vt.add(6));
+            let mut aep: *mut c_void = null_mut();
+            assert_eq!(a_enum_pins(audio_filter, &mut aep), 0);
+            let aep_vt = *(aep as *const *const *const c_void);
+            let aep_next: extern "system" fn(*mut c_void, u32, *mut *mut c_void, *mut u32) -> i32 = std::mem::transmute(*aep_vt.add(3));
+            let mut a_pin: *mut c_void = null_mut();
+            let mut apf = 0u32;
+            assert_eq!(aep_next(aep, 1, &mut a_pin, &mut apf), 0);
+            com_rel(aep);
+            let ap_vt = *(a_pin as *const *const *const c_void);
+            let ap_connect: extern "system" fn(*mut c_void, *mut c_void, *const c_void) -> i32 = std::mem::transmute(*ap_vt.add(3));
+            let ap_disconnect: extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(*ap_vt.add(5));
+            let aud_sink = make_sink(MEDIASUBTYPE_PCM, 44_100);
+            assert_eq!(ap_connect(a_pin, aud_sink as *mut c_void, null()), 0);
+            assert_eq!(a_run(audio_filter, 0), 0);
 
             // Start Sunshine + Cloaked ReceiverSession over loopback!
             let state_dir = std::env::temp_dir().join("lanstream_vcam_e2e_state");
@@ -1740,7 +1884,7 @@ size=0
 
             let reader = lanstream_shm::ShmVideoReader::open_default().unwrap();
             let mut shm_ok = false;
-            for _ in 0..80 {
+            for _ in 0..240 {
                 let tel = reader.peek_telemetry();
                 if tel.active && tel.seq >= 15 {
                     shm_ok = true;
@@ -1772,6 +1916,13 @@ size=0
             );
 
             // Deadlock-free Stop < 500ms check
+            assert!((*aud_sink).received_count.load(Ordering::Acquire) >= 2, "Audio filter must deliver 44.1kHz PCM samples");
+            assert_eq!(a_stop(audio_filter), 0);
+            assert_eq!(ap_disconnect(a_pin), 0);
+            com_rel(a_pin);
+            com_rel(audio_filter);
+            sink_rel(aud_sink as *mut c_void);
+
             let t0 = Instant::now();
             assert_eq!(vf_stop(video_filter), 0);
             assert!(t0.elapsed() < Duration::from_millis(500), "DirectShow Stop took {:?}", t0.elapsed());
@@ -1779,6 +1930,9 @@ size=0
             com_rel(out_pin);
             com_rel(video_filter);
             sink_rel(sink as *mut c_void);
+
+            let diag_log = std::fs::read_to_string(lanstream_shm::diag_events_file_path()).unwrap_or_default();
+            assert!(diag_log.contains("\"VCamFirstFrame\""), "diag_events.jsonl must record VCamFirstFrame");
 
             rec.stop();
             assert!(!reader.peek_telemetry().active, "ReceiverSession::stop must mark SHM idle");
