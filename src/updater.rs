@@ -545,16 +545,20 @@ fn normalize_install_dir_for_nsis(dir: &Path) -> Result<String, String> {
 
 fn build_apply_update_cmd(installer_path: &Path, target_install_dir: &Path) -> Result<String, String> {
     let inst = installer_path.to_string_lossy();
-    if inst.is_empty() || inst.contains(['\r', '\n', '"']) {
+    if inst.is_empty() || inst.contains(['\r', '\n', '"', '\'']) {
         return Err("Đường dẫn bộ cài đặt cập nhật không hợp lệ.".to_owned());
     }
     let dir_unquoted = normalize_install_dir_for_nsis(target_install_dir)?;
+    if dir_unquoted.contains('\'') {
+        return Err("Thư mục cài đặt đích không hợp lệ.".to_owned());
+    }
     let exe_path = Path::new(&dir_unquoted).join("LANStream.exe");
     let exe_str = exe_path.to_string_lossy();
 
-    // CRITICAL NSIS rule: /D= MUST be the final argument and MUST NOT be quoted.
+    // Use PowerShell Start-Process so UAC elevation works cleanly when RequestExecutionLevel is highest,
+    // while keeping NSIS's `/D=` unquoted as the final argument.
     Ok(format!(
-        "@echo off\r\nping 127.0.0.1 -n 3 >nul\r\n\"{inst}\" /S /D={dir_unquoted}\r\ndel /f /q \"{inst}\" >nul 2>&1\r\nif exist \"{exe_str}\" start \"\" \"{exe_str}\"\r\n(goto) 2>nul & del /f /q \"%~f0\"\r\n"
+        "@echo off\r\nping 127.0.0.1 -n 3 >nul\r\npowershell.exe -NoProfile -WindowStyle Hidden -Command \"Start-Process -FilePath '{inst}' -ArgumentList '/S /D={dir_unquoted}' -Wait\"\r\ndel /f /q \"{inst}\" >nul 2>&1\r\nif exist \"{exe_str}\" start \"\" \"{exe_str}\"\r\n(goto) 2>nul & del /f /q \"%~f0\"\r\n"
     ))
 }
 
@@ -775,12 +779,12 @@ mod tests {
 
     #[test]
     fn build_update_script_places_unquoted_d_last() {
-        let inst = Path::new(r"C:\Temp\LANStream-Setup-v1.0.1.exe");
+        let inst = Path::new(r"C:\Temp\LANStream-Setup-v1.1.0.exe");
         let dir = Path::new(r"C:\Users\Player Name\AppData\Local\Programs\LANStream\");
         let cmd = build_apply_update_cmd(inst, dir).unwrap();
         assert!(cmd.contains("ping 127.0.0.1 -n 3 >nul"));
         assert!(cmd.contains(
-            r#""C:\Temp\LANStream-Setup-v1.0.1.exe" /S /D=C:\Users\Player Name\AppData\Local\Programs\LANStream"#
+            r"Start-Process -FilePath 'C:\Temp\LANStream-Setup-v1.1.0.exe' -ArgumentList '/S /D=C:\Users\Player Name\AppData\Local\Programs\LANStream' -Wait"
         ));
         assert!(!cmd.contains(r#"/D=""#));
         assert!(cmd.contains(

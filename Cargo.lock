@@ -1638,13 +1638,32 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "lanstream"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "eframe",
+ "lanstream_shm",
  "png",
  "serde",
  "serde_json",
  "winresource",
+]
+
+[[package]]
+name = "lanstream_shm"
+version = "1.1.0"
+
+[[package]]
+name = "lanstream_tap"
+version = "1.1.0"
+dependencies = [
+ "lanstream_shm",
+]
+
+[[package]]
+name = "lanstream_vcam64"
+version = "1.1.0"
+dependencies = [
+ "lanstream_shm",
 ]
 
 [[package]]

@@ -1,0 +1,710 @@
+#![allow(non_snake_case, non_camel_case_types)]
+
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::ptr::{copy_nonoverlapping, null, null_mut};
+use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
+
+pub const VIDEO_SHM_NAME: &str = "Local\\LANStream_VCam_Video_v1";
+pub const AUDIO_SHM_NAME: &str = "Local\\LANStream_VCam_Audio_v1";
+
+pub const VIDEO_MAGIC: u32 = 0x4C53_5631; // "LSV1"
+pub const AUDIO_MAGIC: u32 = 0x4C53_4131; // "LSA1"
+
+pub const STATE_IDLE: u32 = 0;
+pub const STATE_STREAMING: u32 = 1;
+
+pub const PIX_FMT_NV12: u32 = 1;
+
+pub const MAX_VIDEO_WIDTH: u32 = 3840;
+pub const MAX_VIDEO_HEIGHT: u32 = 2160;
+pub const MAX_SLOT_BYTES: usize = (MAX_VIDEO_WIDTH as usize * MAX_VIDEO_HEIGHT as usize * 3) / 2;
+pub const VIDEO_SLOT_COUNT: usize = 3;
+pub const HEADER_BYTES: usize = 64;
+pub const VIDEO_SHM_TOTAL_BYTES: usize = HEADER_BYTES + VIDEO_SLOT_COUNT * MAX_SLOT_BYTES;
+
+pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
+pub const AUDIO_CHANNELS: u32 = 2;
+pub const AUDIO_RING_FRAMES: usize = 65_536;
+pub const AUDIO_RING_BYTES: usize = AUDIO_RING_FRAMES * 4;
+pub const AUDIO_SHM_TOTAL_BYTES: usize = HEADER_BYTES + AUDIO_RING_BYTES;
+
+pub const TELEMETRY_TIMEOUT_MS: u64 = 1_800;
+
+const PAGE_READWRITE: u32 = 0x04;
+const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+const INVALID_HANDLE_VALUE: isize = -1;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateFileMappingW(
+        hFile: *mut c_void,
+        lpFileMappingAttributes: *const c_void,
+        flProtect: u32,
+        dwMaximumSizeHigh: u32,
+        dwMaximumSizeLow: u32,
+        lpName: *const u16,
+    ) -> *mut c_void;
+    fn MapViewOfFile(
+        hFileMappingObject: *mut c_void,
+        dwDesiredAccess: u32,
+        dwFileOffsetHigh: u32,
+        dwFileOffsetLow: u32,
+        dwNumberOfBytesToMap: usize,
+    ) -> *mut c_void;
+    fn UnmapViewOfFile(lpBaseAddress: *const c_void) -> i32;
+    fn CloseHandle(hObject: *mut c_void) -> i32;
+    fn GetTickCount64() -> u64;
+    fn GetLastError() -> u32;
+}
+
+pub fn now_tick_ms() -> u64 {
+    unsafe { GetTickCount64() }
+}
+
+#[repr(C)]
+pub struct VideoShmHeader {
+    pub magic: AtomicU32,
+    pub state: AtomicU32,
+    pub write_seq: AtomicU64,
+    pub heartbeat_ms: AtomicU64,
+    pub width: AtomicU32,
+    pub height: AtomicU32,
+    pub fps: AtomicU32,
+    pub format: AtomicU32,
+    pub frame_ts_100ns: AtomicU64,
+    pub reserved: [u64; 2],
+}
+
+#[repr(C)]
+pub struct AudioShmHeader {
+    pub magic: AtomicU32,
+    pub state: AtomicU32,
+    pub write_frame_pos: AtomicU64,
+    pub heartbeat_ms: AtomicU64,
+    pub sample_rate: AtomicU32,
+    pub channels: AtomicU32,
+    pub reserved: [u64; 4],
+}
+
+const _: () = assert!(size_of::<VideoShmHeader>() == HEADER_BYTES);
+const _: () = assert!(size_of::<AudioShmHeader>() == HEADER_BYTES);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VideoTelemetry {
+    pub active: bool,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub seq: u64,
+}
+
+struct ShmMapping {
+    handle: *mut c_void,
+    ptr: *mut u8,
+    size: usize,
+}
+
+unsafe impl Send for ShmMapping {}
+unsafe impl Sync for ShmMapping {}
+
+impl ShmMapping {
+    fn open_or_create(name: &str, size: usize) -> Result<Self, String> {
+        let mut wide: Vec<u16> = name.encode_utf16().collect();
+        wide.push(0);
+
+        let size_u64 = size as u64;
+        let size_hi = (size_u64 >> 32) as u32;
+        let size_lo = (size_u64 & 0xFFFF_FFFF) as u32;
+
+        unsafe {
+            let handle = CreateFileMappingW(
+                INVALID_HANDLE_VALUE as *mut c_void,
+                null(),
+                PAGE_READWRITE,
+                size_hi,
+                size_lo,
+                wide.as_ptr(),
+            );
+            if handle.is_null() {
+                return Err(format!("CreateFileMappingW({name}) failed: {}", GetLastError()));
+            }
+            let ptr = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, size) as *mut u8;
+            if ptr.is_null() {
+                let err = GetLastError();
+                CloseHandle(handle);
+                return Err(format!("MapViewOfFile({name}) failed: {err}"));
+            }
+            Ok(Self { handle, ptr, size })
+        }
+    }
+
+    #[inline]
+    fn base(&self) -> *mut u8 {
+        self.ptr
+    }
+}
+
+impl Drop for ShmMapping {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.ptr.is_null() {
+                UnmapViewOfFile(self.ptr as *const c_void);
+                self.ptr = null_mut();
+            }
+            if !self.handle.is_null() {
+                CloseHandle(self.handle);
+                self.handle = null_mut();
+            }
+        }
+    }
+}
+
+pub struct ShmVideoWriter {
+    map: ShmMapping,
+}
+
+impl ShmVideoWriter {
+    pub fn open_default() -> Result<Self, String> {
+        Self::open_named(VIDEO_SHM_NAME)
+    }
+
+    pub fn open_named(name: &str) -> Result<Self, String> {
+        let map = ShmMapping::open_or_create(name, VIDEO_SHM_TOTAL_BYTES)?;
+        let hdr = unsafe { &*(map.base() as *const VideoShmHeader) };
+        if hdr.magic.load(Ordering::Acquire) != VIDEO_MAGIC {
+            hdr.state.store(STATE_IDLE, Ordering::Relaxed);
+            hdr.write_seq.store(0, Ordering::Relaxed);
+            hdr.heartbeat_ms.store(0, Ordering::Relaxed);
+            hdr.width.store(1920, Ordering::Relaxed);
+            hdr.height.store(1080, Ordering::Relaxed);
+            hdr.fps.store(60, Ordering::Relaxed);
+            hdr.format.store(PIX_FMT_NV12, Ordering::Relaxed);
+            hdr.frame_ts_100ns.store(0, Ordering::Relaxed);
+            hdr.magic.store(VIDEO_MAGIC, Ordering::Release);
+        }
+        Ok(Self { map })
+    }
+
+    #[inline]
+    fn header(&self) -> &VideoShmHeader {
+        unsafe { &*(self.map.base() as *const VideoShmHeader) }
+    }
+
+    /// Writes planar NV12 (`y_ptr` + interleaved `uv_ptr`) into the next triple-buffer slot.
+    ///
+    /// # Safety
+    /// Caller must guarantee `y_ptr` is readable for at least `height * y_stride` bytes and
+    /// `uv_ptr` is readable for at least `(height / 2) * uv_stride` bytes.
+    pub unsafe fn write_nv12_planes(
+        &self,
+        width: u32,
+        height: u32,
+        fps: u32,
+        y_ptr: *const u8,
+        y_stride: usize,
+        uv_ptr: *const u8,
+        uv_stride: usize,
+    ) -> bool {
+        if width < 2
+            || height < 2
+            || (width & 1) != 0
+            || (height & 1) != 0
+            || width > MAX_VIDEO_WIDTH
+            || height > MAX_VIDEO_HEIGHT
+            || y_ptr.is_null()
+            || uv_ptr.is_null()
+        {
+            return false;
+        }
+        let w = width as usize;
+        let h = height as usize;
+        if y_stride < w || uv_stride < w {
+            return false;
+        }
+
+        let needed = (w * h * 3) / 2;
+        if needed > MAX_SLOT_BYTES {
+            return false;
+        }
+
+        let hdr = self.header();
+        let next_seq = hdr.write_seq.load(Ordering::Relaxed).saturating_add(1);
+        let slot_idx = (next_seq as usize) % VIDEO_SLOT_COUNT;
+        let slot_offset = HEADER_BYTES + slot_idx * MAX_SLOT_BYTES;
+        if slot_offset + needed > self.map.size {
+            return false;
+        }
+        let dst_y = self.map.base().add(slot_offset);
+
+        if y_stride == w {
+            copy_nonoverlapping(y_ptr, dst_y, w * h);
+        } else {
+            for row in 0..h {
+                copy_nonoverlapping(y_ptr.add(row * y_stride), dst_y.add(row * w), w);
+            }
+        }
+
+        let dst_uv = dst_y.add(w * h);
+        let uv_rows = h / 2;
+        if uv_stride == w {
+            copy_nonoverlapping(uv_ptr, dst_uv, w * uv_rows);
+        } else {
+            for row in 0..uv_rows {
+                copy_nonoverlapping(uv_ptr.add(row * uv_stride), dst_uv.add(row * w), w);
+            }
+        }
+
+        let now = now_tick_ms();
+        hdr.magic.store(VIDEO_MAGIC, Ordering::Relaxed);
+        hdr.width.store(width, Ordering::Relaxed);
+        hdr.height.store(height, Ordering::Relaxed);
+        hdr.fps.store(fps.max(1), Ordering::Relaxed);
+        hdr.format.store(PIX_FMT_NV12, Ordering::Relaxed);
+        hdr.frame_ts_100ns.store(now.saturating_mul(10_000), Ordering::Relaxed);
+        hdr.heartbeat_ms.store(now, Ordering::Relaxed);
+        hdr.state.store(STATE_STREAMING, Ordering::Relaxed);
+        fence(Ordering::Release);
+        hdr.write_seq.store(next_seq, Ordering::Release);
+        true
+    }
+
+    pub fn mark_stopped(&self) {
+        let hdr = self.header();
+        hdr.state.store(STATE_IDLE, Ordering::Release);
+        hdr.heartbeat_ms.store(0, Ordering::Release);
+    }
+}
+
+pub struct ShmVideoReader {
+    map: ShmMapping,
+}
+
+impl ShmVideoReader {
+    pub fn open_default() -> Result<Self, String> {
+        Self::open_named(VIDEO_SHM_NAME)
+    }
+
+    pub fn open_named(name: &str) -> Result<Self, String> {
+        let map = ShmMapping::open_or_create(name, VIDEO_SHM_TOTAL_BYTES)?;
+        Ok(Self { map })
+    }
+
+    #[inline]
+    fn header(&self) -> &VideoShmHeader {
+        unsafe { &*(self.map.base() as *const VideoShmHeader) }
+    }
+
+    pub fn peek_telemetry(&self) -> VideoTelemetry {
+        let hdr = self.header();
+        if hdr.magic.load(Ordering::Acquire) != VIDEO_MAGIC {
+            return VideoTelemetry::default();
+        }
+        let state = hdr.state.load(Ordering::Acquire);
+        let hb = hdr.heartbeat_ms.load(Ordering::Acquire);
+        let seq = hdr.write_seq.load(Ordering::Acquire);
+        let now = now_tick_ms();
+        let fresh = state == STATE_STREAMING
+            && seq > 0
+            && hb > 0
+            && now.saturating_sub(hb) <= TELEMETRY_TIMEOUT_MS;
+        VideoTelemetry {
+            active: fresh,
+            width: hdr.width.load(Ordering::Acquire),
+            height: hdr.height.load(Ordering::Acquire),
+            fps: hdr.fps.load(Ordering::Acquire),
+            seq,
+        }
+    }
+
+    /// Reads the latest active NV12 frame into `out_buf` (resized automatically).
+    /// Returns `Some((width, height, seq))` if an active frame is available.
+    pub fn read_latest_nv12(&self, out_buf: &mut Vec<u8>) -> Option<(u32, u32, u64)> {
+        let hdr = self.header();
+        if hdr.magic.load(Ordering::Acquire) != VIDEO_MAGIC {
+            return None;
+        }
+        for _attempt in 0..2 {
+            let state = hdr.state.load(Ordering::Acquire);
+            let hb = hdr.heartbeat_ms.load(Ordering::Acquire);
+            let seq_before = hdr.write_seq.load(Ordering::Acquire);
+            let now = now_tick_ms();
+            if state != STATE_STREAMING
+                || seq_before == 0
+                || hb == 0
+                || now.saturating_sub(hb) > TELEMETRY_TIMEOUT_MS
+            {
+                return None;
+            }
+            let w = hdr.width.load(Ordering::Acquire);
+            let h = hdr.height.load(Ordering::Acquire);
+            let fmt = hdr.format.load(Ordering::Acquire);
+            if fmt != PIX_FMT_NV12
+                || w < 2
+                || h < 2
+                || (w & 1) != 0
+                || (h & 1) != 0
+                || w > MAX_VIDEO_WIDTH
+                || h > MAX_VIDEO_HEIGHT
+            {
+                return None;
+            }
+
+            let bytes = (w as usize * h as usize * 3) / 2;
+            if bytes > MAX_SLOT_BYTES {
+                return None;
+            }
+            let slot_idx = (seq_before as usize) % VIDEO_SLOT_COUNT;
+            let slot_offset = HEADER_BYTES + slot_idx * MAX_SLOT_BYTES;
+            if slot_offset + bytes > self.map.size {
+                return None;
+            }
+
+            out_buf.resize(bytes, 0);
+            unsafe {
+                let src = self.map.base().add(slot_offset);
+                copy_nonoverlapping(src, out_buf.as_mut_ptr(), bytes);
+            }
+            fence(Ordering::Acquire);
+            let seq_after = hdr.write_seq.load(Ordering::Acquire);
+            if seq_after.saturating_sub(seq_before) < 2
+                && hdr.width.load(Ordering::Acquire) == w
+                && hdr.height.load(Ordering::Acquire) == h
+            {
+                return Some((w, h, seq_before));
+            }
+        }
+        None
+    }
+}
+
+pub struct ShmAudioWriter {
+    map: ShmMapping,
+}
+
+impl ShmAudioWriter {
+    pub fn open_default() -> Result<Self, String> {
+        Self::open_named(AUDIO_SHM_NAME)
+    }
+
+    pub fn open_named(name: &str) -> Result<Self, String> {
+        let map = ShmMapping::open_or_create(name, AUDIO_SHM_TOTAL_BYTES)?;
+        let hdr = unsafe { &*(map.base() as *const AudioShmHeader) };
+        if hdr.magic.load(Ordering::Acquire) != AUDIO_MAGIC {
+            hdr.state.store(STATE_IDLE, Ordering::Relaxed);
+            hdr.write_frame_pos.store(0, Ordering::Relaxed);
+            hdr.heartbeat_ms.store(0, Ordering::Relaxed);
+            hdr.sample_rate.store(AUDIO_SAMPLE_RATE, Ordering::Relaxed);
+            hdr.channels.store(AUDIO_CHANNELS, Ordering::Relaxed);
+            hdr.magic.store(AUDIO_MAGIC, Ordering::Release);
+        }
+        Ok(Self { map })
+    }
+
+    #[inline]
+    fn header(&self) -> &AudioShmHeader {
+        unsafe { &*(self.map.base() as *const AudioShmHeader) }
+    }
+
+    /// Writes interleaved stereo i16 (`L, R, L, R, ...`) frames into the lock-free ring buffer.
+    pub fn write_s16_stereo(&self, interleaved_stereo: &[i16]) {
+        let frames = interleaved_stereo.len() / 2;
+        if frames == 0 {
+            return;
+        }
+        let hdr = self.header();
+        let ring_base = unsafe { self.map.base().add(HEADER_BYTES) as *mut i16 };
+
+        let write_pos = hdr.write_frame_pos.load(Ordering::Relaxed);
+        let mut src_off = 0usize;
+        let mut rem = frames;
+        let mut cur_pos = write_pos;
+
+        while rem > 0 {
+            let ring_idx = (cur_pos as usize) % AUDIO_RING_FRAMES;
+            let chunk_frames = rem.min(AUDIO_RING_FRAMES - ring_idx);
+            unsafe {
+                copy_nonoverlapping(
+                    interleaved_stereo.as_ptr().add(src_off * 2),
+                    ring_base.add(ring_idx * 2),
+                    chunk_frames * 2,
+                );
+            }
+            src_off += chunk_frames;
+            cur_pos += chunk_frames as u64;
+            rem -= chunk_frames;
+        }
+
+        let now = now_tick_ms();
+        hdr.magic.store(AUDIO_MAGIC, Ordering::Relaxed);
+        hdr.sample_rate.store(AUDIO_SAMPLE_RATE, Ordering::Relaxed);
+        hdr.channels.store(AUDIO_CHANNELS, Ordering::Relaxed);
+        hdr.heartbeat_ms.store(now, Ordering::Relaxed);
+        hdr.state.store(STATE_STREAMING, Ordering::Relaxed);
+        fence(Ordering::Release);
+        hdr.write_frame_pos.store(cur_pos, Ordering::Release);
+    }
+
+    /// Converts raw PCM (`S16LSB` or `F32LSB`, arbitrary channel count & sample rate) to 48kHz stereo i16 and writes.
+    pub fn write_pcm_converted(
+        &self,
+        src_freq: i32,
+        src_channels: u8,
+        is_float: bool,
+        data: &[u8],
+        scratch: &mut Vec<i16>,
+    ) {
+        let ch = src_channels as usize;
+        if src_freq <= 0 || ch == 0 {
+            return;
+        }
+        let sample_bytes = if is_float { 4 } else { 2 };
+        let frame_bytes = ch * sample_bytes;
+        let in_frames = data.len() / frame_bytes;
+        if in_frames == 0 {
+            return;
+        }
+
+        scratch.clear();
+        if src_freq as u32 == AUDIO_SAMPLE_RATE && !is_float && ch == 2 {
+            let ptr = data.as_ptr();
+            // Copy aligned safely even if `data` is arbitrary byte alignment.
+            scratch.reserve(in_frames * 2);
+            for i in 0..in_frames {
+                let b = i * 4;
+                let l = i16::from_le_bytes([unsafe { *ptr.add(b) }, unsafe { *ptr.add(b + 1) }]);
+                let r = i16::from_le_bytes([unsafe { *ptr.add(b + 2) }, unsafe { *ptr.add(b + 3) }]);
+                scratch.push(l);
+                scratch.push(r);
+            }
+            self.write_s16_stereo(scratch);
+            return;
+        }
+
+        let read_sample_i16 = |frame_idx: usize, c: usize| -> i16 {
+            let off = frame_idx * frame_bytes + c * sample_bytes;
+            if is_float {
+                let f = f32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
+                (f.clamp(-1.0, 1.0) * 32767.0).round() as i16
+            } else {
+                i16::from_le_bytes([data[off], data[off + 1]])
+            }
+        };
+
+        let out_frames = if src_freq as u32 == AUDIO_SAMPLE_RATE {
+            in_frames
+        } else {
+            ((in_frames as u64 * AUDIO_SAMPLE_RATE as u64) / (src_freq as u64)).max(1) as usize
+        };
+        scratch.reserve(out_frames * 2);
+        for oi in 0..out_frames {
+            let si = if src_freq as u32 == AUDIO_SAMPLE_RATE {
+                oi
+            } else {
+                ((oi * in_frames) / out_frames).min(in_frames - 1)
+            };
+            let l = read_sample_i16(si, 0);
+            let r = if ch >= 2 { read_sample_i16(si, 1) } else { l };
+            scratch.push(l);
+            scratch.push(r);
+        }
+        self.write_s16_stereo(scratch);
+    }
+
+    pub fn mark_stopped(&self) {
+        let hdr = self.header();
+        hdr.state.store(STATE_IDLE, Ordering::Release);
+        hdr.heartbeat_ms.store(0, Ordering::Release);
+    }
+}
+
+pub struct ShmAudioReader {
+    map: ShmMapping,
+}
+
+impl ShmAudioReader {
+    pub fn open_default() -> Result<Self, String> {
+        Self::open_named(AUDIO_SHM_NAME)
+    }
+
+    pub fn open_named(name: &str) -> Result<Self, String> {
+        let map = ShmMapping::open_or_create(name, AUDIO_SHM_TOTAL_BYTES)?;
+        Ok(Self { map })
+    }
+
+    #[inline]
+    fn header(&self) -> &AudioShmHeader {
+        unsafe { &*(self.map.base() as *const AudioShmHeader) }
+    }
+
+    /// Reads exact `out_stereo_i16.len() / 2` stereo frames into `out_stereo_i16` without mutating
+    /// shared header state (multi-reader safe). Pads remainder or inactive periods with 0 silence.
+    pub fn read_s16_stereo(&self, read_cursor: &mut u64, out_stereo_i16: &mut [i16]) -> bool {
+        let frames_needed = out_stereo_i16.len() / 2;
+        if frames_needed == 0 {
+            return false;
+        }
+        let hdr = self.header();
+        if hdr.magic.load(Ordering::Acquire) != AUDIO_MAGIC {
+            out_stereo_i16.fill(0);
+            return false;
+        }
+        let state = hdr.state.load(Ordering::Acquire);
+        let hb = hdr.heartbeat_ms.load(Ordering::Acquire);
+        let write_pos = hdr.write_frame_pos.load(Ordering::Acquire);
+        let now = now_tick_ms();
+        if state != STATE_STREAMING
+            || write_pos == 0
+            || hb == 0
+            || now.saturating_sub(hb) > TELEMETRY_TIMEOUT_MS
+        {
+            out_stereo_i16.fill(0);
+            return false;
+        }
+
+        fence(Ordering::Acquire);
+        if *read_cursor == 0
+            || *read_cursor > write_pos
+            || write_pos.saturating_sub(*read_cursor) > 2400
+        {
+            // Keep ~10ms buffer cushion (480 frames @ 48kHz) on initial sync or overflow.
+            *read_cursor = write_pos.saturating_sub(480);
+        }
+
+        let avail = (write_pos - *read_cursor) as usize;
+        let take = avail.min(frames_needed);
+        let ring_base = unsafe { self.map.base().add(HEADER_BYTES) as *const i16 };
+
+        let mut dst_off = 0usize;
+        let mut rem = take;
+        let mut cur = *read_cursor;
+        while rem > 0 {
+            let ring_idx = (cur as usize) % AUDIO_RING_FRAMES;
+            let chunk_frames = rem.min(AUDIO_RING_FRAMES - ring_idx);
+            unsafe {
+                copy_nonoverlapping(
+                    ring_base.add(ring_idx * 2),
+                    out_stereo_i16.as_mut_ptr().add(dst_off * 2),
+                    chunk_frames * 2,
+                );
+            }
+            dst_off += chunk_frames;
+            cur += chunk_frames as u64;
+            rem -= chunk_frames;
+        }
+
+        if take < frames_needed {
+            out_stereo_i16[take * 2..frames_needed * 2].fill(0);
+        }
+        *read_cursor += take as u64;
+        true
+    }
+}
+
+pub fn mark_all_shm_stopped() {
+    if let Ok(v) = ShmVideoWriter::open_default() {
+        v.mark_stopped();
+    }
+    if let Ok(a) = ShmAudioWriter::open_default() {
+        a.mark_stopped();
+    }
+}
+
+pub fn peek_default_video_telemetry() -> VideoTelemetry {
+    match ShmVideoReader::open_default() {
+        Ok(r) => r.peek_telemetry(),
+        Err(_) => VideoTelemetry::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_shm_handles_stride_and_mark_stopped() {
+        let name = format!("Local\\LANStream_Test_Vid_{}", std::process::id());
+        let writer = ShmVideoWriter::open_named(&name).unwrap();
+        let reader = ShmVideoReader::open_named(&name).unwrap();
+
+        let w = 64u32;
+        let h = 32u32;
+        let y_stride = 80usize;
+        let uv_stride = 96usize;
+        let mut y_plane = vec![0u8; h as usize * y_stride];
+        let mut uv_plane = vec![0u8; (h as usize / 2) * uv_stride];
+
+        for r in 0..h as usize {
+            for c in 0..w as usize {
+                y_plane[r * y_stride + c] = ((r + c) & 0xFF) as u8;
+            }
+            // Put sentinel in padding bytes beyond `w`
+            for c in w as usize..y_stride {
+                y_plane[r * y_stride + c] = 0xAA;
+            }
+        }
+        for r in 0..(h as usize / 2) {
+            for c in 0..w as usize {
+                uv_plane[r * uv_stride + c] = if (c & 1) == 0 { 110 } else { 145 };
+            }
+        }
+
+        assert!(unsafe {
+            writer.write_nv12_planes(w, h, 120, y_plane.as_ptr(), y_stride, uv_plane.as_ptr(), uv_stride)
+        });
+
+        let tel = reader.peek_telemetry();
+        assert!(tel.active);
+        assert_eq!(tel.width, 64);
+        assert_eq!(tel.height, 32);
+        assert_eq!(tel.fps, 120);
+        assert_eq!(tel.seq, 1);
+
+        let mut out = Vec::new();
+        let (rw, rh, seq) = reader.read_latest_nv12(&mut out).expect("Should read NV12 frame");
+        assert_eq!((rw, rh, seq), (64, 32, 1));
+        assert_eq!(out.len(), (64 * 32 * 3) / 2);
+        assert_eq!(out[0], 0);
+        assert_eq!(out[63], 63);
+        assert_eq!(out[64], 1); // row 1 col 0, not padding 0xAA!
+        assert_eq!(out[64 * 32], 110);
+        assert_eq!(out[64 * 32 + 1], 145);
+
+        writer.mark_stopped();
+        assert!(!reader.peek_telemetry().active);
+        assert!(reader.read_latest_nv12(&mut out).is_none());
+    }
+
+    #[test]
+    fn audio_ring_wraps_cleanly_for_multiple_readers() {
+        let name = format!("Local\\LANStream_Test_Aud_{}", std::process::id());
+        let writer = ShmAudioWriter::open_named(&name).unwrap();
+        let r1 = ShmAudioReader::open_named(&name).unwrap();
+        let r2 = ShmAudioReader::open_named(&name).unwrap();
+
+        // Advance near 65536 boundary so next write wraps across the end of ring buffer.
+        let warmup = vec![123i16; (AUDIO_RING_FRAMES - 200) * 2];
+        writer.write_s16_stereo(&warmup);
+
+        let mut batch = Vec::with_capacity(480 * 2);
+        for i in 0..480i16 {
+            batch.push(i + 1);
+            batch.push(-(i + 1));
+        }
+        writer.write_s16_stereo(&batch);
+
+        let mut c1 = 0u64;
+        let mut c2 = 0u64;
+        let mut out1 = vec![0i16; 480 * 2];
+        let mut out2 = vec![0i16; 480 * 2];
+        assert!(r1.read_s16_stereo(&mut c1, &mut out1));
+        assert!(r2.read_s16_stereo(&mut c2, &mut out2));
+        assert_eq!(out1, batch);
+        assert_eq!(out2, batch);
+
+        // Next read with no new writes returns true? Active, pads silence.
+        writer.mark_stopped();
+        assert!(!r1.read_s16_stereo(&mut c1, &mut out1));
+        assert!(out1.iter().all(|&s| s == 0));
+    }
+}

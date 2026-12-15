@@ -17,7 +17,7 @@ use eframe::egui::{
 };
 use engine::{
     get_app_data_dir, resolve_capture_method, resolve_encoder_method, resolve_vendor_paths,
-    ReceiverLaunchOpts, ReceiverSession, SenderSession, VendorPaths, RECEIVER_FEED_TITLE,
+    ReceiverLaunchOpts, ReceiverSession, SenderSession, VendorPaths,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -33,9 +33,10 @@ use theme::{
     DECK, FG, FG_DIM, FG_MUTE, HAIR, OK, PANEL, PANEL_HI, RADIUS_CTRL, RED, RED_TEXT, WELL,
 };
 use win_native::{
-    check_firewall_ready, detect_gpus_and_displays, get_windows_build_number,
-    install_firewall_rules, is_process_elevated, list_audio_render_endpoints, list_lan_interfaces,
-    pick_preferred_vb_cable, GpuDisplayReport, LanInterface, SingleInstanceGuard,
+    check_firewall_ready, check_vcam_registered, detect_gpus_and_displays,
+    get_windows_build_number, install_firewall_rules, is_process_elevated,
+    list_audio_render_endpoints, list_lan_interfaces, pick_preferred_vb_cable, register_vcam_dll,
+    GpuDisplayReport, LanInterface, SingleInstanceGuard,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,7 +59,11 @@ fn default_bitrate_mbps() -> u32 {
 }
 
 fn default_audio_device() -> String {
-    "default".to_owned()
+    "vcam".to_owned()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +85,8 @@ struct AppSettings {
     manual_ip: String,
     #[serde(default)]
     auto_start_sender: bool,
+    #[serde(default = "default_true")]
+    virtual_capture_card: bool,
     #[serde(default)]
     transport_mode: transport::TransportMode,
 }
@@ -89,6 +96,7 @@ struct SystemSnapshot {
     win_build: u32,
     elevated: bool,
     firewall_ready: bool,
+    vcam_ready: bool,
     hw: GpuDisplayReport,
     nics: Vec<LanInterface>,
     audio_endpoints: Vec<String>,
@@ -100,6 +108,7 @@ impl SystemSnapshot {
         let win_build = get_windows_build_number();
         let elevated = is_process_elevated();
         let firewall_ready = check_firewall_ready();
+        let vcam_ready = check_vcam_registered();
         let hw = detect_gpus_and_displays();
         let nics = list_lan_interfaces();
         let audio_endpoints = list_audio_render_endpoints();
@@ -108,6 +117,7 @@ impl SystemSnapshot {
             win_build,
             elevated,
             firewall_ready,
+            vcam_ready,
             hw,
             nics,
             audio_endpoints,
@@ -131,6 +141,10 @@ enum UiEvent {
     Error(String),
     CapabilitiesRefreshed(SystemSnapshot),
     FirewallDone {
+        result: Result<bool, String>,
+        silent: bool,
+    },
+    VcamRegistered {
         result: Result<bool, String>,
         silent: bool,
     },
@@ -215,18 +229,20 @@ fn load_or_default_settings(caps: &SystemSnapshot, mode_override: Option<TabMode
         resolution: default_resolution(),
         fps: default_fps(),
         bitrate_mbps: if has_wired { 50 } else { 35 },
-        audio_device: caps
-            .vb_cable
-            .clone()
-            .unwrap_or_else(default_audio_device),
+        audio_device: default_audio_device(),
         manual_ip: String::new(),
         auto_start_sender: false,
+        virtual_capture_card: true,
         transport_mode: transport::TransportMode::default(),
     };
 
     if let Ok(raw) = std::fs::read_to_string(&path) {
         if let Ok(saved) = serde_json::from_str::<AppSettings>(&raw) {
             cfg = saved;
+            if !raw.contains("virtual_capture_card") {
+                cfg.virtual_capture_card = true;
+                cfg.audio_device = default_audio_device();
+            }
             if cfg.host_id.trim().is_empty() {
                 cfg.host_id = default_host_id;
             }
@@ -239,13 +255,14 @@ fn load_or_default_settings(caps: &SystemSnapshot, mode_override: Option<TabMode
                     }
                 }
             }
-            if let Some(ref cable) = caps.vb_cable {
-                if cfg.audio_device.is_empty()
-                    || (cfg.audio_device != "default"
-                        && !caps.audio_endpoints.contains(&cfg.audio_device))
-                {
-                    cfg.audio_device = cable.clone();
-                }
+            if cfg.audio_device != "vcam"
+                && cfg.audio_device != "default"
+                && (cfg.audio_device.is_empty() || !caps.audio_endpoints.contains(&cfg.audio_device))
+            {
+                cfg.audio_device = caps
+                    .vb_cable
+                    .clone()
+                    .unwrap_or_else(default_audio_device);
             }
             if caps.hw.displays.len() <= 1
                 || (!cfg.output_name.is_empty()
@@ -317,6 +334,8 @@ struct LanStreamApp {
     receiver_busy: bool,
     receiver_connected: bool,
     receiver_status_detail: String,
+    shm_reader: Option<lanstream_shm::ShmVideoReader>,
+    vcam_telemetry: lanstream_shm::VideoTelemetry,
     logs: Vec<String>,
     banner_error: Option<String>,
     update_state: UpdateUiState,
@@ -355,6 +374,8 @@ impl LanStreamApp {
             receiver_busy: false,
             receiver_connected: false,
             receiver_status_detail: "Sẵn sàng".to_owned(),
+            shm_reader: lanstream_shm::ShmVideoReader::open_default().ok(),
+            vcam_telemetry: lanstream_shm::VideoTelemetry::default(),
             logs: Vec::new(),
             banner_error: None,
             update_state: UpdateUiState::Idle,
@@ -372,6 +393,9 @@ impl LanStreamApp {
         if !app.smoke_mode && app.screenshot.is_none() {
             if !app.caps.firewall_ready && app.caps.elevated {
                 app.spawn_install_firewall(true);
+            }
+            if !app.caps.vcam_ready && app.caps.elevated {
+                app.spawn_register_vcam(true);
             }
             if app.settings.mode == TabMode::Receiver {
                 app.ensure_scanner_started();
@@ -453,6 +477,16 @@ impl LanStreamApp {
         thread::spawn(move || {
             let result = install_firewall_rules(&app_exe, &sun_exe, &moon_exe, elevated);
             let _ = tx.send(UiEvent::FirewallDone { result, silent });
+        });
+    }
+
+    fn spawn_register_vcam(&mut self, silent: bool) {
+        let tx = self.tx.clone();
+        let vcam_dll = self.vendor.vcam_dll.clone();
+        let elevated = self.caps.elevated;
+        thread::spawn(move || {
+            let result = register_vcam_dll(&vcam_dll, elevated);
+            let _ = tx.send(UiEvent::VcamRegistered { result, silent });
         });
     }
 
@@ -661,6 +695,7 @@ impl LanStreamApp {
 
         let tx = self.tx.clone();
         let moon_exe = self.vendor.moonlight_exe.clone();
+        let tap_dll = self.vendor.tap_dll.clone();
         let cfg = self.settings.clone();
         let client_name = local_computer_name();
         let available_audio = self.caps.audio_endpoints.clone();
@@ -699,6 +734,7 @@ impl LanStreamApp {
                 ReceiverLaunchOpts {
                     host: target_host,
                     client_name,
+                    tap_dll,
                     width,
                     height,
                     fps: cfg.fps,
@@ -707,6 +743,7 @@ impl LanStreamApp {
                     video_codec: "H.264".to_owned(),
                     audio_device: cfg.audio_device.clone(),
                     available_audio,
+                    virtual_capture_card: cfg.virtual_capture_card,
                     prevent_minimize_freeze: true,
                     auto_reconnect: true,
                 },
@@ -763,6 +800,19 @@ impl LanStreamApp {
                     }
                 }
                 UiEvent::FirewallDone { result: Err(e), silent } => {
+                    if !silent {
+                        self.banner_error = Some(e);
+                    }
+                }
+                UiEvent::VcamRegistered { result: Ok(ok), silent } => {
+                    self.caps.vcam_ready = ok;
+                    if ok {
+                        self.push_log("Đã kích hoạt thiết bị LANStream Capture Card thành công.".to_owned());
+                    } else if !silent {
+                        self.push_log("Chưa xác nhận được driver LANStream Capture Card.".to_owned());
+                    }
+                }
+                UiEvent::VcamRegistered { result: Err(e), silent } => {
                     if !silent {
                         self.banner_error = Some(e);
                     }
@@ -1088,7 +1138,7 @@ impl LanStreamApp {
                     ui.add_space(12.0);
                     let tabs = [
                         (TabMode::Sender, "Máy 1: Phát Tín Hiệu"),
-                        (TabMode::Receiver, "Máy 2: Thu & Bắt Live"),
+                        (TabMode::Receiver, "Máy 2: Capture Card Không Dây"),
                     ];
                     for (tab, label) in tabs {
                         let active = self.settings.mode == tab;
@@ -1101,7 +1151,7 @@ impl LanStreamApp {
                             .fill(fill)
                             .stroke(Stroke::NONE)
                             .rounding(Rounding::ZERO)
-                            .min_size(Vec2::new(172.0, 30.0)),
+                            .min_size(Vec2::new(204.0, 30.0)),
                         );
                         if active {
                             let r = resp.rect;
@@ -1552,29 +1602,70 @@ impl LanStreamApp {
                     });
 
                     ui.add_space(6.0);
-                    ui.label(RichText::new("Đầu ra Âm thanh").color(FG_DIM).size(11.5));
-                    let aud_lbl = if self.settings.audio_device == "default" {
-                        "Loa mặc định Windows".to_owned()
-                    } else {
-                        self.settings.audio_device.clone()
-                    };
-                    ComboBox::from_id_salt("rec_audio")
-                        .width(ui.available_width())
-                        .selected_text(truncate_text(&aud_lbl, 44))
-                        .show_ui(ui, |ui| {
-                            for ep in &self.caps.audio_endpoints {
+                    ui.columns(2, |c| {
+                        c[0].label(RichText::new("Chế độ xuất").color(FG_DIM).size(11.5));
+                        let out_lbl = if self.settings.virtual_capture_card {
+                            "Capture Card Ảo (Ẩn cửa sổ)"
+                        } else {
+                            "Capture Card + Cửa sổ xem"
+                        };
+                        ComboBox::from_id_salt("rec_out_mode")
+                            .width(c[0].available_width())
+                            .selected_text(truncate_text(out_lbl, 26))
+                            .show_ui(&mut c[0], |ui| {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.settings.virtual_capture_card,
+                                        true,
+                                        "Capture Card Ảo (Ẩn cửa sổ)",
+                                    )
+                                    .changed()
+                                {
+                                    save_settings(&self.settings);
+                                }
+                                if ui
+                                    .selectable_value(
+                                        &mut self.settings.virtual_capture_card,
+                                        false,
+                                        "Capture Card + Cửa sổ xem",
+                                    )
+                                    .changed()
+                                {
+                                    save_settings(&self.settings);
+                                }
+                            });
+
+                        c[1].label(RichText::new("Đầu ra Âm thanh").color(FG_DIM).size(11.5));
+                        let aud_lbl = if self.settings.audio_device == "vcam" {
+                            "Capture Card Ảo (Tắt loa Máy 2)".to_owned()
+                        } else if self.settings.audio_device == "default" {
+                            "Loa mặc định Windows".to_owned()
+                        } else {
+                            self.settings.audio_device.clone()
+                        };
+                        ComboBox::from_id_salt("rec_audio")
+                            .width(c[1].available_width())
+                            .selected_text(truncate_text(&aud_lbl, 26))
+                            .show_ui(&mut c[1], |ui| {
                                 ui.selectable_value(
                                     &mut self.settings.audio_device,
-                                    ep.clone(),
-                                    ep,
+                                    "vcam".to_owned(),
+                                    "Capture Card Ảo (Tắt loa Máy 2)",
                                 );
-                            }
-                            ui.selectable_value(
-                                &mut self.settings.audio_device,
-                                "default".to_owned(),
-                                "Loa mặc định Windows",
-                            );
-                        });
+                                for ep in &self.caps.audio_endpoints {
+                                    ui.selectable_value(
+                                        &mut self.settings.audio_device,
+                                        ep.clone(),
+                                        ep,
+                                    );
+                                }
+                                ui.selectable_value(
+                                    &mut self.settings.audio_device,
+                                    "default".to_owned(),
+                                    "Loa mặc định Windows",
+                                );
+                            });
+                    });
                 });
 
                 ui.add_space(10.0);
@@ -1615,24 +1706,43 @@ impl LanStreamApp {
                 );
                 ui.add_space(6.0);
 
+                let (drv_txt, drv_led) = if self.caps.vcam_ready {
+                    ("ĐÃ SẴN SÀNG".to_owned(), OK)
+                } else {
+                    ("CHƯA ĐĂNG KÝ".to_owned(), AMBER)
+                };
+                let (sig_txt, sig_led) = if self.vcam_telemetry.active {
+                    (
+                        format!(
+                            "{}x{} @ {} FPS (NV12)",
+                            self.vcam_telemetry.width,
+                            self.vcam_telemetry.height,
+                            self.vcam_telemetry.fps
+                        ),
+                        OK,
+                    )
+                } else {
+                    ("Chờ tín hiệu (Standby 1080p60)".to_owned(), FG_MUTE)
+                };
+
                 let rows = vec![
+                    ("Driver Capture Card", drv_txt, Some(drv_led)),
+                    ("Thiết bị Hình", "LANStream Capture Card".to_owned(), None),
                     (
-                        "Nguồn Hình",
-                        format!("Game / Window Capture: {RECEIVER_FEED_TITLE}"),
+                        "Thiết bị Tiếng",
+                        "LANStream Audio (Capture Card)".to_owned(),
                         None,
                     ),
-                    (
-                        "Nguồn Tiếng",
-                        "CABLE Output (VB-Audio Virtual Cable)".to_owned(),
-                        None,
-                    ),
-                    (
-                        "Độ trễ",
-                        "0ms Buffer (Không dùng Virtual Cam)".to_owned(),
-                        None,
-                    ),
+                    ("Tín hiệu Capture", sig_txt, Some(sig_led)),
                 ];
                 draw_kv_table(ui, "Mục", "Giá trị", &rows, None);
+
+                if !self.caps.vcam_ready {
+                    ui.add_space(8.0);
+                    if secondary_button(ui, "Kích hoạt Capture Card", true).clicked() {
+                        self.spawn_register_vcam(false);
+                    }
+                }
             });
         });
     }
@@ -1641,6 +1751,11 @@ impl LanStreamApp {
 impl eframe::App for LanStreamApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
+        if self.settings.mode == TabMode::Receiver {
+            if let Some(ref reader) = self.shm_reader {
+                self.vcam_telemetry = reader.peek_telemetry();
+            }
+        }
         self.draw_topbar(ctx);
 
         egui::CentralPanel::default()

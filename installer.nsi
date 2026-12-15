@@ -4,14 +4,14 @@ SetCompressor /SOLID lzma
 !include "MUI2.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "1.0.0"
+  !define APP_VERSION "1.1.0"
 !endif
 
 Name "LANStream v${APP_VERSION}"
 OutFile "dist\LANStream-Setup-${APP_VERSION}.exe"
 InstallDir "$LOCALAPPDATA\Programs\LANStream"
 InstallDirRegKey HKCU "Software\LANStream" "InstallDir"
-RequestExecutionLevel user
+RequestExecutionLevel highest
 
 !define MUI_ICON "assets\lanstream.ico"
 !define MUI_UNICON "assets\lanstream.ico"
@@ -34,8 +34,16 @@ Section "LANStream" SecMain
   File "target\release\LANStream.exe"
   File "assets\lanstream.ico"
 
+  ; Hot-upgrade safe replacement for DirectShow DLL in case OBS or TikTok has it loaded
+  Delete "$INSTDIR\lanstream_vcam64.dll.old"
+  IfFileExists "$INSTDIR\lanstream_vcam64.dll" 0 +2
+    Rename "$INSTDIR\lanstream_vcam64.dll" "$INSTDIR\lanstream_vcam64.dll.old"
+  File "target\release\lanstream_vcam64.dll"
+  File "target\release\lanstream_tap.dll"
+
   SetOutPath "$INSTDIR\vendor\moonlight"
   File /r /x "Moonlight Game Streaming Project" /x "Moonlight.ini" "vendor\moonlight\*.*"
+  File "/oname=discord-rpc.dll" "target\release\lanstream_tap.dll"
 
   SetOutPath "$INSTDIR\vendor\streamer"
   File /r /x "sunshinesvc.exe" "vendor\streamer\*.*"
@@ -54,6 +62,9 @@ Section "LANStream" SecMain
 
   CreateShortcut "$DESKTOP\LANStream.lnk" "$INSTDIR\LANStream.exe" "" "$INSTDIR\lanstream.ico"
   CreateShortcut "$SMPROGRAMS\LANStream.lnk" "$INSTDIR\LANStream.exe" "" "$INSTDIR\lanstream.ico"
+
+  ; Register 64-bit DirectShow Wireless Capture Card and Audio Capture Card filters
+  nsExec::ExecToLog '"$SYSDIR\regsvr32.exe" /s "$INSTDIR\lanstream_vcam64.dll"'
 
   ; Best-effort firewall rules when user installs elevated (app also has 1-click button)
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LANStream App"'
@@ -75,9 +86,14 @@ Section "Uninstall"
   Delete "$DESKTOP\LANStream.lnk"
   Delete "$SMPROGRAMS\LANStream.lnk"
 
+  nsExec::ExecToLog '"$SYSDIR\regsvr32.exe" /u /s "$INSTDIR\lanstream_vcam64.dll"'
+
   RMDir /r "$INSTDIR\vendor"
   Delete "$INSTDIR\LANStream.exe"
   Delete "$INSTDIR\lanstream.ico"
+  Delete "$INSTDIR\lanstream_vcam64.dll"
+  Delete "$INSTDIR\lanstream_vcam64.dll.old"
+  Delete "$INSTDIR\lanstream_tap.dll"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
 

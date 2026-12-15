@@ -236,6 +236,22 @@ extern "system" {
         TokenInformationLength: u32,
         ReturnLength: *mut u32,
     ) -> i32;
+    fn RegOpenKeyExW(
+        hKey: isize,
+        lpSubKey: *const u16,
+        ulOptions: u32,
+        samDesired: u32,
+        phkResult: *mut isize,
+    ) -> i32;
+    fn RegQueryValueExW(
+        hKey: isize,
+        lpValueName: *const u16,
+        lpReserved: *mut u32,
+        lpType: *mut u32,
+        lpData: *mut u8,
+        lpcbData: *mut u32,
+    ) -> i32;
+    fn RegCloseKey(hKey: isize) -> i32;
 }
 
 #[link(name = "user32")]
@@ -1408,6 +1424,163 @@ pub fn spawn_receiver_window_guard(
             thread::sleep(Duration::from_millis(400));
         }
     })
+}
+
+pub fn spawn_headless_window_cloak(pid: u32, stop_flag: Arc<AtomicBool>) -> thread::JoinHandle<()> {
+    struct CloakCtx {
+        target_pid: u32,
+    }
+    extern "system" fn enum_cb(hwnd: *mut c_void, lparam: isize) -> i32 {
+        unsafe {
+            let ctx = &*(lparam as *const CloakCtx);
+            let mut wpid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut wpid);
+            if wpid == ctx.target_pid {
+                let style = GetWindowLongPtrW(hwnd, -16);
+                if (style & 0x4000_0000) == 0 {
+                    let ex = GetWindowLongPtrW(hwnd, -20);
+                    let desired = ex | 0x0008_0000 | 0x0000_0080 | 0x0000_0020 | 0x0800_0000;
+                    if desired != ex {
+                        SetWindowLongPtrW(hwnd, -20, desired);
+                    }
+                    SetLayeredWindowAttributes(hwnd, 0, 0, 0x2);
+                    if IsIconic(hwnd) != 0 {
+                        ShowWindow(hwnd, 4); // SW_SHOWNOACTIVATE
+                    }
+                    SetWindowPos(hwnd, 1, 0, 0, 0, 0, 0x0002 | 0x0001 | 0x0010);
+                }
+            }
+            1
+        }
+    }
+
+    thread::spawn(move || {
+        let ctx = CloakCtx { target_pid: pid };
+        while !stop_flag.load(Ordering::Relaxed) {
+            unsafe {
+                EnumWindows(enum_cb, &ctx as *const CloakCtx as isize);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    })
+}
+
+pub fn inspect_process_windows_cloaked(pid: u32) -> bool {
+    struct CheckCtx {
+        target_pid: u32,
+        all_cloaked: bool,
+    }
+    extern "system" fn enum_cb(hwnd: *mut c_void, lparam: isize) -> i32 {
+        unsafe {
+            let ctx = &mut *(lparam as *mut CheckCtx);
+            let mut wpid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut wpid);
+            if wpid == ctx.target_pid && IsWindowVisible(hwnd) != 0 {
+                let style = GetWindowLongPtrW(hwnd, -16);
+                if (style & 0x4000_0000) == 0 {
+                    let ex = GetWindowLongPtrW(hwnd, -20);
+                    let has_cloak = (ex & (0x0008_0000 | 0x0000_0080)) == (0x0008_0000 | 0x0000_0080);
+                    if !has_cloak || IsIconic(hwnd) != 0 {
+                        ctx.all_cloaked = false;
+                        return 0;
+                    }
+                }
+            }
+            1
+        }
+    }
+
+    let mut ctx = CheckCtx {
+        target_pid: pid,
+        all_cloaked: true,
+    };
+    unsafe {
+        EnumWindows(enum_cb, &mut ctx as *mut CheckCtx as isize);
+    }
+    ctx.all_cloaked
+}
+
+pub fn check_vcam_registered() -> bool {
+    const HKEY_LOCAL_MACHINE: isize = -2147483646;
+    const KEY_READ: u32 = 0x20019;
+
+    unsafe {
+        let inproc_subkey = to_wide(
+            r"SOFTWARE\Classes\CLSID\{B842F6E1-9D31-4E5C-A7F0-19C8E3405001}\InprocServer32",
+        );
+        let mut h_inproc = 0isize;
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, inproc_subkey.as_ptr(), 0, KEY_READ, &mut h_inproc) != 0 {
+            return false;
+        }
+        let mut buf = [0u16; 1024];
+        let mut bytes = (buf.len() * size_of::<u16>()) as u32;
+        let mut val_type = 0u32;
+        let rc = RegQueryValueExW(
+            h_inproc,
+            null(),
+            null_mut(),
+            &mut val_type,
+            buf.as_mut_ptr() as *mut u8,
+            &mut bytes,
+        );
+        RegCloseKey(h_inproc);
+        if rc != 0 || (val_type != 1 && val_type != 2) {
+            return false;
+        }
+        let dll_path = from_wide_fixed(&buf);
+        if dll_path.is_empty() || !Path::new(&dll_path).exists() {
+            return false;
+        }
+
+        let cat_subkey = to_wide(
+            r"SOFTWARE\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\{B842F6E1-9D31-4E5C-A7F0-19C8E3405001}",
+        );
+        let mut h_cat = 0isize;
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, cat_subkey.as_ptr(), 0, KEY_READ, &mut h_cat) != 0 {
+            return false;
+        }
+        RegCloseKey(h_cat);
+        true
+    }
+}
+
+pub fn register_vcam_dll(dll_path: &Path, elevated: bool) -> Result<bool, String> {
+    if !dll_path.exists() {
+        return Err(format!(
+            "Không tìm thấy driver Capture Card: {}",
+            dll_path.display()
+        ));
+    }
+    let dll_str = dll_path.display().to_string();
+    if elevated {
+        let status = Command::new("regsvr32.exe")
+            .args(["/s", &dll_str])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map_err(|e| format!("Chạy regsvr32 thất bại: {e}"))?;
+        if !status.success() {
+            return Err("Không thể đăng ký driver Capture Card với Windows.".to_owned());
+        }
+    } else {
+        let verb = to_wide("runas");
+        let file = to_wide("regsvr32.exe");
+        let params = to_wide(&format!("/s \"{dll_str}\""));
+        unsafe {
+            let mut sei: ShellExecuteInfoW = zeroed();
+            sei.cbSize = size_of::<ShellExecuteInfoW>() as u32;
+            sei.fMask = 0x0000_0040;
+            sei.lpVerb = verb.as_ptr();
+            sei.lpFile = file.as_ptr();
+            sei.lpParameters = params.as_ptr();
+            sei.nShow = 0;
+            if ShellExecuteExW(&mut sei) == 0 || sei.hProcess.is_null() {
+                return Err("Đã hủy cấp quyền Admin cài đặt Capture Card ảo.".to_owned());
+            }
+            WaitForSingleObject(sei.hProcess, 15_000);
+            CloseHandle(sei.hProcess);
+        }
+    }
+    Ok(check_vcam_registered())
 }
 
 pub fn check_firewall_ready() -> bool {

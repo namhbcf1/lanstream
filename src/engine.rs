@@ -3,8 +3,8 @@ use crate::discovery::{
     LAN_PAIR_PORT,
 };
 use crate::win_native::{
-    spawn_pair_window_mask, spawn_receiver_window_guard, winhttp_local_https, JobGuard,
-    CREATE_NO_WINDOW,
+    spawn_headless_window_cloak, spawn_pair_window_mask, spawn_receiver_window_guard,
+    winhttp_local_https, JobGuard, CREATE_NO_WINDOW,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -29,39 +29,75 @@ pub struct VendorPaths {
     pub app_exe: PathBuf,
     pub sunshine_exe: PathBuf,
     pub moonlight_exe: PathBuf,
+    pub vcam_dll: PathBuf,
+    pub tap_dll: PathBuf,
 }
 
 pub fn resolve_vendor_paths() -> VendorPaths {
     let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("LANStream.exe"));
     let exe_dir = exe_path.parent().unwrap_or_else(|| Path::new("."));
 
-    let find_rel = |rel: &str| -> PathBuf {
-        for ancestor in exe_dir.ancestors().take(9) {
-            for candidate in [ancestor.join(rel), ancestor.join("resources").join(rel)] {
-                if candidate.exists() {
-                    return candidate.canonicalize().unwrap_or(candidate);
+    let find_any = |rels: &[&str]| -> PathBuf {
+        for rel in rels {
+            for ancestor in exe_dir.ancestors().take(9) {
+                for candidate in [ancestor.join(rel), ancestor.join("resources").join(rel)] {
+                    if candidate.exists() {
+                        return candidate.canonicalize().unwrap_or(candidate);
+                    }
+                }
+            }
+            if let Ok(cwd) = std::env::current_dir() {
+                for ancestor in cwd.ancestors().take(4) {
+                    let candidate = ancestor.join(rel);
+                    if candidate.exists() {
+                        return candidate.canonicalize().unwrap_or(candidate);
+                    }
                 }
             }
         }
-        if let Ok(cwd) = std::env::current_dir() {
-            for ancestor in cwd.ancestors().take(4) {
-                let candidate = ancestor.join(rel);
-                if candidate.exists() {
-                    return candidate.canonicalize().unwrap_or(candidate);
-                }
-            }
-        }
-        exe_dir.join(rel)
+        exe_dir.join(rels[0])
     };
 
-    let sunshine_exe = find_rel(r"vendor\streamer\sunshine.exe");
-    let moonlight_exe = find_rel(r"vendor\moonlight\Moonlight.exe");
+    let sunshine_exe = find_any(&[r"vendor\streamer\sunshine.exe"]);
+    let moonlight_exe = find_any(&[r"vendor\moonlight\Moonlight.exe"]);
+    let vcam_dll = find_any(&[
+        "lanstream_vcam64.dll",
+        r"target\release\lanstream_vcam64.dll",
+        r"target\debug\lanstream_vcam64.dll",
+    ]);
+    let tap_dll = find_any(&[
+        "lanstream_tap.dll",
+        r"target\release\lanstream_tap.dll",
+        r"target\debug\lanstream_tap.dll",
+        r"vendor\moonlight\discord-rpc.dll",
+    ]);
 
     VendorPaths {
         app_exe: exe_path,
         sunshine_exe,
         moonlight_exe,
+        vcam_dll,
+        tap_dll,
     }
+}
+
+pub fn ensure_moonlight_tap_installed(moonlight_exe: &Path, tap_dll: &Path) -> Result<(), String> {
+    if !tap_dll.exists() {
+        return Ok(());
+    }
+    let Some(moon_dir) = moonlight_exe.parent() else {
+        return Ok(());
+    };
+    let dst = moon_dir.join("discord-rpc.dll");
+    let same = match (fs::read(tap_dll), fs::read(&dst)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if !same {
+        fs::copy(tap_dll, &dst)
+            .map_err(|e| format!("Không đồng bộ được mô-đun bắt khung hình vào Moonlight: {e}"))?;
+    }
+    Ok(())
 }
 
 pub fn get_app_data_dir() -> PathBuf {
@@ -160,6 +196,7 @@ pub fn build_sunshine_config(opts: &SunshineConfigOpts) -> String {
 
     if encoder == "nvenc" {
         lines.push("encoder = nvenc".to_owned());
+        lines.push("av1_mode = 0".to_owned());
         lines.push("nvenc_preset = 1".to_owned());
         lines.push("nvenc_twopass = disabled".to_owned());
         lines.push("nvenc_spatial_aq = disabled".to_owned());
@@ -226,44 +263,51 @@ pub fn submit_sunshine_pin(
     pin: &str,
     client_name: &str,
 ) -> Result<(), String> {
-    if let Ok((200, body)) = winhttp_local_https(admin_port, "GET", "/api/pin", Some((user, pass)), None, 2500) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
-            if let Some(arr) = val.get("pairings").and_then(|v| v.as_array()) {
-                if arr.is_empty() {
-                    return Err("Chưa thấy yêu cầu ghép nối đang chờ trên Máy 1.".to_owned());
-                }
-                for entry in arr {
-                    let Some(id) = entry.get("id").and_then(|v| v.as_str()) else {
-                        continue;
-                    };
-                    let post_body = serde_json::json!({
-                        "pairing_id": id,
-                        "pin": pin,
-                        "name": client_name
-                    })
-                    .to_string();
-                    if let Ok((st, resp)) = winhttp_local_https(
-                        admin_port,
-                        "POST",
-                        "/api/pin",
-                        Some((user, pass)),
-                        Some(&post_body),
-                        3000,
-                    ) {
-                        if (200..300).contains(&st) {
-                            let rejected = serde_json::from_str::<serde_json::Value>(&resp)
-                                .ok()
-                                .and_then(|j| j.get("status").and_then(|s| s.as_bool()))
-                                == Some(false);
-                            if !rejected {
-                                return Ok(());
+    for attempt in 0..5 {
+        if let Ok((200, body)) = winhttp_local_https(admin_port, "GET", "/api/pin", Some((user, pass)), None, 2500) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
+                if let Some(arr) = val.get("pairings").and_then(|v| v.as_array()) {
+                    if arr.is_empty() {
+                        if attempt < 4 {
+                            thread::sleep(Duration::from_millis(180));
+                            continue;
+                        }
+                        return Err("Chưa thấy yêu cầu ghép nối đang chờ trên Máy 1.".to_owned());
+                    }
+                    for entry in arr {
+                        let Some(id) = entry.get("id").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let post_body = serde_json::json!({
+                            "pairing_id": id,
+                            "pin": pin,
+                            "name": client_name
+                        })
+                        .to_string();
+                        if let Ok((st, resp)) = winhttp_local_https(
+                            admin_port,
+                            "POST",
+                            "/api/pin",
+                            Some((user, pass)),
+                            Some(&post_body),
+                            3000,
+                        ) {
+                            if (200..300).contains(&st) {
+                                let rejected = serde_json::from_str::<serde_json::Value>(&resp)
+                                    .ok()
+                                    .and_then(|j| j.get("status").and_then(|s| s.as_bool()))
+                                    == Some(false);
+                                if !rejected {
+                                    return Ok(());
+                                }
                             }
                         }
                     }
+                    return Err("Mã PIN ghép nối không khớp.".to_owned());
                 }
-                return Err("Mã PIN ghép nối không khớp.".to_owned());
             }
         }
+        break;
     }
 
     let post_body = serde_json::json!({ "pin": pin, "name": client_name }).to_string();
@@ -401,6 +445,8 @@ impl SenderSession {
                     if (low.contains("error:") || low.contains("fatal:"))
                         && !low.contains("nvapi")
                         && !low.contains("av1_qsv")
+                        && !low.contains("encoding format is not supported")
+                        && !low.contains("nv_enc_err_device_not_exist")
                     {
                         log_cb(format!("[Engine] {line}"));
                     }
@@ -772,6 +818,7 @@ fn auto_pair_if_needed(
 pub struct ReceiverLaunchOpts {
     pub host: DiscoveredHost,
     pub client_name: String,
+    pub tap_dll: PathBuf,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -780,6 +827,7 @@ pub struct ReceiverLaunchOpts {
     pub video_codec: String,
     pub audio_device: String,
     pub available_audio: Vec<String>,
+    pub virtual_capture_card: bool,
     pub prevent_minimize_freeze: bool,
     pub auto_reconnect: bool,
 }
@@ -806,6 +854,8 @@ impl ReceiverSession {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let child_pid_slot = Arc::new(Mutex::new(None::<u32>));
         let job = Arc::new(JobGuard::new());
+
+        let _ = ensure_moonlight_tap_installed(&moonlight_exe, &opts.tap_dll);
 
         let initial_audio = resolve_audio_selection(&opts.audio_device, &opts.available_audio, &on_log);
         let initial_target = build_host_target(&opts.host.ip, opts.host.stream_port);
@@ -859,14 +909,30 @@ impl ReceiverSession {
                 let bin_dir = moonlight_exe.parent().unwrap_or_else(|| Path::new("."));
                 let mut cmd = Command::new(&moonlight_exe);
                 cmd.args(&args).current_dir(bin_dir);
-                if active_audio != "Loa mặc định Windows" {
+                cmd.env("LANSTREAM_VCAM_MODE", "1");
+                cmd.env(
+                    "LANSTREAM_CLOAK_WINDOW",
+                    if opts.virtual_capture_card { "1" } else { "0" },
+                );
+                cmd.env("LANSTREAM_VCAM_FPS", opts.fps.to_string());
+                if active_audio == "vcam" {
+                    cmd.env("LANSTREAM_MUTE_LOCAL_SPEAKERS", "1");
+                    cmd.env_remove("SDL_AUDIO_DEVICE_NAME");
+                } else if active_audio != "Loa mặc định Windows" {
+                    cmd.env("LANSTREAM_MUTE_LOCAL_SPEAKERS", "0");
                     cmd.env("SDL_AUDIO_DEVICE_NAME", &active_audio);
                 } else {
+                    cmd.env("LANSTREAM_MUTE_LOCAL_SPEAKERS", "0");
                     cmd.env_remove("SDL_AUDIO_DEVICE_NAME");
                 }
 
+                let mode_log = if opts.virtual_capture_card {
+                    "Capture Card Ảo (Ẩn cửa sổ)"
+                } else {
+                    RECEIVER_FEED_TITLE
+                };
                 on_log(format!(
-                    "Mở cửa sổ \"{RECEIVER_FEED_TITLE}\" ({}x{} @ {} FPS | {}) -> Âm thanh: {active_audio}",
+                    "Bật {mode_log} ({}x{} @ {} FPS | {}) -> Âm thanh: {active_audio}",
                     opts.width, opts.height, opts.fps, opts.video_codec
                 ));
 
@@ -881,14 +947,23 @@ impl ReceiverSession {
                         }
 
                         let w_stop = Arc::new(AtomicBool::new(false));
-                        let w_thread = spawn_receiver_window_guard(
-                            pid,
-                            RECEIVER_FEED_TITLE.to_owned(),
-                            opts.prevent_minimize_freeze,
-                            Arc::clone(&w_stop),
-                        );
+                        let w_thread = if opts.virtual_capture_card {
+                            spawn_headless_window_cloak(pid, Arc::clone(&w_stop))
+                        } else {
+                            spawn_receiver_window_guard(
+                                pid,
+                                RECEIVER_FEED_TITLE.to_owned(),
+                                opts.prevent_minimize_freeze,
+                                Arc::clone(&w_stop),
+                            )
+                        };
 
-                        on_status(true, format!("{} -> {}", active_host.ip, active_audio));
+                        let aud_label = if active_audio == "vcam" {
+                            "LANStream Audio (Capture Card)"
+                        } else {
+                            active_audio.as_str()
+                        };
+                        on_status(true, format!("{} -> {}", active_host.ip, aud_label));
 
                         loop {
                             if sup_stop.load(Ordering::Relaxed) {
@@ -904,6 +979,7 @@ impl ReceiverSession {
 
                         w_stop.store(true, Ordering::Relaxed);
                         let _ = w_thread.join();
+                        lanstream_shm::mark_all_shm_stopped();
                         if let Ok(mut guard) = sup_pid.lock() {
                             *guard = None;
                         }
@@ -961,6 +1037,12 @@ impl ReceiverSession {
         if let Ok(mut g) = self.child_pid_slot.lock() {
             *g = None;
         }
+        lanstream_shm::mark_all_shm_stopped();
+    }
+
+    #[cfg(test)]
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child_pid_slot.lock().ok().and_then(|g| *g)
     }
 }
 
@@ -969,6 +1051,9 @@ fn resolve_audio_selection(
     endpoints: &[String],
     on_log: &Arc<dyn Fn(String) + Send + Sync>,
 ) -> String {
+    if requested == "vcam" {
+        return "vcam".to_owned();
+    }
     if requested.is_empty() || requested == "default" {
         return "Loa mặc định Windows".to_owned();
     }
@@ -1204,5 +1289,510 @@ size=0
 
         scanner.stop();
         sender.stop();
+    }
+
+    #[test]
+    #[ignore]
+    fn live_e2e_wireless_capture_card_dshow() {
+        use std::ffi::c_void;
+        use std::mem::zeroed;
+        use std::ptr::{null, null_mut};
+
+        #[repr(C)]
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct Guid {
+            d1: u32,
+            d2: u16,
+            d3: u16,
+            d4: [u8; 8],
+        }
+        #[repr(C)]
+        struct Variant {
+            vt: u16,
+            r1: u16,
+            r2: u16,
+            r3: u16,
+            val: usize,
+            pad: usize,
+        }
+        #[repr(C)]
+        struct AmMediaTypeRaw {
+            majortype: Guid,
+            subtype: Guid,
+            fixed: i32,
+            temp: i32,
+            sample_size: u32,
+            formattype: Guid,
+            p_unk: *mut c_void,
+            cb_format: u32,
+            pb_format: *mut u8,
+        }
+        #[link(name = "ole32")]
+        extern "system" {
+            fn CoInitializeEx(pvReserved: *const c_void, dwCoInit: u32) -> i32;
+            fn CoUninitialize();
+            fn CoCreateInstance(
+                rclsid: *const Guid,
+                pUnkOuter: *const c_void,
+                dwClsContext: u32,
+                riid: *const Guid,
+                ppv: *mut *mut c_void,
+            ) -> i32;
+        }
+        #[link(name = "oleaut32")]
+        extern "system" {
+            fn VariantClear(pvarg: *mut Variant) -> i32;
+        }
+
+        const CLSID_SYS_DEV_ENUM: Guid = Guid {
+            d1: 0x62BE_5D10,
+            d2: 0x60EB,
+            d3: 0x11D0,
+            d4: [0xBD, 0x3B, 0x00, 0xA0, 0xC9, 0x11, 0xCE, 0x86],
+        };
+        const IID_ICREATE_DEV_ENUM: Guid = Guid {
+            d1: 0x2984_0822,
+            d2: 0x5B84,
+            d3: 0x11D0,
+            d4: [0xBD, 0x3B, 0x00, 0xA0, 0xC9, 0x11, 0xCE, 0x86],
+        };
+        const CLSID_VIDEO_INPUT: Guid = Guid {
+            d1: 0x860B_B310,
+            d2: 0x5D01,
+            d3: 0x11D0,
+            d4: [0xBD, 0x3B, 0x00, 0xA0, 0xC9, 0x11, 0xCE, 0x86],
+        };
+        const CLSID_AUDIO_INPUT: Guid = Guid {
+            d1: 0x33D9_A762,
+            d2: 0x90C8,
+            d3: 0x11D0,
+            d4: [0xBD, 0x43, 0x00, 0xA0, 0xC9, 0x11, 0xCE, 0x86],
+        };
+        const IID_IPROPERTY_BAG: Guid = Guid {
+            d1: 0x5527_2A00,
+            d2: 0x42CB,
+            d3: 0x11CE,
+            d4: [0x81, 0x35, 0x00, 0xAA, 0x00, 0x4B, 0xB8, 0x51],
+        };
+        const IID_IBASE_FILTER: Guid = Guid {
+            d1: 0x56A8_6895,
+            d2: 0x0AD4,
+            d3: 0x11CE,
+            d4: [0xB0, 0x3A, 0x00, 0x20, 0xAF, 0x0B, 0xA7, 0x70],
+        };
+        const IID_IUNKNOWN: Guid = Guid {
+            d1: 0x0000_0000,
+            d2: 0x0000,
+            d3: 0x0000,
+            d4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+        };
+        const IID_IPIN: Guid = Guid {
+            d1: 0x56A8_6891,
+            d2: 0x0AD4,
+            d3: 0x11CE,
+            d4: [0xB0, 0x3A, 0x00, 0x20, 0xAF, 0x0B, 0xA7, 0x70],
+        };
+        const IID_IMEM_INPUT_PIN: Guid = Guid {
+            d1: 0x56A8_689D,
+            d2: 0x0AD4,
+            d3: 0x11CE,
+            d4: [0xB0, 0x3A, 0x00, 0x20, 0xAF, 0x0B, 0xA7, 0x70],
+        };
+        const MEDIASUBTYPE_NV12: Guid = Guid {
+            d1: 0x3231_564E,
+            d2: 0x0000,
+            d3: 0x0010,
+            d4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
+        };
+
+        unsafe fn com_rel(obj: *mut c_void) {
+            if !obj.is_null() {
+                let vt = *(obj as *const *const *const c_void);
+                let f: extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vt.add(2));
+                f(obj);
+            }
+        }
+        unsafe fn com_add(obj: *mut c_void) -> u32 {
+            let vt = *(obj as *const *const *const c_void);
+            let f: extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vt.add(1));
+            f(obj)
+        }
+
+        // Minimal in-memory DirectShow IPin + IMemInputPin sink to receive real NV12 IMediaSamples.
+        #[repr(C)]
+        struct TestSink {
+            ipin_vt: *const [*const c_void; 18],
+            mem_vt: *const [*const c_void; 9],
+            refs: std::sync::atomic::AtomicU32,
+            received_count: std::sync::atomic::AtomicU32,
+            last_byte_len: std::sync::atomic::AtomicI32,
+            has_variance: std::sync::atomic::AtomicBool,
+            upstream_pin: Mutex<*mut c_void>,
+            allocator: Mutex<*mut c_void>,
+        }
+        unsafe fn sink_from_mem(this: *mut c_void) -> *mut TestSink {
+            (this as *mut u8).sub(std::mem::offset_of!(TestSink, mem_vt)) as *mut TestSink
+        }
+        unsafe extern "system" fn sink_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> i32 {
+            let s = this as *mut TestSink;
+            if *riid == IID_IUNKNOWN || *riid == IID_IPIN {
+                *ppv = &mut (*s).ipin_vt as *mut _ as *mut c_void;
+                (*s).refs.fetch_add(1, Ordering::Relaxed);
+                0
+            } else if *riid == IID_IMEM_INPUT_PIN {
+                *ppv = &mut (*s).mem_vt as *mut _ as *mut c_void;
+                (*s).refs.fetch_add(1, Ordering::Relaxed);
+                0
+            } else {
+                *ppv = null_mut();
+                -2147467262
+            }
+        }
+        unsafe extern "system" fn sink_add_ref(this: *mut c_void) -> u32 {
+            (*(this as *mut TestSink)).refs.fetch_add(1, Ordering::Relaxed) + 1
+        }
+        unsafe extern "system" fn sink_rel(this: *mut c_void) -> u32 {
+            let s = this as *mut TestSink;
+            let rem = (*s).refs.fetch_sub(1, Ordering::AcqRel) - 1;
+            if rem == 0 {
+                if let Ok(mut g) = (*s).allocator.lock() {
+                    if !g.is_null() {
+                        com_rel(*g);
+                        *g = null_mut();
+                    }
+                }
+                if let Ok(mut g) = (*s).upstream_pin.lock() {
+                    if !g.is_null() {
+                        com_rel(*g);
+                        *g = null_mut();
+                    }
+                }
+                drop(Box::from_raw(s));
+            }
+            rem
+        }
+        unsafe extern "system" fn sink_recv_conn(this: *mut c_void, pin: *mut c_void, mt: *const AmMediaTypeRaw) -> i32 {
+            if (*mt).subtype != MEDIASUBTYPE_NV12 {
+                return -2147220992; // only test NV12 direct stream here!
+            }
+            let s = &*(this as *const TestSink);
+            com_add(pin);
+            *s.upstream_pin.lock().unwrap() = pin;
+            0
+        }
+        unsafe extern "system" fn sink_disconnect(this: *mut c_void) -> i32 {
+            let s = &*(this as *const TestSink);
+            let mut g = s.upstream_pin.lock().unwrap();
+            if !g.is_null() {
+                com_rel(*g);
+                *g = null_mut();
+            }
+            0
+        }
+        unsafe extern "system" fn sink_q_dir(_this: *mut c_void, dir: *mut i32) -> i32 {
+            *dir = 0; // PINDIR_INPUT
+            0
+        }
+        unsafe extern "system" fn sink_ok(_this: *mut c_void) -> i32 { 0 }
+        unsafe extern "system" fn sink_notimpl() -> i32 { -2147467263 }
+        unsafe extern "system" fn sink_new_seg(_this: *mut c_void, _a: i64, _b: i64, _r: f64) -> i32 { 0 }
+
+        unsafe extern "system" fn mem_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> i32 {
+            sink_qi(sink_from_mem(this) as *mut c_void, riid, ppv)
+        }
+        unsafe extern "system" fn mem_add(this: *mut c_void) -> u32 {
+            sink_add_ref(sink_from_mem(this) as *mut c_void)
+        }
+        unsafe extern "system" fn mem_rel(this: *mut c_void) -> u32 {
+            sink_rel(sink_from_mem(this) as *mut c_void)
+        }
+        unsafe extern "system" fn mem_get_alloc(_this: *mut c_void, pp: *mut *mut c_void) -> i32 {
+            *pp = null_mut();
+            -2147467259 // trigger CLSID_MemoryAllocator fallback path just like OBS/TikTok!
+        }
+        unsafe extern "system" fn mem_notify_alloc(this: *mut c_void, alloc: *mut c_void, _ro: i32) -> i32 {
+            let s = &*sink_from_mem(this);
+            com_add(alloc);
+            let old = std::mem::replace(&mut *s.allocator.lock().unwrap(), alloc);
+            if !old.is_null() {
+                com_rel(old);
+            }
+            0
+        }
+        unsafe extern "system" fn mem_receive(this: *mut c_void, sample: *mut c_void) -> i32 {
+            let s = &*sink_from_mem(this);
+            let vt = *(sample as *const *const *const c_void);
+            let get_ptr: extern "system" fn(*mut c_void, *mut *mut u8) -> i32 = std::mem::transmute(*vt.add(3));
+            let get_len: extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(*vt.add(11));
+            let mut ptr: *mut u8 = null_mut();
+            let actual = get_len(sample);
+            if get_ptr(sample, &mut ptr) >= 0 && !ptr.is_null() && actual > 0 {
+                s.last_byte_len.store(actual, Ordering::Relaxed);
+                let sample_bytes = std::slice::from_raw_parts(ptr, (actual as usize).min(1920 * 1080));
+                let min_y = *sample_bytes.iter().step_by(97).min().unwrap_or(&0);
+                let max_y = *sample_bytes.iter().step_by(97).max().unwrap_or(&0);
+                if max_y > min_y {
+                    s.has_variance.store(true, Ordering::Relaxed);
+                }
+            }
+            s.received_count.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        unsafe extern "system" fn mem_can_block(_this: *mut c_void) -> i32 { 0 }
+
+        let sink_ipin_vt: [*const c_void; 18] = [
+            sink_qi as *const c_void, sink_add_ref as *const c_void, sink_rel as *const c_void,
+            sink_notimpl as *const c_void, sink_recv_conn as *const c_void, sink_disconnect as *const c_void,
+            sink_notimpl as *const c_void, sink_notimpl as *const c_void, sink_notimpl as *const c_void,
+            sink_q_dir as *const c_void, sink_notimpl as *const c_void, sink_ok as *const c_void,
+            sink_notimpl as *const c_void, sink_notimpl as *const c_void, sink_ok as *const c_void,
+            sink_ok as *const c_void, sink_ok as *const c_void, sink_new_seg as *const c_void,
+        ];
+        let sink_mem_vt: [*const c_void; 9] = [
+            mem_qi as *const c_void, mem_add as *const c_void, mem_rel as *const c_void,
+            mem_get_alloc as *const c_void, mem_notify_alloc as *const c_void, sink_notimpl as *const c_void,
+            mem_receive as *const c_void, sink_notimpl as *const c_void, mem_can_block as *const c_void,
+        ];
+
+        let vendor = resolve_vendor_paths();
+        assert!(vendor.vcam_dll.exists(), "vcam DLL not found at {}", vendor.vcam_dll.display());
+        assert!(vendor.tap_dll.exists(), "tap DLL not found at {}", vendor.tap_dll.display());
+
+        let elevated = crate::win_native::is_process_elevated();
+        assert!(
+            crate::win_native::register_vcam_dll(&vendor.vcam_dll, elevated)
+                .expect("regsvr32 on vcam DLL should succeed"),
+            "check_vcam_registered should be true"
+        );
+
+        // Verify DirectShow COM enumerator discovers BOTH Video and Audio Capture Card filters.
+        unsafe {
+            let co = CoInitializeEx(null(), 0);
+            let mut dev_enum: *mut c_void = null_mut();
+            assert_eq!(
+                CoCreateInstance(&CLSID_SYS_DEV_ENUM, null(), 1, &IID_ICREATE_DEV_ENUM, &mut dev_enum),
+                0
+            );
+            let de_vt = *(dev_enum as *const *const *const c_void);
+            let create_cat_enum: extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void, u32) -> i32 =
+                std::mem::transmute(*de_vt.add(3));
+
+            let find_filter = |category: &Guid, expected_name: &str| -> *mut c_void {
+                let mut enum_mon: *mut c_void = null_mut();
+                assert_eq!(create_cat_enum(dev_enum, category, &mut enum_mon, 0), 0);
+                assert!(!enum_mon.is_null());
+                let em_vt = *(enum_mon as *const *const *const c_void);
+                let next_fn: extern "system" fn(*mut c_void, u32, *mut *mut c_void, *mut u32) -> i32 =
+                    std::mem::transmute(*em_vt.add(3));
+
+                let mut found_filter: *mut c_void = null_mut();
+                loop {
+                    let mut moniker: *mut c_void = null_mut();
+                    let mut fetched = 0u32;
+                    if next_fn(enum_mon, 1, &mut moniker, &mut fetched) != 0 || fetched == 0 || moniker.is_null() {
+                        break;
+                    }
+                    let m_vt = *(moniker as *const *const *const c_void);
+                    let bind_storage: extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *const Guid, *mut *mut c_void) -> i32 =
+                        std::mem::transmute(*m_vt.add(9));
+                    let bind_obj: extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *const Guid, *mut *mut c_void) -> i32 =
+                        std::mem::transmute(*m_vt.add(8));
+                    let mut bag: *mut c_void = null_mut();
+                    if bind_storage(moniker, null_mut(), null_mut(), &IID_IPROPERTY_BAG, &mut bag) >= 0 && !bag.is_null() {
+                        let b_vt = *(bag as *const *const *const c_void);
+                        let read_prop: extern "system" fn(*mut c_void, *const u16, *mut Variant, *mut c_void) -> i32 =
+                            std::mem::transmute(*b_vt.add(3));
+                        let prop_w: Vec<u16> = "FriendlyName\0".encode_utf16().collect();
+                        let mut v: Variant = zeroed();
+                        if read_prop(bag, prop_w.as_ptr(), &mut v, null_mut()) >= 0 && v.vt == 8 && v.val != 0 {
+                            let ptr = v.val as *const u16;
+                            let mut n = 0usize;
+                            while *ptr.add(n) != 0 && n < 128 { n += 1; }
+                            let fname = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, n));
+                            if fname == expected_name {
+                                assert_eq!(
+                                    bind_obj(moniker, null_mut(), null_mut(), &IID_IBASE_FILTER, &mut found_filter),
+                                    0
+                                );
+                            }
+                        }
+                        VariantClear(&mut v);
+                        com_rel(bag);
+                    }
+                    com_rel(moniker);
+                    if !found_filter.is_null() {
+                        break;
+                    }
+                }
+                com_rel(enum_mon);
+                found_filter
+            };
+
+            let video_filter = find_filter(&CLSID_VIDEO_INPUT, "LANStream Capture Card");
+            assert!(!video_filter.is_null(), "OBS/TikTok DirectShow must enumerate LANStream Capture Card");
+            let audio_filter = find_filter(&CLSID_AUDIO_INPUT, "LANStream Audio (Capture Card)");
+            assert!(!audio_filter.is_null(), "OBS/TikTok DirectShow must enumerate LANStream Audio (Capture Card)");
+            com_rel(audio_filter);
+            com_rel(dev_enum);
+
+            // Connect video filter output pin to our test sink & start live Sunshine + Cloaked Moonlight!
+            let vf_vt = *(video_filter as *const *const *const c_void);
+            let enum_pins: extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 = std::mem::transmute(*vf_vt.add(10));
+            let vf_stop: extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(*vf_vt.add(4));
+            let vf_run: extern "system" fn(*mut c_void, i64) -> i32 = std::mem::transmute(*vf_vt.add(6));
+
+            let mut ep: *mut c_void = null_mut();
+            assert_eq!(enum_pins(video_filter, &mut ep), 0);
+            let ep_vt = *(ep as *const *const *const c_void);
+            let ep_next: extern "system" fn(*mut c_void, u32, *mut *mut c_void, *mut u32) -> i32 =
+                std::mem::transmute(*ep_vt.add(3));
+            let mut out_pin: *mut c_void = null_mut();
+            let mut pf = 0u32;
+            assert_eq!(ep_next(ep, 1, &mut out_pin, &mut pf), 0);
+            com_rel(ep);
+
+            let sink = Box::into_raw(Box::new(TestSink {
+                ipin_vt: &sink_ipin_vt,
+                mem_vt: &sink_mem_vt,
+                refs: std::sync::atomic::AtomicU32::new(1),
+                received_count: std::sync::atomic::AtomicU32::new(0),
+                last_byte_len: std::sync::atomic::AtomicI32::new(0),
+                has_variance: std::sync::atomic::AtomicBool::new(false),
+                upstream_pin: Mutex::new(null_mut()),
+                allocator: Mutex::new(null_mut()),
+            }));
+            let op_vt = *(out_pin as *const *const *const c_void);
+            let op_connect: extern "system" fn(*mut c_void, *mut c_void, *const c_void) -> i32 =
+                std::mem::transmute(*op_vt.add(3));
+            let op_disconnect: extern "system" fn(*mut c_void) -> i32 =
+                std::mem::transmute(*op_vt.add(5));
+            assert_eq!(op_connect(out_pin, sink as *mut c_void, null()), 0);
+            assert_eq!(vf_run(video_filter, 0), 0);
+
+            // Start Sunshine + Cloaked ReceiverSession over loopback!
+            let state_dir = std::env::temp_dir().join("lanstream_vcam_e2e_state");
+            let moonlight_state_dir = vendor
+                .moonlight_exe
+                .parent()
+                .map(|p| p.join("Moonlight Game Streaming Project"));
+            let _ = fs::remove_dir_all(&state_dir);
+            if let Some(ref d) = moonlight_state_dir {
+                let _ = fs::remove_dir_all(d);
+            }
+            fs::create_dir_all(&state_dir).unwrap();
+
+            let hw = detect_gpus_and_displays();
+            let sender = SenderSession::start(
+                &vendor.sunshine_exe,
+                &state_dir,
+                "vcam-e2e-host",
+                "VCAM-E2E-PC1",
+                &hw.primary_gpu,
+                60,
+                "auto",
+                "auto",
+                hw.has_nvidia,
+                crate::win_native::get_windows_build_number(),
+                true,
+                "",
+                Arc::new(|_| {}),
+                Arc::new(|_| {}),
+            )
+            .expect("SenderSession should boot");
+
+            let scanner = Arc::new(Mutex::new(Some(
+                ReceiverScanner::start(LAN_DISCOVERY_PORT, LAN_PAIR_PORT).unwrap(),
+            )));
+            let mut found = None;
+            for _ in 0..35 {
+                if let Some(h) = scanner.lock().unwrap().as_ref().unwrap().find_by_host_id("vcam-e2e-host") {
+                    found = Some(h);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(120));
+            }
+            let mut host = found.expect("Scanner should find loopback SenderSession");
+            host.ip = "127.0.0.1".to_owned();
+
+            let rec = ReceiverSession::start(
+                vendor.moonlight_exe.clone(),
+                ReceiverLaunchOpts {
+                    host,
+                    client_name: "VCAM-E2E-PC2".to_owned(),
+                    tap_dll: vendor.tap_dll.clone(),
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    bitrate_kbps: 20_000,
+                    display_mode: "windowed".to_owned(),
+                    video_codec: "H.264".to_owned(),
+                    audio_device: "vcam".to_owned(),
+                    available_audio: vec![],
+                    virtual_capture_card: true,
+                    prevent_minimize_freeze: true,
+                    auto_reconnect: false,
+                },
+                Arc::clone(&scanner),
+                Arc::new(|_, _| {}),
+                Arc::new(|_| {}),
+            )
+            .expect("ReceiverSession should start headless capture card");
+
+            let reader = lanstream_shm::ShmVideoReader::open_default().unwrap();
+            let mut shm_ok = false;
+            for _ in 0..80 {
+                let tel = reader.peek_telemetry();
+                if tel.active && tel.seq >= 15 {
+                    shm_ok = true;
+                }
+                if shm_ok && (*sink).received_count.load(Ordering::Acquire) >= 15 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(150));
+            }
+            let pid_after_stream = rec.child_pid();
+            let cloak_ok = pid_after_stream
+                .map(crate::win_native::inspect_process_windows_cloaked)
+                .unwrap_or(false);
+
+            assert!(shm_ok, "ShmVideoReader should see >= 15 live NV12 frames from Moonlight tap");
+            assert!(cloak_ok, "Moonlight.exe window must remain 100% cloaked (zero desktop window)");
+            assert!(
+                (*sink).received_count.load(Ordering::Acquire) >= 10,
+                "DirectShow Capture Card output pin must deliver >= 10 IMediaSamples"
+            );
+            assert_eq!(
+                (*sink).last_byte_len.load(Ordering::Acquire),
+                (1920 * 1080 * 3) / 2,
+                "DirectShow NV12 IMediaSample byte size must equal 1920*1080*3/2"
+            );
+            assert!(
+                (*sink).has_variance.load(Ordering::Acquire),
+                "Delivered NV12 frame must contain non-blank pixels from host screen"
+            );
+
+            // Deadlock-free Stop < 500ms check
+            let t0 = Instant::now();
+            assert_eq!(vf_stop(video_filter), 0);
+            assert!(t0.elapsed() < Duration::from_millis(500), "DirectShow Stop took {:?}", t0.elapsed());
+            assert_eq!(op_disconnect(out_pin), 0);
+            com_rel(out_pin);
+            com_rel(video_filter);
+            sink_rel(sink as *mut c_void);
+
+            rec.stop();
+            assert!(!reader.peek_telemetry().active, "ReceiverSession::stop must mark SHM idle");
+            if let Some(sc) = scanner.lock().unwrap().take() {
+                sc.stop();
+            }
+            sender.stop();
+            let _ = fs::remove_dir_all(&state_dir);
+            if let Some(ref d) = moonlight_state_dir {
+                let _ = fs::remove_dir_all(d);
+            }
+            if co == 0 || co == 1 {
+                CoUninitialize();
+            }
+        }
     }
 }
