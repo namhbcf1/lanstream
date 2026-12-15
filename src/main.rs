@@ -1,7 +1,10 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod aac_mft;
 mod discovery;
 mod engine;
+mod fmp4;
+mod recorder;
 mod telemetry;
 mod theme;
 mod transport;
@@ -36,8 +39,9 @@ use theme::{
 use win_native::{
     check_firewall_ready, check_vcam_registered, detect_gpus_and_displays,
     get_windows_build_number, install_firewall_rules, is_process_elevated,
-    list_audio_render_endpoints, list_lan_interfaces, pick_preferred_vb_cable, register_vcam_dll,
-    GpuDisplayReport, LanInterface, SingleInstanceGuard,
+    list_audio_render_endpoints, list_lan_interfaces, pick_folder_dialog,
+    pick_preferred_vb_cable, query_disk_space, register_vcam_dll, GpuDisplayReport,
+    LanInterface, SingleInstanceGuard,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +49,7 @@ use win_native::{
 enum TabMode {
     Sender,
     Receiver,
+    NasVault,
 }
 
 fn default_resolution() -> String {
@@ -65,6 +70,32 @@ fn default_audio_device() -> String {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_videos_dir(sub: &str) -> String {
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        return PathBuf::from(profile)
+            .join("Videos")
+            .join(sub)
+            .to_string_lossy()
+            .into_owned();
+    }
+    get_app_data_dir()
+        .join(sub)
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn default_record_path() -> String {
+    default_videos_dir("LANStream")
+}
+
+fn default_nas_vault_dir() -> String {
+    default_videos_dir("LANStream-NAS")
+}
+
+fn default_nas_min_free_gb() -> u64 {
+    3
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,6 +121,24 @@ struct AppSettings {
     virtual_capture_card: bool,
     #[serde(default)]
     transport_mode: transport::TransportMode,
+    #[serde(default = "default_true")]
+    auto_record_fhd: bool,
+    #[serde(default)]
+    record_use_lan_nas: bool,
+    #[serde(default = "default_record_path")]
+    record_path: String,
+    #[serde(default)]
+    record_smb_user: String,
+    #[serde(default)]
+    record_smb_pass: String,
+    #[serde(default)]
+    record_nas_ip: String,
+    #[serde(default = "default_nas_vault_dir")]
+    nas_vault_dir: String,
+    #[serde(default)]
+    nas_auto_start: bool,
+    #[serde(default = "default_nas_min_free_gb")]
+    nas_min_free_gb: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -154,6 +203,7 @@ enum UiEvent {
     SenderStopped,
     SenderPaired(String),
     ManualHostFound(DiscoveredHost),
+    ManualNasFound(discovery::DiscoveredNas),
     ReceiverStarted(ReceiverSession),
     ReceiverFailed(String),
     ReceiverStatus(bool, String),
@@ -207,6 +257,8 @@ fn parse_cli() -> CliArgs {
             args.mode_override = Some(TabMode::Sender);
         } else if arg == "--mode=receiver" {
             args.mode_override = Some(TabMode::Receiver);
+        } else if arg == "--mode=nas" {
+            args.mode_override = Some(TabMode::NasVault);
         }
     }
     args
@@ -241,6 +293,15 @@ fn load_or_default_settings(caps: &SystemSnapshot, mode_override: Option<TabMode
         auto_start_sender: false,
         virtual_capture_card: true,
         transport_mode: transport::TransportMode::default(),
+        auto_record_fhd: true,
+        record_use_lan_nas: false,
+        record_path: default_record_path(),
+        record_smb_user: String::new(),
+        record_smb_pass: String::new(),
+        record_nas_ip: String::new(),
+        nas_vault_dir: default_nas_vault_dir(),
+        nas_auto_start: false,
+        nas_min_free_gb: default_nas_min_free_gb(),
     };
 
     if let Ok(raw) = std::fs::read_to_string(&path) {
@@ -337,10 +398,14 @@ struct LanStreamApp {
     scanner: Arc<Mutex<Option<ReceiverScanner>>>,
     discovered_hosts: Vec<DiscoveredHost>,
     selected_host_key: String,
+    nas_scanner: Arc<Mutex<Option<discovery::NasScanner>>>,
+    discovered_nas: Vec<discovery::DiscoveredNas>,
     receiver_session: Option<ReceiverSession>,
     receiver_busy: bool,
     receiver_connected: bool,
     receiver_status_detail: String,
+    recorder_session: Option<recorder::RecorderSession>,
+    nas_server: Option<recorder::NasVaultServer>,
     shm_reader: Option<lanstream_shm::ShmVideoReader>,
     vcam_telemetry: lanstream_shm::VideoTelemetry,
     logs: Vec<String>,
@@ -367,6 +432,7 @@ fn build_snapshot_from(
         role: match mode {
             TabMode::Sender => "sender".to_owned(),
             TabMode::Receiver => "receiver".to_owned(),
+            TabMode::NasVault => "nas".to_owned(),
         },
         app_version: updater::APP_VERSION.to_owned(),
         vcam_registered: caps.vcam_ready,
@@ -389,6 +455,7 @@ impl LanStreamApp {
         let settings = load_or_default_settings(&caps, cli.mode_override);
         let (tx, rx) = mpsc::channel();
         let scanner = Arc::new(Mutex::new(None));
+        let nas_scanner = Arc::new(Mutex::new(None));
 
         let mut app = Self {
             vendor,
@@ -404,10 +471,14 @@ impl LanStreamApp {
             scanner,
             discovered_hosts: Vec::new(),
             selected_host_key: String::new(),
+            nas_scanner,
+            discovered_nas: Vec::new(),
             receiver_session: None,
             receiver_busy: false,
             receiver_connected: false,
             receiver_status_detail: "Sẵn sàng".to_owned(),
+            recorder_session: None,
+            nas_server: None,
             shm_reader: lanstream_shm::ShmVideoReader::open_default().ok(),
             vcam_telemetry: lanstream_shm::VideoTelemetry::default(),
             logs: Vec::new(),
@@ -465,12 +536,15 @@ impl LanStreamApp {
             if !app.caps.vcam_ready && app.caps.elevated {
                 app.spawn_register_vcam(true);
             }
-            if app.settings.mode == TabMode::Receiver {
+            if app.settings.mode == TabMode::Receiver || app.settings.mode == TabMode::NasVault {
                 app.ensure_scanner_started();
             }
             app.spawn_update_check(false);
             if app.settings.mode == TabMode::Sender && app.settings.auto_start_sender {
                 app.start_sender();
+            }
+            if app.settings.nas_auto_start {
+                app.start_nas_server();
             }
         }
         app.push_log(format!(
@@ -539,6 +613,7 @@ impl LanStreamApp {
                     "role": match self.settings.mode {
                         TabMode::Sender => "sender",
                         TabMode::Receiver => "receiver",
+                        TabMode::NasVault => "nas",
                     }
                 }),
             );
@@ -573,6 +648,16 @@ impl LanStreamApp {
                 }
             }
         }
+        if let Ok(mut guard) = self.nas_scanner.lock() {
+            if guard.is_none() {
+                if let Ok(sc) = discovery::NasScanner::start(
+                    discovery::LAN_NAS_DISCOVERY_PORT,
+                    discovery::LAN_NAS_PORT,
+                ) {
+                    *guard = Some(sc);
+                }
+            }
+        }
     }
 
     fn sync_discovered_hosts(&mut self) {
@@ -590,6 +675,11 @@ impl LanStreamApp {
                         .map(|h| format!("{}:{}", h.ip, h.stream_port))
                         .unwrap_or_default();
                 }
+            }
+        }
+        if let Ok(guard) = self.nas_scanner.lock() {
+            if let Some(ref sc) = *guard {
+                self.discovered_nas = sc.nodes();
             }
         }
     }
@@ -696,6 +786,7 @@ impl LanStreamApp {
 
     fn apply_downloaded_update(&mut self, ctx: &egui::Context, installer_path: PathBuf) {
         self.update_state = UpdateUiState::Applying;
+        self.stop_recorder();
         if let Some(sess) = self.receiver_session.take() {
             sess.stop();
         }
@@ -707,8 +798,14 @@ impl LanStreamApp {
             sess.stop();
         }
         self.sender_busy = false;
+        self.stop_nas_server();
 
         if let Ok(mut guard) = self.scanner.lock() {
+            if let Some(sc) = guard.take() {
+                sc.stop();
+            }
+        }
+        if let Ok(mut guard) = self.nas_scanner.lock() {
             if let Some(sc) = guard.take() {
                 sc.stop();
             }
@@ -909,7 +1006,164 @@ impl LanStreamApp {
         });
     }
 
+    fn probe_manual_nas_ip_async(&mut self) {
+        self.ensure_scanner_started();
+        if let Ok(guard) = self.nas_scanner.lock() {
+            if let Some(ref sc) = *guard {
+                sc.scan_now();
+            }
+        }
+        let ip = self.settings.record_nas_ip.trim().to_owned();
+        if ip.is_empty() {
+            self.push_log("Đang quét Kho Lưu Trữ LANStream NAS trong LAN...".to_owned());
+            return;
+        }
+        self.banner_error = None;
+        save_settings(&self.settings);
+        let tx = self.tx.clone();
+        thread::spawn(move || match discovery::probe_manual_nas_ip(&ip, discovery::LAN_NAS_PORT) {
+            Ok(nas) => {
+                let _ = tx.send(UiEvent::Log(format!(
+                    "Tìm thấy Kho NAS tại {}: {} ({} GB trống)",
+                    nas.ip, nas.host_name, nas.free_gb
+                )));
+                let _ = tx.send(UiEvent::ManualNasFound(nas));
+            }
+            Err(e) => {
+                let _ = tx.send(UiEvent::Error(e));
+            }
+        });
+    }
+
+    fn resolve_record_target(&self) -> Result<recorder::RecordTarget, String> {
+        if self.settings.record_use_lan_nas {
+            let ep = self.settings.record_nas_ip.trim();
+            let resolved = if !ep.is_empty() {
+                ep.to_owned()
+            } else if let Some(first) = self.discovered_nas.first() {
+                if first.nas_port != discovery::LAN_NAS_PORT {
+                    format!("{}:{}", first.ip, first.nas_port)
+                } else {
+                    first.ip.clone()
+                }
+            } else {
+                return Err("Chưa tìm thấy Máy 3 LANStream NAS và chưa nhập IP Kho NAS.".to_owned());
+            };
+            Ok(recorder::RecordTarget::LanStreamNas { endpoint: resolved })
+        } else {
+            let folder = self.settings.record_path.trim();
+            if folder.is_empty() {
+                return Err("Chưa chọn thư mục Máy 2 hoặc đường dẫn SMB NAS.".to_owned());
+            }
+            Ok(recorder::RecordTarget::LocalOrSmb {
+                folder: folder.to_owned(),
+                smb_user: self.settings.record_smb_user.clone(),
+                smb_pass: self.settings.record_smb_pass.clone(),
+            })
+        }
+    }
+
+    fn start_recorder(&mut self) {
+        if self.recorder_session.is_some() {
+            return;
+        }
+        let target = match self.resolve_record_target() {
+            Ok(t) => t,
+            Err(e) => {
+                self.push_log(format!("Không thể bật ghi hình tự động: {e}"));
+                self.banner_error = Some(e);
+                return;
+            }
+        };
+        let host_label = self
+            .selected_host()
+            .map(|h| h.host_name)
+            .unwrap_or_else(|| "PC1".to_owned());
+        let spool_dir = get_app_data_dir().join("Spool");
+        let opts = recorder::RecorderOpts {
+            target,
+            min_free_gb: 0,
+            split_minutes: 0,
+            spool_dir,
+            host_label,
+        };
+        let tx = self.tx.clone();
+        match recorder::RecorderSession::start(
+            opts,
+            Arc::new(move |m| {
+                let _ = tx.send(UiEvent::Log(m));
+            }),
+        ) {
+            Ok(rec) => {
+                self.recorder_session = Some(rec);
+            }
+            Err(e) => {
+                self.banner_error = Some(e.clone());
+                self.push_log(format!("Lỗi khởi tạo bộ ghi hình: {e}"));
+            }
+        }
+    }
+
+    fn stop_recorder(&mut self) {
+        if let Some(rec) = self.recorder_session.take() {
+            rec.stop();
+        }
+    }
+
+    fn start_nas_server(&mut self) {
+        if self.nas_server.is_some() {
+            return;
+        }
+        let vault_dir_str = self.settings.nas_vault_dir.trim();
+        let vault_dir = if vault_dir_str.is_empty() {
+            PathBuf::from(default_nas_vault_dir())
+        } else {
+            PathBuf::from(vault_dir_str)
+        };
+        let tx = self.tx.clone();
+        match recorder::NasVaultServer::start(
+            vault_dir,
+            format!("nas-{}", self.settings.host_id),
+            local_computer_name(),
+            discovery::LAN_NAS_PORT,
+            discovery::LAN_NAS_DISCOVERY_PORT,
+            self.settings.nas_min_free_gb,
+            Arc::new(move |m| {
+                let _ = tx.send(UiEvent::Log(m));
+            }),
+        ) {
+            Ok(srv) => {
+                self.nas_server = Some(srv);
+            }
+            Err(e) => {
+                self.banner_error = Some(e.clone());
+                self.record_error_telemetry("NasVaultStartError", &e);
+            }
+        }
+    }
+
+    fn stop_nas_server(&mut self) {
+        if let Some(srv) = self.nas_server.take() {
+            srv.stop();
+            self.push_log("Đã dừng Kho Lưu Trữ NAS.".to_owned());
+        }
+    }
+
+    fn open_folder_in_explorer(&mut self, dir_str: &str) {
+        let trimmed = dir_str.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !trimmed.starts_with(r"\\") {
+            let _ = std::fs::create_dir_all(trimmed);
+        }
+        if let Err(e) = std::process::Command::new("explorer.exe").arg(trimmed).spawn() {
+            self.push_log(format!("Không mở được thư mục {trimmed}: {e}"));
+        }
+    }
+
     fn stop_receiver(&mut self) {
+        self.stop_recorder();
         if let Some(sess) = self.receiver_session.take() {
             let tx = self.tx.clone();
             self.receiver_busy = true;
@@ -999,12 +1253,35 @@ impl LanStreamApp {
                         self.discovered_hosts.push(host);
                     }
                 }
+                UiEvent::ManualNasFound(nas) => {
+                    self.settings.record_nas_ip = if nas.nas_port != discovery::LAN_NAS_PORT {
+                        format!("{}:{}", nas.ip, nas.nas_port)
+                    } else {
+                        nas.ip.clone()
+                    };
+                    if let Ok(guard) = self.nas_scanner.lock() {
+                        if let Some(ref sc) = *guard {
+                            sc.upsert_manual(nas.clone());
+                        }
+                    }
+                    if !self
+                        .discovered_nas
+                        .iter()
+                        .any(|n| n.host_id == nas.host_id)
+                    {
+                        self.discovered_nas.push(nas);
+                    }
+                }
                 UiEvent::ReceiverStarted(sess) => {
                     self.receiver_busy = false;
                     self.receiver_connected = true;
                     self.receiver_session = Some(sess);
+                    if self.settings.auto_record_fhd {
+                        self.start_recorder();
+                    }
                 }
                 UiEvent::ReceiverFailed(e) => {
+                    self.stop_recorder();
                     self.receiver_busy = false;
                     self.receiver_connected = false;
                     self.receiver_status_detail = "Sẵn sàng".to_owned();
@@ -1016,6 +1293,7 @@ impl LanStreamApp {
                     self.receiver_status_detail = detail;
                 }
                 UiEvent::ReceiverStopped => {
+                    self.stop_recorder();
                     self.receiver_busy = false;
                     self.receiver_connected = false;
                     self.receiver_status_detail = "Sẵn sàng".to_owned();
@@ -1123,10 +1401,10 @@ impl LanStreamApp {
             });
 
             if let Some(img) = captured_image {
-                let file_name = if shot.step == 0 {
-                    "sender.png"
-                } else {
-                    "receiver.png"
+                let file_name = match shot.step {
+                    0 => "sender.png",
+                    1 => "receiver.png",
+                    _ => "nas.png",
                 };
                 let _ = save_color_image_png(&img, &shot.dir.join(file_name));
                 shot.waiting_shot = false;
@@ -1134,16 +1412,19 @@ impl LanStreamApp {
                 if shot.step == 0 {
                     shot.step = 1;
                     self.settings.mode = TabMode::Receiver;
+                } else if shot.step == 1 {
+                    shot.step = 2;
+                    self.settings.mode = TabMode::NasVault;
                 } else {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                     return;
                 }
             } else if !shot.waiting_shot {
-                if shot.step == 0 {
-                    self.settings.mode = TabMode::Sender;
-                } else {
-                    self.settings.mode = TabMode::Receiver;
-                }
+                self.settings.mode = match shot.step {
+                    0 => TabMode::Sender,
+                    1 => TabMode::Receiver,
+                    _ => TabMode::NasVault,
+                };
                 shot.frames_waited += 1;
                 if shot.frames_waited >= 3 {
                     shot.waiting_shot = true;
@@ -1173,6 +1454,7 @@ impl LanStreamApp {
                             |ui| {
                                 let led = if self.sender_session.is_some()
                                     || self.receiver_connected
+                                    || self.nas_server.is_some()
                                 {
                                     OK
                                 } else if self.sender_busy || self.receiver_busy {
@@ -1198,10 +1480,19 @@ impl LanStreamApp {
                                         );
                                     });
 
-                                let state_label = if self.sender_session.is_some() {
+                                let is_recording_now = self
+                                    .recorder_session
+                                    .as_ref()
+                                    .map(|r| r.status().recording)
+                                    .unwrap_or(false);
+                                let state_label = if self.receiver_connected && is_recording_now {
+                                    "ĐANG THU + LƯU"
+                                } else if self.sender_session.is_some() {
                                     "ĐANG PHÁT"
                                 } else if self.receiver_connected {
                                     "ĐANG THU"
+                                } else if self.nas_server.is_some() {
+                                    "KHO NAS BẬT"
                                 } else if self.sender_busy || self.receiver_busy {
                                     "ĐANG XỬ LÝ"
                                 } else {
@@ -1325,15 +1616,16 @@ impl LanStreamApp {
 
                 draw_h_rule(ui);
 
-                // Flush 30px 2-Tab Strip
+                // Flush 30px 3-Tab Strip
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
                     ui.add_space(12.0);
                     let tabs = [
-                        (TabMode::Sender, "Máy 1: Phát Tín Hiệu"),
-                        (TabMode::Receiver, "Máy 2: Capture Card Không Dây"),
+                        (TabMode::Sender, "Máy 1: Phát Tín Hiệu", 196.0),
+                        (TabMode::Receiver, "Máy 2: Capture Card Không Dây", 222.0),
+                        (TabMode::NasVault, "Máy 3: Kho Lưu Trữ NAS", 202.0),
                     ];
-                    for (tab, label) in tabs {
+                    for (tab, label, w) in tabs {
                         let active = self.settings.mode == tab;
                         let fill = if active { BG } else { DECK };
                         let txt_col = if active { FG } else { FG_DIM };
@@ -1344,7 +1636,7 @@ impl LanStreamApp {
                             .fill(fill)
                             .stroke(Stroke::NONE)
                             .rounding(Rounding::ZERO)
-                            .min_size(Vec2::new(204.0, 30.0)),
+                            .min_size(Vec2::new(w, 30.0)),
                         );
                         if active {
                             let r = resp.rect;
@@ -1360,7 +1652,7 @@ impl LanStreamApp {
                         if resp.clicked() && !active {
                             self.settings.mode = tab;
                             self.banner_error = None;
-                            if tab == TabMode::Receiver {
+                            if matches!(tab, TabMode::Receiver | TabMode::NasVault) {
                                 self.ensure_scanner_started();
                             }
                             save_settings(&self.settings);
@@ -1951,6 +2243,459 @@ impl LanStreamApp {
                 }
             });
         });
+
+        ui.add_space(8.0);
+        pane_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let rec_active = self.recorder_session.is_some();
+            let rec_status = self
+                .recorder_session
+                .as_ref()
+                .map(|r| r.status())
+                .unwrap_or_default();
+
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(
+                        &mut self.settings.auto_record_fhd,
+                        RichText::new(
+                            "Tự động lưu FHD ngay khi bắt đầu thu (Không giới hạn, tự chốt file khi Máy 1 ngắt)",
+                        )
+                        .color(FG)
+                        .strong()
+                        .size(11.5),
+                    )
+                    .changed()
+                {
+                    save_settings(&self.settings);
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if rec_active {
+                        if stop_button(ui, "Dừng Lưu", true).clicked() {
+                            self.stop_recorder();
+                        }
+                    } else if self.receiver_session.is_some()
+                        && compact_button(ui, "Ghi Ngay", true, true).clicked()
+                    {
+                        self.start_recorder();
+                    }
+
+                    if !self.settings.record_use_lan_nas && !self.settings.record_path.trim().is_empty()
+                    {
+                        if compact_button(ui, "Mở Thư Mục", false, true).clicked() {
+                            let p = self.settings.record_path.clone();
+                            self.open_folder_in_explorer(&p);
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+            ui.add_enabled_ui(!rec_active, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Đích lưu:").color(FG_DIM).size(11.5));
+                    if ui
+                        .selectable_label(
+                            !self.settings.record_use_lan_nas,
+                            "Thư mục Máy 2 / SMB (\\\\IP\\Share)",
+                        )
+                        .clicked()
+                    {
+                        self.settings.record_use_lan_nas = false;
+                        save_settings(&self.settings);
+                    }
+                    if ui
+                        .selectable_label(
+                            self.settings.record_use_lan_nas,
+                            "Máy 3: LANStream NAS (48197)",
+                        )
+                        .clicked()
+                    {
+                        self.settings.record_use_lan_nas = true;
+                        self.ensure_scanner_started();
+                        save_settings(&self.settings);
+                    }
+                });
+
+                ui.add_space(5.0);
+                if !self.settings.record_use_lan_nas {
+                    ui.horizontal(|ui| {
+                        let path_resp = ui.add(
+                            TextEdit::singleline(&mut self.settings.record_path)
+                                .hint_text(r"D:\BanGhi hoặc \\192.168.1.99\LANStream")
+                                .desired_width((ui.available_width() - 250.0).max(200.0)),
+                        );
+                        if path_resp.changed() {
+                            save_settings(&self.settings);
+                        }
+                        if compact_button(ui, "Chọn...", false, true).clicked() {
+                            let initial = PathBuf::from(&self.settings.record_path);
+                            if let Some(chosen) =
+                                pick_folder_dialog("Chọn thư mục hoặc NAS SMB lưu video FHD", Some(&initial))
+                            {
+                                self.settings.record_path = chosen.to_string_lossy().into_owned();
+                                save_settings(&self.settings);
+                            }
+                        }
+                        if let Some((free_b, total_b)) =
+                            query_disk_space(Path::new(&self.settings.record_path))
+                        {
+                            let free_gb = free_b as f64 / (1024.0 * 1024.0 * 1024.0);
+                            let total_gb = total_b as f64 / (1024.0 * 1024.0 * 1024.0);
+                            ui.label(
+                                RichText::new(format!("Trống: {free_gb:.1} / {total_gb:.1} GB"))
+                                    .color(FG_DIM)
+                                    .monospace()
+                                    .size(11.0),
+                            );
+                        }
+                    });
+
+                    if self.settings.record_path.trim().starts_with(r"\\") {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Tài khoản SMB:").color(FG_DIM).size(11.0));
+                            if ui
+                                .add(
+                                    TextEdit::singleline(&mut self.settings.record_smb_user)
+                                        .hint_text("Tùy chọn")
+                                        .desired_width(120.0),
+                                )
+                                .changed()
+                            {
+                                save_settings(&self.settings);
+                            }
+                            ui.label(RichText::new("Mật khẩu:").color(FG_DIM).size(11.0));
+                            if ui
+                                .add(
+                                    TextEdit::singleline(&mut self.settings.record_smb_pass)
+                                        .password(true)
+                                        .hint_text("Tùy chọn")
+                                        .desired_width(120.0),
+                                )
+                                .changed()
+                            {
+                                save_settings(&self.settings);
+                            }
+                            ui.label(
+                                RichText::new("Bỏ trống nếu NAS mở quyền Everyone")
+                                    .color(FG_MUTE)
+                                    .size(10.5),
+                            );
+                        });
+                    }
+                } else {
+                    ui.horizontal(|ui| {
+                        let combo_lbl = if self.discovered_nas.is_empty() {
+                            "Chưa tự thấy Kho NAS trong LAN".to_owned()
+                        } else if let Some(n) = self.discovered_nas.first() {
+                            format!("{} ({}) | {} GB trống", n.host_name, n.ip, n.free_gb)
+                        } else {
+                            "Chọn Kho NAS".to_owned()
+                        };
+                        ComboBox::from_id_salt("rec_nas_list")
+                            .width(260.0)
+                            .selected_text(truncate_text(&combo_lbl, 34))
+                            .show_ui(ui, |ui| {
+                                for n in &self.discovered_nas {
+                                    let val = if n.nas_port != discovery::LAN_NAS_PORT {
+                                        format!("{}:{}", n.ip, n.nas_port)
+                                    } else {
+                                        n.ip.clone()
+                                    };
+                                    let txt = format!(
+                                        "{} ({}) | {} GB trống",
+                                        n.host_name, n.ip, n.free_gb
+                                    );
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.settings.record_nas_ip,
+                                            val,
+                                            txt,
+                                        )
+                                        .changed()
+                                    {
+                                        save_settings(&self.settings);
+                                    }
+                                }
+                            });
+
+                        ui.label(RichText::new("IP Kho NAS:").color(FG_DIM).size(11.0));
+                        let nas_ip_resp = ui.add(
+                            TextEdit::singleline(&mut self.settings.record_nas_ip)
+                                .hint_text("192.168.1.x")
+                                .desired_width(136.0),
+                        );
+                        if nas_ip_resp.changed() {
+                            save_settings(&self.settings);
+                        }
+                        if nas_ip_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            self.probe_manual_nas_ip_async();
+                        }
+                        if compact_button(ui, "Dò NAS", false, true).clicked() {
+                            self.probe_manual_nas_ip_async();
+                        }
+                    });
+                }
+            });
+
+            ui.add_space(5.0);
+            well_frame().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (rec_led, status_str) = if !rec_active {
+                        (
+                            FG_MUTE,
+                            "Sẵn sàng tự động ghi MP4 chuẩn gốc (0% nén lại) khi thu từ Máy 1."
+                                .to_owned(),
+                        )
+                    } else if rec_status.using_spool_failover {
+                        (
+                            AMBER,
+                            format!(
+                                "SPOOL DỰ PHÒNG | {} | {} | {}",
+                                rec_status.active_file,
+                                format_bytes_human(rec_status.bytes_written),
+                                format_duration_hms(rec_status.elapsed_secs),
+                            ),
+                        )
+                    } else if rec_status.recording {
+                        (
+                            OK,
+                            format!(
+                                "ĐANG GHI {}x{} {} | {} | {} | {} | {} đoạn",
+                                rec_status.width,
+                                rec_status.height,
+                                rec_status.codec_label,
+                                rec_status.active_file,
+                                format_bytes_human(rec_status.bytes_written),
+                                format_duration_hms(rec_status.elapsed_secs),
+                                rec_status.segments_saved + 1,
+                            ),
+                        )
+                    } else {
+                        (
+                            AMBER,
+                            format!(
+                                "Đang chờ luồng FHD từ Máy 1 để tự động ghi: {}",
+                                rec_status.target_display
+                            ),
+                        )
+                    };
+                    draw_led(ui, rec_led);
+                    ui.label(
+                        RichText::new(truncate_text(&status_str, 94))
+                            .color(if rec_active { FG } else { FG_DIM })
+                            .monospace()
+                            .size(11.0),
+                    );
+                });
+            });
+        });
+    }
+
+    fn draw_nas_tab(&mut self, ui: &mut egui::Ui) {
+        self.sync_discovered_hosts();
+        let vault_active = self.nas_server.is_some();
+        let stats = self.nas_server.as_ref().map(|s| s.stats());
+        let primary_ip = self
+            .caps
+            .nics
+            .first()
+            .map(|n| n.address.to_string())
+            .unwrap_or_else(|| "127.0.0.1".to_owned());
+
+        ui.columns(2, |cols| {
+            let vault_dir_path = stats
+                .as_ref()
+                .map(|s| s.vault_dir.clone())
+                .unwrap_or_else(|| {
+                    PathBuf::from(if self.settings.nas_vault_dir.trim().is_empty() {
+                        default_nas_vault_dir()
+                    } else {
+                        self.settings.nas_vault_dir.clone()
+                    })
+                });
+            let (free_b, total_b) = stats
+                .as_ref()
+                .map(|s| (s.free_bytes, s.total_bytes))
+                .or_else(|| query_disk_space(&vault_dir_path))
+                .unwrap_or((0, 0));
+
+            let port_num = stats
+                .as_ref()
+                .map(|s| s.tcp_port)
+                .unwrap_or(discovery::LAN_NAS_PORT);
+            let space_str = if total_b > 0 {
+                format!(
+                    "{:.1} GB / {:.1} GB",
+                    free_b as f64 / (1024.0 * 1024.0 * 1024.0),
+                    total_b as f64 / (1024.0 * 1024.0 * 1024.0),
+                )
+            } else {
+                "--".to_owned()
+            };
+            let prune_str = if self.settings.nas_min_free_gb == 0 {
+                "Tắt (Lưu không giới hạn)".to_owned()
+            } else {
+                format!("Giữ trống tối thiểu {} GB", self.settings.nas_min_free_gb)
+            };
+            let stream_str = if let Some(ref st) = stats {
+                format!(
+                    "{} luồng | {} tệp ({})",
+                    st.active_streams,
+                    st.files_saved,
+                    format_bytes_human(st.bytes_received)
+                )
+            } else {
+                "Chưa bật".to_owned()
+            };
+            let (st_text, st_led) = if vault_active {
+                (format!("KHO NAS ĐANG BẬT :{port_num}"), OK)
+            } else {
+                ("ĐANG TẮT".to_owned(), FG_MUTE)
+            };
+
+            let rows = vec![
+                ("Tên Kho NAS", local_computer_name(), None),
+                ("Địa chỉ nhận LAN", format!("{primary_ip}:{port_num}"), None),
+                (
+                    "Thư mục Kho lưu",
+                    truncate_text(&vault_dir_path.to_string_lossy(), 36),
+                    None,
+                ),
+                ("Dung lượng ổ đĩa", space_str, None),
+                ("Tự dọn bản cũ", prune_str, None),
+                ("Luồng & Đã nhận", stream_str, None),
+                ("Trạng thái", st_text, Some(st_led)),
+            ];
+            draw_kv_table(&mut cols[0], "Thông số Kho NAS", "Giá trị", &rows, Some(34));
+
+            pane_frame().show(&mut cols[1], |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new("Điều khiển Kho Lưu Trữ NAS (Máy 3)")
+                        .color(FG)
+                        .strong()
+                        .size(12.5),
+                );
+                ui.add_space(6.0);
+
+                ui.add_enabled_ui(!vault_active, |ui| {
+                    ui.label(RichText::new("Thư mục lưu file MP4").color(FG_DIM).size(11.5));
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        let resp = ui.add(
+                            TextEdit::singleline(&mut self.settings.nas_vault_dir)
+                                .hint_text(r"D:\LANStream-NAS")
+                                .desired_width((ui.available_width() - 78.0).max(150.0)),
+                        );
+                        if resp.changed() {
+                            save_settings(&self.settings);
+                        }
+                        if compact_button(ui, "Chọn...", false, true).clicked() {
+                            let initial = PathBuf::from(&self.settings.nas_vault_dir);
+                            if let Some(chosen) =
+                                pick_folder_dialog("Chọn thư mục chứa video của Kho NAS", Some(&initial))
+                            {
+                                self.settings.nas_vault_dir = chosen.to_string_lossy().into_owned();
+                                save_settings(&self.settings);
+                            }
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Tự động xoay vòng khi ổ đầy")
+                            .color(FG_DIM)
+                            .size(11.5),
+                    );
+                    ui.add_space(3.0);
+                    let prune_lbl = match self.settings.nas_min_free_gb {
+                        0 => "Tắt tự dọn (Lưu tuyệt đối)",
+                        3 => "Giữ trống tối thiểu 3 GB",
+                        10 => "Giữ trống tối thiểu 10 GB",
+                        25 => "Giữ trống tối thiểu 25 GB",
+                        _ => "Giữ trống tối thiểu 3 GB",
+                    };
+                    ComboBox::from_id_salt("nas_prune_gb")
+                        .width(ui.available_width())
+                        .selected_text(prune_lbl)
+                        .show_ui(ui, |ui| {
+                            for (val, lbl) in [
+                                (3u64, "Giữ trống tối thiểu 3 GB"),
+                                (10, "Giữ trống tối thiểu 10 GB"),
+                                (25, "Giữ trống tối thiểu 25 GB"),
+                                (0, "Tắt tự dọn (Lưu tuyệt đối)"),
+                            ] {
+                                if ui
+                                    .selectable_value(&mut self.settings.nas_min_free_gb, val, lbl)
+                                    .changed()
+                                {
+                                    save_settings(&self.settings);
+                                }
+                            }
+                        });
+                });
+
+                ui.add_space(6.0);
+                if ui
+                    .checkbox(
+                        &mut self.settings.nas_auto_start,
+                        RichText::new("Tự động bật Kho NAS khi mở ứng dụng")
+                            .color(FG_DIM)
+                            .size(11.5),
+                    )
+                    .changed()
+                {
+                    save_settings(&self.settings);
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if vault_active {
+                        if stop_button(ui, "Dừng Kho NAS", true).clicked() {
+                            self.stop_nas_server();
+                        }
+                    } else if primary_button(ui, "Bật Kho Lưu Trữ NAS", true).clicked() {
+                        self.start_nas_server();
+                    }
+                    if secondary_button(ui, "Mở Thư Mục", true).clicked() {
+                        let d = vault_dir_path.to_string_lossy().into_owned();
+                        self.open_folder_in_explorer(&d);
+                    }
+                    if !self.caps.firewall_ready
+                        && secondary_button(ui, "Mở Tường Lửa LAN", true).clicked()
+                    {
+                        self.spawn_install_firewall(false);
+                    }
+                });
+
+                if let Some(ref st) = stats {
+                    if !st.recent_files.is_empty() {
+                        ui.add_space(8.0);
+                        well_frame().show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(
+                                RichText::new("Tệp vừa lưu gần đây:")
+                                    .color(FG_DIM)
+                                    .strong()
+                                    .size(11.0),
+                            );
+                            for rf in st.recent_files.iter().take(4) {
+                                ui.label(
+                                    RichText::new(truncate_text(rf, 48))
+                                        .color(FG)
+                                        .monospace()
+                                        .size(10.5),
+                                );
+                            }
+                        });
+                    }
+                }
+            });
+        });
     }
 }
 
@@ -2000,6 +2745,7 @@ impl eframe::App for LanStreamApp {
                 match self.settings.mode {
                     TabMode::Sender => self.draw_sender_tab(ui),
                     TabMode::Receiver => self.draw_receiver_tab(ui),
+                    TabMode::NasVault => self.draw_nas_tab(ui),
                 }
 
                 ui.add_space(8.0);
@@ -2063,10 +2809,13 @@ impl eframe::App for LanStreamApp {
         self.handle_automation(ctx);
 
         if self.settings.mode == TabMode::Receiver
+            || self.settings.mode == TabMode::NasVault
             || self.sender_busy
             || self.receiver_busy
             || self.sender_session.is_some()
             || self.receiver_session.is_some()
+            || self.recorder_session.is_some()
+            || self.nas_server.is_some()
             || !matches!(
                 self.update_state,
                 UpdateUiState::Idle | UpdateUiState::UpToDate | UpdateUiState::Available(_)
@@ -2077,13 +2826,20 @@ impl eframe::App for LanStreamApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.stop_recorder();
         if let Some(sess) = self.receiver_session.take() {
             sess.stop();
         }
         if let Some(sess) = self.sender_session.take() {
             sess.stop();
         }
+        self.stop_nas_server();
         if let Ok(mut guard) = self.scanner.lock() {
+            if let Some(sc) = guard.take() {
+                sc.stop();
+            }
+        }
+        if let Ok(mut guard) = self.nas_scanner.lock() {
             if let Some(sc) = guard.take() {
                 sc.stop();
             }
@@ -2092,6 +2848,23 @@ impl eframe::App for LanStreamApp {
             save_settings(&self.settings);
         }
     }
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if (bytes as f64) >= GB {
+        format!("{:.2} GB", bytes as f64 / GB)
+    } else {
+        format!("{:.1} MB", bytes as f64 / MB)
+    }
+}
+
+fn format_duration_hms(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
 }
 
 fn main() {
@@ -2152,8 +2925,8 @@ fn main() {
 
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_inner_size([880.0, 560.0])
-            .with_min_inner_size([780.0, 500.0])
+            .with_inner_size([900.0, 650.0])
+            .with_min_inner_size([820.0, 590.0])
             .with_title("LANStream"),
         ..Default::default()
     };

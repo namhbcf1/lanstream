@@ -1,7 +1,8 @@
 #![allow(non_snake_case, non_camel_case_types, dead_code)]
 
 use lanstream_shm::{
-    ShmAudioWriter, ShmVideoWriter, MAX_VIDEO_HEIGHT, MAX_VIDEO_WIDTH,
+    ShmAudioWriter, ShmPacketWriter, ShmVideoWriter, MAX_COMPRESSED_PACKET_BYTES,
+    MAX_VIDEO_HEIGHT, MAX_VIDEO_WIDTH, VIDEO_CODEC_AV1, VIDEO_CODEC_H264, VIDEO_CODEC_HEVC,
 };
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -92,6 +93,8 @@ extern "system" {
         lpflOldProtect: *mut u32,
     ) -> i32;
     fn GetCurrentProcessId() -> u32;
+    fn QueryPerformanceFrequency(lpFrequency: *mut i64) -> i32;
+    fn QueryPerformanceCounter(lpPerformanceCount: *mut i64) -> i32;
 }
 
 #[link(name = "user32")]
@@ -124,6 +127,18 @@ static LOGGED_FIRST_VIDEO: AtomicBool = AtomicBool::new(false);
 static LOGGED_HW_XFER_FAIL: AtomicBool = AtomicBool::new(false);
 static LOGGED_UNSUPPORTED_FMT: AtomicBool = AtomicBool::new(false);
 static LOGGED_AUDIO_OPEN: AtomicBool = AtomicBool::new(false);
+static LOGGED_FIRST_PACKET: AtomicBool = AtomicBool::new(false);
+
+fn qpc_now_us() -> u64 {
+    unsafe {
+        let mut freq = 0i64;
+        let mut now = 0i64;
+        if QueryPerformanceFrequency(&mut freq) == 0 || freq <= 0 || QueryPerformanceCounter(&mut now) == 0 {
+            return lanstream_shm::unix_now_ms().saturating_mul(1000);
+        }
+        ((now as u128 * 1_000_000u128) / (freq as u128)) as u64
+    }
+}
 
 fn maybe_log_hooks_installed() {
     if RUNTIME_HOOKED.load(Ordering::Acquire) && !LOGGED_HOOKS_OK.swap(true, Ordering::AcqRel) {
@@ -159,6 +174,7 @@ static ORIG_SDL_OPEN_AUDIO_DEVICE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SDL_QUEUE_AUDIO: AtomicUsize = AtomicUsize::new(0);
 static ORIG_AVCODEC_RECEIVE_FRAME: AtomicUsize = AtomicUsize::new(0);
 static ORIG_AVCODEC_RECEIVE_FRAME_FLAGS: AtomicUsize = AtomicUsize::new(0);
+static ORIG_AVCODEC_SEND_PACKET: AtomicUsize = AtomicUsize::new(0);
 
 static ORIG_CREATE_WINDOW_EX_W: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SHOW_WINDOW: AtomicUsize = AtomicUsize::new(0);
@@ -197,6 +213,16 @@ struct TapAudioState {
 
 static VIDEO_STATE: OnceLock<Mutex<TapVideoState>> = OnceLock::new();
 static AUDIO_STATE: OnceLock<Mutex<TapAudioState>> = OnceLock::new();
+static PACKET_STATE: OnceLock<Mutex<Option<ShmPacketWriter>>> = OnceLock::new();
+
+fn with_packet_writer<F: FnOnce(&ShmPacketWriter)>(f: F) {
+    let lock = PACKET_STATE.get_or_init(|| Mutex::new(ShmPacketWriter::open_default().ok()));
+    if let Ok(guard) = lock.lock() {
+        if let Some(ref writer) = *guard {
+            f(writer);
+        }
+    }
+}
 
 fn with_video_state<F: FnOnce(&mut TapVideoState)>(f: F) {
     let lock = VIDEO_STATE.get_or_init(|| {
@@ -603,6 +629,13 @@ fn ensure_runtime_hooks_installed() {
             b"avcodec_receive_frame_flags",
             hook_avcodec_receive_frame_flags as *const () as usize,
             &ORIG_AVCODEC_RECEIVE_FRAME_FLAGS,
+        );
+        patch_and_store(
+            main_mod,
+            b"avcodec-63.dll",
+            b"avcodec_send_packet",
+            hook_avcodec_send_packet as *const () as usize,
+            &ORIG_AVCODEC_SEND_PACKET,
         );
         patch_and_store(
             main_mod,
@@ -1125,6 +1158,57 @@ unsafe extern "C" fn hook_avcodec_receive_frame_flags(
     }
     IN_AVCODEC_HOOK.with(|c| c.set(was_in));
     rc
+}
+
+unsafe extern "C" fn hook_avcodec_send_packet(avctx: *mut c_void, avpkt: *const c_void) -> i32 {
+    if !avctx.is_null() && !avpkt.is_null() {
+        const AVCODEC_ID_H264: i32 = 27;
+        const AVCODEC_ID_HEVC: i32 = 172;
+        const AVCODEC_ID_AV1: i32 = 222;
+
+        // Verified against vendor\moonlight\avcodec-63.dll: AVCodecContext.codec_id is at +24,
+        // AVPacket.data is at +24, and AVPacket.size is at +32.
+        let codec_id = *((avctx as *const u8).add(24) as *const i32);
+        let mapped_codec = match codec_id {
+            AVCODEC_ID_H264 => Some(VIDEO_CODEC_H264),
+            AVCODEC_ID_HEVC => Some(VIDEO_CODEC_HEVC),
+            AVCODEC_ID_AV1 => Some(VIDEO_CODEC_AV1),
+            _ => None,
+        };
+        if let Some(codec) = mapped_codec {
+            let pkt_bytes = avpkt as *const u8;
+            let data_ptr = std::ptr::read_unaligned(pkt_bytes.add(24) as *const *const u8);
+            let size = std::ptr::read_unaligned(pkt_bytes.add(32) as *const i32);
+            if !data_ptr.is_null() && size > 4 && (size as usize) <= MAX_COMPRESSED_PACKET_BYTES {
+                let payload = std::slice::from_raw_parts(data_ptr, size as usize);
+                let ts_us = qpc_now_us();
+                with_packet_writer(|w| {
+                    if w.write_packet(codec, ts_us, payload)
+                        && !LOGGED_FIRST_PACKET.swap(true, Ordering::AcqRel)
+                    {
+                        lanstream_shm::append_diag_event(
+                            "lanstream_tap",
+                            "INFO",
+                            "TapFirstCompressedPacket",
+                            &format!(
+                                "Moonlight tap capturing compressed codec={} size={} bytes",
+                                codec, size
+                            ),
+                            &format!("{{\"codec\":{codec},\"size\":{size}}}"),
+                        );
+                    }
+                });
+            }
+        }
+    }
+
+    let orig = ORIG_AVCODEC_SEND_PACKET.load(Ordering::Acquire);
+    if orig != 0 {
+        let f: extern "C" fn(*mut c_void, *const c_void) -> i32 = std::mem::transmute(orig);
+        f(avctx, avpkt)
+    } else {
+        -1
+    }
 }
 
 unsafe extern "C" fn hook_SDL_OpenAudioDevice(

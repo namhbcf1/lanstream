@@ -1,0 +1,1871 @@
+use std::collections::{HashSet, VecDeque};
+use std::fs::{self, File};
+use std::io::{BufWriter, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use lanstream_shm::{now_tick_ms as now_epoch_ms, PacketReadCursor, ShmAudioReader, ShmPacketReader};
+
+use crate::aac_mft::{AacEncoder, AAC_FRAME_SAMPLES};
+use crate::discovery::{DISCOVERY_PROTO, LAN_NAS_PORT};
+use crate::fmp4::{
+    build_fmp4_fragment, build_fmp4_init_segment, parse_access_unit, parse_h264_sps_dimensions,
+    parse_hevc_sps_dimensions, split_annexb_nals, BitstreamCodec, Fmp4TrackConfig, ParsedAccessUnit,
+    VideoSample,
+};
+use crate::win_native::{connect_smb_share_if_needed, list_lan_interfaces, query_disk_space};
+
+const FAT32_MAX_SEGMENT_BYTES: u64 = 3_800_000_000;
+const WRITER_CHANNEL_DEPTH: usize = 64;
+
+#[repr(C)]
+#[derive(Default)]
+struct WinSystemTime {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+}
+
+unsafe extern "system" {
+    fn GetLocalTime(lp_system_time: *mut WinSystemTime);
+}
+
+fn local_timestamp_filename_stamp() -> String {
+    let mut st = WinSystemTime::default();
+    unsafe {
+        GetLocalTime(&mut st);
+    }
+    format!(
+        "{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
+        st.year, st.month, st.day, st.hour, st.minute, st.second
+    )
+}
+
+fn make_segment_filename(seq_idx: u32) -> String {
+    let stamp = local_timestamp_filename_stamp();
+    if seq_idx <= 1 {
+        format!("LANStream_{stamp}.mp4")
+    } else {
+        format!("LANStream_{stamp}_part{seq_idx}.mp4")
+    }
+}
+
+fn is_lanstream_mp4_name(name: &str) -> bool {
+    name.starts_with("LANStream_") && name.ends_with(".mp4")
+}
+
+fn count_lanstream_mp4_files(dir: &Path) -> u32 {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    rd.flatten()
+        .filter(|e| {
+            e.file_type().map(|t| t.is_file()).unwrap_or(false)
+                && e.file_name()
+                    .to_str()
+                    .map(is_lanstream_mp4_name)
+                    .unwrap_or(false)
+        })
+        .count() as u32
+}
+
+pub fn sanitize_vault_filename(raw: &str) -> String {
+    let base = raw
+        .trim()
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let mut cleaned = String::with_capacity(base.len() + 16);
+    for ch in base.chars() {
+        if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+            cleaned.push('_');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    let cleaned = cleaned.replace("..", "_");
+    let mut out = if cleaned.is_empty() {
+        make_segment_filename(1)
+    } else {
+        cleaned
+    };
+    if !out.starts_with("LANStream_") {
+        out = format!("LANStream_{out}");
+    }
+    if !out.to_ascii_lowercase().ends_with(".mp4") {
+        out.push_str(".mp4");
+    } else if !out.ends_with(".mp4") {
+        let len = out.len();
+        out.replace_range(len - 4..len, ".mp4");
+    }
+    out
+}
+
+fn unique_dest_path(dir: &Path, filename: &str) -> PathBuf {
+    let candidate = dir.join(filename);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let stem = filename.strip_suffix(".mp4").unwrap_or(filename);
+    for i in 1..10_000 {
+        let alt = dir.join(format!("{stem}_{i}.mp4"));
+        if !alt.exists() {
+            return alt;
+        }
+    }
+    dir.join(format!("{stem}_{}.mp4", now_epoch_ms()))
+}
+
+pub fn prune_vault_dir(dir: &Path, min_free_bytes: u64, protected: Option<&Path>) -> usize {
+    if min_free_bytes == 0 || !dir.exists() {
+        return 0;
+    }
+    let Some((mut free_now, _)) = query_disk_space(dir) else {
+        return 0;
+    };
+    if free_now >= min_free_bytes {
+        return 0;
+    }
+
+    let protected_name = protected.and_then(|p| p.file_name()).map(|n| n.to_os_string());
+    let mut candidates: Vec<(SystemTime, PathBuf)> = fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_str()?;
+            if !is_lanstream_mp4_name(name_str) {
+                return None;
+            }
+            if let Some(ref p_name) = protected_name {
+                if &name == p_name {
+                    return None;
+                }
+            }
+            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            Some((mtime, entry.path()))
+        })
+        .collect();
+
+    candidates.sort_by_key(|(mtime, _)| *mtime);
+
+    let mut removed = 0usize;
+    for (_, path) in candidates {
+        if free_now >= min_free_bytes {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            removed += 1;
+            free_now = query_disk_space(dir).map(|(f, _)| f).unwrap_or(min_free_bytes);
+        }
+    }
+    removed
+}
+
+#[derive(Debug, Clone)]
+pub struct NasVaultStats {
+    pub tcp_port: u16,
+    pub vault_dir: PathBuf,
+    pub active_streams: u32,
+    pub files_saved: u32,
+    pub bytes_received: u64,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+    pub recent_files: Vec<String>,
+}
+
+struct NasVaultInnerStats {
+    files_saved: u32,
+    recent_files: VecDeque<String>,
+}
+
+struct ActiveStreamGuard(Arc<AtomicU32>, PathBuf, Arc<Mutex<HashSet<PathBuf>>>);
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+        if let Ok(mut set) = self.2.lock() {
+            set.remove(&self.1);
+        }
+    }
+}
+
+pub struct NasVaultServer {
+    pub tcp_port: u16,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub udp_port: u16,
+    pub vault_dir: PathBuf,
+    stop_flag: Arc<AtomicBool>,
+    stats: Arc<Mutex<NasVaultInnerStats>>,
+    bytes_total: Arc<AtomicU64>,
+    active_streams: Arc<AtomicU32>,
+    threads: Vec<thread::JoinHandle<()>>,
+}
+
+impl NasVaultServer {
+    pub fn start(
+        vault_dir: PathBuf,
+        host_id: String,
+        host_name: String,
+        tcp_port: u16,
+        udp_port: u16,
+        min_free_gb: u64,
+        on_log: Arc<dyn Fn(String) + Send + Sync>,
+    ) -> Result<Self, String> {
+        fs::create_dir_all(&vault_dir).map_err(|e| {
+            format!(
+                "Không tạo được thư mục Kho Lưu Trữ NAS ({}): {e}",
+                vault_dir.display()
+            )
+        })?;
+
+        let listener = TcpListener::bind(("0.0.0.0", tcp_port))
+            .map_err(|e| format!("Không mở được cổng Kho NAS TCP {tcp_port}: {e}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("set_nonblocking NAS TCP failed: {e}"))?;
+        let actual_tcp_port = listener
+            .local_addr()
+            .map_err(|e| format!("local_addr NAS TCP failed: {e}"))?
+            .port();
+
+        let udp = UdpSocket::bind(("0.0.0.0", udp_port))
+            .map_err(|e| format!("Không mở được cổng dò Kho NAS UDP {udp_port}: {e}"))?;
+        let _ = udp.set_broadcast(true);
+        let _ = udp.set_read_timeout(Some(Duration::from_millis(220)));
+        let actual_udp_port = udp
+            .local_addr()
+            .map_err(|e| format!("local_addr NAS UDP failed: {e}"))?
+            .port();
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(Mutex::new(NasVaultInnerStats {
+            files_saved: count_lanstream_mp4_files(&vault_dir),
+            recent_files: VecDeque::new(),
+        }));
+        let bytes_total = Arc::new(AtomicU64::new(0));
+        let active_streams = Arc::new(AtomicU32::new(0));
+        let active_paths = Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
+
+        let build_here_json = {
+            let vdir = vault_dir.clone();
+            let hid = host_id.clone();
+            let hname = host_name.clone();
+            move || -> String {
+                let (free_b, total_b) = query_disk_space(&vdir).unwrap_or((0, 0));
+                let file_count = count_lanstream_mp4_files(&vdir);
+                serde_json::json!({
+                    "ok": true,
+                    "proto": DISCOVERY_PROTO,
+                    "type": "NAS_HERE",
+                    "host_id": hid,
+                    "host_name": hname,
+                    "nas_port": actual_tcp_port,
+                    "free_gb": free_b / (1024 * 1024 * 1024),
+                    "total_gb": total_b / (1024 * 1024 * 1024),
+                    "file_count": file_count,
+                })
+                .to_string()
+            }
+        };
+
+        let udp_stop = Arc::clone(&stop_flag);
+        let udp_build = build_here_json.clone();
+        let udp_thread = thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let mut last_bcast = now_epoch_ms().saturating_sub(2000);
+            while !udp_stop.load(Ordering::Relaxed) {
+                let now = now_epoch_ms();
+                if now.saturating_sub(last_bcast) >= 1500 {
+                    last_bcast = now;
+                    let pkt = udp_build();
+                    let mut targets: HashSet<Ipv4Addr> = HashSet::new();
+                    targets.insert(Ipv4Addr::new(255, 255, 255, 255));
+                    for nic in list_lan_interfaces() {
+                        targets.insert(nic.broadcast);
+                    }
+                    for target in targets {
+                        let _ = udp.send_to(pkt.as_bytes(), SocketAddr::from((target, actual_udp_port)));
+                    }
+                }
+                if let Ok((n, src)) = udp.recv_from(&mut buf) {
+                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf[..n]) {
+                        let proto = val.get("proto").and_then(|v| v.as_str()).unwrap_or("");
+                        let typ = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        if proto == DISCOVERY_PROTO && typ == "NAS_DISCOVER" {
+                            let reply = udp_build();
+                            let _ = udp.send_to(reply.as_bytes(), src);
+                        }
+                    }
+                }
+            }
+        });
+
+        let tcp_stop = Arc::clone(&stop_flag);
+        let tcp_dir = vault_dir.clone();
+        let tcp_stats = Arc::clone(&stats);
+        let tcp_bytes = Arc::clone(&bytes_total);
+        let tcp_active = Arc::clone(&active_streams);
+        let tcp_paths = Arc::clone(&active_paths);
+        let tcp_build = build_here_json;
+        let tcp_log = Arc::clone(&on_log);
+        let min_free_bytes = min_free_gb.saturating_mul(1024 * 1024 * 1024);
+
+        let tcp_thread = thread::spawn(move || {
+            while !tcp_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, peer)) => {
+                        let dir = tcp_dir.clone();
+                        let st = Arc::clone(&tcp_stats);
+                        let btot = Arc::clone(&tcp_bytes);
+                        let act = Arc::clone(&tcp_active);
+                        let apaths = Arc::clone(&tcp_paths);
+                        let bjson = tcp_build.clone();
+                        let log_fn = Arc::clone(&tcp_log);
+                        let stop_inner = Arc::clone(&tcp_stop);
+                        thread::spawn(move || {
+                            handle_nas_tcp_client(
+                                stream,
+                                peer,
+                                &dir,
+                                min_free_bytes,
+                                st,
+                                btot,
+                                act,
+                                apaths,
+                                bjson,
+                                log_fn,
+                                stop_inner,
+                            );
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(30));
+                    }
+                    Err(_) => {
+                        thread::sleep(Duration::from_millis(80));
+                    }
+                }
+            }
+        });
+
+        on_log(format!(
+            "Kho Lưu Trữ NAS đã bật: cổng {} (thư mục {})",
+            actual_tcp_port,
+            vault_dir.display()
+        ));
+
+        Ok(Self {
+            tcp_port: actual_tcp_port,
+            udp_port: actual_udp_port,
+            vault_dir,
+            stop_flag,
+            stats,
+            bytes_total,
+            active_streams,
+            threads: vec![udp_thread, tcp_thread],
+        })
+    }
+
+    pub fn stats(&self) -> NasVaultStats {
+        let (free_bytes, total_bytes) = query_disk_space(&self.vault_dir).unwrap_or((0, 0));
+        let (files_saved, recent_files) = self
+            .stats
+            .lock()
+            .map(|g| (g.files_saved, g.recent_files.iter().cloned().collect()))
+            .unwrap_or((0, Vec::new()));
+        NasVaultStats {
+            tcp_port: self.tcp_port,
+            vault_dir: self.vault_dir.clone(),
+            active_streams: self.active_streams.load(Ordering::Acquire),
+            files_saved,
+            bytes_received: self.bytes_total.load(Ordering::Acquire),
+            free_bytes,
+            total_bytes,
+            recent_files,
+        }
+    }
+
+    pub fn stop(self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        for h in self.threads {
+            let _ = h.join();
+        }
+    }
+}
+
+fn read_command_line(stream: &mut TcpStream) -> Option<String> {
+    let mut line = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    while line.len() < 512 {
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                if byte[0] != b'\r' {
+                    line.push(byte[0]);
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    if line.is_empty() {
+        None
+    } else {
+        Some(String::from_utf8_lossy(&line).into_owned())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_nas_tcp_client(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    vault_dir: &Path,
+    min_free_bytes: u64,
+    stats: Arc<Mutex<NasVaultInnerStats>>,
+    bytes_total: Arc<AtomicU64>,
+    active_streams: Arc<AtomicU32>,
+    active_paths: Arc<Mutex<HashSet<PathBuf>>>,
+    build_here_json: impl Fn() -> String,
+    on_log: Arc<dyn Fn(String) + Send + Sync>,
+    stop_flag: Arc<AtomicBool>,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(2000)));
+    let Some(cmd) = read_command_line(&mut stream) else {
+        return;
+    };
+
+    if cmd == "PING" {
+        let mut resp = build_here_json();
+        resp.push('\n');
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+        return;
+    }
+
+    let Some(raw_name) = cmd.strip_prefix("LSNAS1 ") else {
+        let _ = stream.write_all(b"ERR unknown command\n");
+        return;
+    };
+
+    let clean_name = sanitize_vault_filename(raw_name);
+    let _ = fs::create_dir_all(vault_dir);
+    prune_vault_dir(vault_dir, min_free_bytes, None);
+
+    let dest_path = unique_dest_path(vault_dir, &clean_name);
+    let saved_name = dest_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| clean_name.clone());
+
+    let Ok(file) = File::create(&dest_path) else {
+        let _ = stream.write_all(b"ERR create file failed\n");
+        on_log(format!("Kho NAS lỗi mở tệp {}", dest_path.display()));
+        return;
+    };
+
+    if let Ok(mut set) = active_paths.lock() {
+        set.insert(dest_path.clone());
+    }
+    active_streams.fetch_add(1, Ordering::AcqRel);
+    let _guard = ActiveStreamGuard(active_streams, dest_path.clone(), active_paths);
+
+    if stream.write_all(b"OK\n").is_err() || stream.flush().is_err() {
+        return;
+    }
+
+    on_log(format!(
+        "Kho NAS đang nhận luồng từ {}: {}",
+        peer.ip(),
+        saved_name
+    ));
+
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+    let mut buf = [0u8; 64 * 1024];
+    let mut bytes_this_file = 0u64;
+    let mut since_flush = 0u64;
+    let mut since_prune = 0u64;
+
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if writer.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+                let n64 = n as u64;
+                bytes_this_file += n64;
+                since_flush += n64;
+                since_prune += n64;
+                bytes_total.fetch_add(n64, Ordering::AcqRel);
+                if since_flush >= 1024 * 1024 {
+                    let _ = writer.flush();
+                    since_flush = 0;
+                }
+                if since_prune >= 64 * 1024 * 1024 {
+                    prune_vault_dir(vault_dir, min_free_bytes, Some(&dest_path));
+                    since_prune = 0;
+                }
+            }
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let _ = writer.flush();
+    drop(writer);
+
+    if bytes_this_file > 0 {
+        if let Ok(mut g) = stats.lock() {
+            g.files_saved = count_lanstream_mp4_files(vault_dir);
+            g.recent_files.push_front(format!(
+                "{} ({:.1} MB)",
+                saved_name,
+                bytes_this_file as f64 / (1024.0 * 1024.0)
+            ));
+            while g.recent_files.len() > 12 {
+                g.recent_files.pop_back();
+            }
+        }
+        on_log(format!(
+            "Kho NAS đã lưu xong {} ({:.2} MB).",
+            saved_name,
+            bytes_this_file as f64 / (1024.0 * 1024.0)
+        ));
+    } else {
+        let _ = fs::remove_file(&dest_path);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum RecordTarget {
+    LocalOrSmb {
+        folder: String,
+        smb_user: String,
+        smb_pass: String,
+    },
+    LanStreamNas {
+        endpoint: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct RecorderOpts {
+    pub target: RecordTarget,
+    pub min_free_gb: u64,
+    pub split_minutes: u32,
+    pub spool_dir: PathBuf,
+    pub host_label: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RecorderLiveStatus {
+    pub recording: bool,
+    pub waiting_stream: bool,
+    pub using_spool_failover: bool,
+    pub active_file: String,
+    pub target_display: String,
+    pub bytes_written: u64,
+    pub segments_saved: u32,
+    pub elapsed_secs: u64,
+    pub video_frames: u64,
+    pub width: u32,
+    pub height: u32,
+    pub codec_label: String,
+    pub last_error: Option<String>,
+}
+
+enum WriterCmd {
+    OpenSegment {
+        file_name: String,
+        init_bytes: Vec<u8>,
+    },
+    WriteFragment(Vec<u8>),
+    CloseSegment,
+    Shutdown,
+}
+
+enum ActiveSink {
+    File {
+        writer: BufWriter<File>,
+        path: PathBuf,
+        is_spool: bool,
+    },
+    NasTcp {
+        stream: BufWriter<TcpStream>,
+    },
+}
+
+pub struct RecorderSession {
+    stop_flag: Arc<AtomicBool>,
+    live_status: Arc<Mutex<RecorderLiveStatus>>,
+    mux_thread: Option<thread::JoinHandle<()>>,
+    writer_thread: Option<thread::JoinHandle<()>>,
+}
+
+impl RecorderSession {
+    pub fn start(
+        opts: RecorderOpts,
+        on_log: Arc<dyn Fn(String) + Send + Sync>,
+    ) -> Result<Self, String> {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let target_display = match &opts.target {
+            RecordTarget::LocalOrSmb { folder, .. } => folder.clone(),
+            RecordTarget::LanStreamNas { endpoint } => format!("NAS {endpoint}"),
+        };
+
+        let live_status = Arc::new(Mutex::new(RecorderLiveStatus {
+            recording: false,
+            waiting_stream: true,
+            target_display,
+            ..Default::default()
+        }));
+
+        let (tx, rx) = mpsc::sync_channel::<WriterCmd>(WRITER_CHANNEL_DEPTH);
+
+        let writer_opts = opts.clone();
+        let writer_status = Arc::clone(&live_status);
+        let writer_log = Arc::clone(&on_log);
+        let writer_thread = thread::spawn(move || {
+            run_writer_thread(rx, writer_opts, writer_status, writer_log);
+        });
+
+        let mux_stop = Arc::clone(&stop_flag);
+        let mux_status = Arc::clone(&live_status);
+        let mux_log = Arc::clone(&on_log);
+        let mux_opts = opts;
+        let mux_thread = thread::spawn(move || {
+            run_mux_thread(mux_stop, tx, mux_opts, mux_status, mux_log);
+        });
+
+        Ok(Self {
+            stop_flag,
+            live_status,
+            mux_thread: Some(mux_thread),
+            writer_thread: Some(writer_thread),
+        })
+    }
+
+    pub fn status(&self) -> RecorderLiveStatus {
+        self.live_status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn stop(mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(h) = self.mux_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.writer_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn open_primary_sink(
+    target: &RecordTarget,
+    file_name: &str,
+    min_free_bytes: u64,
+) -> Result<ActiveSink, String> {
+    match target {
+        RecordTarget::LocalOrSmb {
+            folder,
+            smb_user,
+            smb_pass,
+        } => {
+            if folder.trim().is_empty() {
+                return Err("Chưa chọn thư mục lưu video.".to_owned());
+            }
+            connect_smb_share_if_needed(folder, smb_user, smb_pass)?;
+            let dir = Path::new(folder);
+            fs::create_dir_all(dir)
+                .map_err(|e| format!("Không tạo được thư mục lưu ({folder}): {e}"))?;
+            prune_vault_dir(dir, min_free_bytes, None);
+            let dest = unique_dest_path(dir, file_name);
+            let file = File::create(&dest)
+                .map_err(|e| format!("Không tạo được tệp ghi ({}): {e}", dest.display()))?;
+            Ok(ActiveSink::File {
+                writer: BufWriter::with_capacity(256 * 1024, file),
+                path: dest,
+                is_spool: false,
+            })
+        }
+        RecordTarget::LanStreamNas { endpoint } => {
+            let (ip, port) = crate::transport::resolve_host_and_port(endpoint, LAN_NAS_PORT)?;
+            let addr = SocketAddr::from((ip, port));
+            let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(1200))
+                .map_err(|e| format!("Kho NAS {ip}:{port} không phản hồi: {e}"))?;
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(2500)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(3000)));
+            let cmd = format!("LSNAS1 {file_name}\n");
+            stream
+                .write_all(cmd.as_bytes())
+                .and_then(|_| stream.flush())
+                .map_err(|e| format!("Lỗi gửi lệnh ghi tới NAS {ip}:{port}: {e}"))?;
+            let reply = read_command_line(&mut stream).unwrap_or_default();
+            if !reply.starts_with("OK") {
+                return Err(format!("Kho NAS từ chối nhận tệp: {reply}"));
+            }
+            Ok(ActiveSink::NasTcp {
+                stream: BufWriter::with_capacity(256 * 1024, stream),
+            })
+        }
+    }
+}
+
+fn open_spool_sink(spool_dir: &Path, file_name: &str) -> Result<ActiveSink, String> {
+    fs::create_dir_all(spool_dir)
+        .map_err(|e| format!("Không tạo được thư mục đệm Spool ({}): {e}", spool_dir.display()))?;
+    let dest = unique_dest_path(spool_dir, file_name);
+    let file = File::create(&dest)
+        .map_err(|e| format!("Không tạo được tệp đệm Spool ({}): {e}", dest.display()))?;
+    Ok(ActiveSink::File {
+        writer: BufWriter::with_capacity(256 * 1024, file),
+        path: dest,
+        is_spool: true,
+    })
+}
+
+fn write_bytes_to_sink(sink: &mut ActiveSink, data: &[u8]) -> Result<(), String> {
+    match sink {
+        ActiveSink::File { writer, .. } => {
+            writer
+                .write_all(data)
+                .map_err(|e| format!("Lỗi ghi tệp MP4: {e}"))
+        }
+        ActiveSink::NasTcp { stream } => stream
+            .write_all(data)
+            .map_err(|e| format!("Lỗi gửi dữ liệu tới Kho NAS: {e}")),
+    }
+}
+
+fn close_sink(sink: ActiveSink) {
+    match sink {
+        ActiveSink::File { mut writer, .. } => {
+            let _ = writer.flush();
+        }
+        ActiveSink::NasTcp { mut stream } => {
+            let _ = stream.flush();
+            if let Ok(inner) = stream.into_inner() {
+                let _ = inner.shutdown(std::net::Shutdown::Write);
+            }
+        }
+    }
+}
+
+fn active_spool_path(sink: &Option<ActiveSink>) -> Option<PathBuf> {
+    match sink {
+        Some(ActiveSink::File {
+            path,
+            is_spool: true,
+            ..
+        }) => Some(path.clone()),
+        _ => None,
+    }
+}
+
+fn flush_spool_dir(
+    spool_dir: &Path,
+    target: &RecordTarget,
+    min_free_bytes: u64,
+    active_spool: Option<&Path>,
+    on_log: &Arc<dyn Fn(String) + Send + Sync>,
+) -> usize {
+    if !spool_dir.exists() {
+        return 0;
+    }
+    let active_name = active_spool
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_os_string());
+    let mut files: Vec<PathBuf> = fs::read_dir(spool_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let meta = e.metadata().ok()?;
+            if !meta.is_file() || meta.len() == 0 {
+                return None;
+            }
+            let name = e.file_name();
+            if let Some(ref a) = active_name {
+                if &name == a {
+                    return None;
+                }
+            }
+            let s = name.to_str()?;
+            is_lanstream_mp4_name(s).then(|| e.path())
+        })
+        .collect();
+
+    files.sort();
+    let mut pushed = 0usize;
+    for spool_file in files {
+        let fname = spool_file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| make_segment_filename(1));
+
+        match target {
+            RecordTarget::LocalOrSmb {
+                folder,
+                smb_user,
+                smb_pass,
+            } => {
+                if folder.trim().is_empty() {
+                    break;
+                }
+                if connect_smb_share_if_needed(folder, smb_user, smb_pass).is_err() {
+                    break;
+                }
+                let dir = Path::new(folder);
+                if fs::create_dir_all(dir).is_err() {
+                    break;
+                }
+                prune_vault_dir(dir, min_free_bytes, None);
+                let dest = unique_dest_path(dir, &fname);
+                let part = dest.with_extension("mp4.part");
+                if fs::copy(&spool_file, &part).is_ok() && fs::rename(&part, &dest).is_ok() {
+                    let _ = fs::remove_file(&spool_file);
+                    pushed += 1;
+                    on_log(format!(
+                        "Đã đẩy bản ghi dự phòng Spool sang đích chính: {}",
+                        fname
+                    ));
+                } else {
+                    let _ = fs::remove_file(&part);
+                    break;
+                }
+            }
+            RecordTarget::LanStreamNas { endpoint } => {
+                let Ok(mut src) = File::open(&spool_file) else {
+                    continue;
+                };
+                let Ok(mut sink) = open_primary_sink(target, &fname, min_free_bytes) else {
+                    break;
+                };
+                let ok = match sink {
+                    ActiveSink::NasTcp { ref mut stream } => {
+                        std::io::copy(&mut src, stream).is_ok() && stream.flush().is_ok()
+                    }
+                    _ => false,
+                };
+                drop(src);
+                close_sink(sink);
+                if ok {
+                    let _ = fs::remove_file(&spool_file);
+                    pushed += 1;
+                    on_log(format!(
+                        "Kho NAS {} đã kết nối lại và nhận xong tệp Spool: {}",
+                        endpoint, fname
+                    ));
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    pushed
+}
+
+fn has_remaining_spool_files(spool_dir: &Path, active_spool: Option<&Path>) -> bool {
+    let active_name = active_spool
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_os_string());
+    fs::read_dir(spool_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            let is_file = e.file_type().map(|t| t.is_file()).unwrap_or(false);
+            if !is_file {
+                return false;
+            }
+            if let Some(ref a) = active_name {
+                if e.file_name() == *a {
+                    return false;
+                }
+            }
+            e.file_name()
+                .to_str()
+                .map(is_lanstream_mp4_name)
+                .unwrap_or(false)
+        })
+}
+
+fn run_writer_thread(
+    rx: mpsc::Receiver<WriterCmd>,
+    opts: RecorderOpts,
+    status: Arc<Mutex<RecorderLiveStatus>>,
+    on_log: Arc<dyn Fn(String) + Send + Sync>,
+) {
+    let min_free_bytes = opts.min_free_gb.saturating_mul(1024 * 1024 * 1024);
+    let mut sink: Option<ActiveSink> = None;
+    let mut current_file_name = String::new();
+    let mut current_init_bytes: Vec<u8> = Vec::new();
+    let mut last_flush = Instant::now();
+    let mut last_recovery = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now);
+
+    loop {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(WriterCmd::OpenSegment {
+                file_name,
+                init_bytes,
+            }) => {
+                if let Some(prev) = sink.take() {
+                    close_sink(prev);
+                }
+                let _ = flush_spool_dir(&opts.spool_dir, &opts.target, min_free_bytes, None, &on_log);
+
+                current_file_name = file_name.clone();
+                current_init_bytes = init_bytes;
+
+                let mut new_sink = match open_primary_sink(&opts.target, &file_name, min_free_bytes)
+                {
+                    Ok(s) => {
+                        if let Ok(mut g) = status.lock() {
+                            g.using_spool_failover = false;
+                            g.last_error = None;
+                            g.active_file = file_name.clone();
+                        }
+                        s
+                    }
+                    Err(primary_err) => {
+                        on_log(format!(
+                            "Đích lưu chính tạm ngắt ({}). Chuyển ngay sang Spool dự phòng để không mất khung hình.",
+                            primary_err
+                        ));
+                        match open_spool_sink(&opts.spool_dir, &file_name) {
+                            Ok(sp) => {
+                                if let Ok(mut g) = status.lock() {
+                                    g.using_spool_failover = true;
+                                    g.last_error = Some(primary_err);
+                                    g.active_file = file_name.clone();
+                                }
+                                sp
+                            }
+                            Err(sp_err) => {
+                                on_log(format!("Lỗi mở Spool dự phòng: {sp_err}"));
+                                if let Ok(mut g) = status.lock() {
+                                    g.last_error = Some(sp_err);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                };
+
+                if !current_init_bytes.is_empty() {
+                    if let Err(err) = write_bytes_to_sink(&mut new_sink, &current_init_bytes) {
+                        if !matches!(new_sink, ActiveSink::File { is_spool: true, .. }) {
+                            drop(new_sink);
+                            if let Ok(mut sp) = open_spool_sink(&opts.spool_dir, &file_name) {
+                                let _ = write_bytes_to_sink(&mut sp, &current_init_bytes);
+                                sink = Some(sp);
+                                if let Ok(mut g) = status.lock() {
+                                    g.using_spool_failover = true;
+                                    g.last_error = Some(err);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+                if let Ok(mut g) = status.lock() {
+                    g.bytes_written += current_init_bytes.len() as u64;
+                }
+                sink = Some(new_sink);
+                last_flush = Instant::now();
+            }
+            Ok(WriterCmd::WriteFragment(frag)) => {
+                let mut write_ok = false;
+                if let Some(ref mut s) = sink {
+                    match write_bytes_to_sink(s, &frag) {
+                        Ok(()) => {
+                            write_ok = true;
+                            if last_flush.elapsed() >= Duration::from_secs(2) {
+                                match s {
+                                    ActiveSink::File { writer, .. } => {
+                                        let _ = writer.flush();
+                                    }
+                                    ActiveSink::NasTcp { stream } => {
+                                        let _ = stream.flush();
+                                    }
+                                }
+                                last_flush = Instant::now();
+                            }
+                        }
+                        Err(err) => {
+                            let is_already_spool =
+                                matches!(s, ActiveSink::File { is_spool: true, .. });
+                            if !is_already_spool {
+                                on_log(format!(
+                                    "Mất kết nối đích lưu giữa phiên ({}). Tự động tạo đoạn MP4 dự phòng trong Spool.",
+                                    err
+                                ));
+                                let old = sink.take();
+                                drop(old);
+                                if let Ok(mut sp) = open_spool_sink(&opts.spool_dir, &current_file_name)
+                                {
+                                    if !current_init_bytes.is_empty()
+                                        && write_bytes_to_sink(&mut sp, &current_init_bytes).is_ok()
+                                        && write_bytes_to_sink(&mut sp, &frag).is_ok()
+                                    {
+                                        sink = Some(sp);
+                                        write_ok = true;
+                                        if let Ok(mut g) = status.lock() {
+                                            g.using_spool_failover = true;
+                                            g.last_error = Some(err);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if write_ok {
+                    if let Ok(mut g) = status.lock() {
+                        g.bytes_written += frag.len() as u64;
+                    }
+                }
+                if last_recovery.elapsed() >= Duration::from_secs(5) {
+                    let act = active_spool_path(&sink);
+                    if has_remaining_spool_files(&opts.spool_dir, act.as_deref()) {
+                        flush_spool_dir(
+                            &opts.spool_dir,
+                            &opts.target,
+                            min_free_bytes,
+                            act.as_deref(),
+                            &on_log,
+                        );
+                    }
+                    last_recovery = Instant::now();
+                }
+            }
+            Ok(WriterCmd::CloseSegment) => {
+                if let Some(prev) = sink.take() {
+                    close_sink(prev);
+                }
+                let _ = flush_spool_dir(&opts.spool_dir, &opts.target, min_free_bytes, None, &on_log);
+                if let Ok(mut g) = status.lock() {
+                    g.segments_saved += 1;
+                    g.using_spool_failover =
+                        has_remaining_spool_files(&opts.spool_dir, None);
+                }
+            }
+            Ok(WriterCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some(prev) = sink.take() {
+                    close_sink(prev);
+                }
+                let _ = flush_spool_dir(&opts.spool_dir, &opts.target, min_free_bytes, None, &on_log);
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if last_recovery.elapsed() >= Duration::from_millis(1200) {
+                    let act = active_spool_path(&sink);
+                    if has_remaining_spool_files(&opts.spool_dir, act.as_deref()) {
+                        flush_spool_dir(
+                            &opts.spool_dir,
+                            &opts.target,
+                            min_free_bytes,
+                            act.as_deref(),
+                            &on_log,
+                        );
+                        if !has_remaining_spool_files(&opts.spool_dir, act.as_deref())
+                            && act.is_none()
+                        {
+                            if let Ok(mut g) = status.lock() {
+                                g.using_spool_failover = false;
+                                g.last_error = None;
+                            }
+                        }
+                    }
+                    last_recovery = Instant::now();
+                }
+            }
+        }
+    }
+}
+
+struct PendingPacket {
+    meta: lanstream_shm::CompressedPacketMeta,
+    codec: BitstreamCodec,
+    width: u32,
+    height: u32,
+    au: ParsedAccessUnit,
+}
+
+struct ActiveSegmentState {
+    cfg: Fmp4TrackConfig,
+    segment_seq_num: u32,
+    started_at: Instant,
+    segment_bytes: u64,
+    frag_seq: u32,
+    video_base_dts_90k: u64,
+    audio_base_dts_48k: u64,
+    last_pkt_ts_us: u64,
+    last_packet_rx: Instant,
+    last_live_audio_rx: Instant,
+    audio_cursor: u64,
+    frag_video: Vec<VideoSample>,
+    frag_audio: Vec<Vec<u8>>,
+    frag_dur_90k: u64,
+    total_video_90k: u64,
+    total_audio_48k: u64,
+}
+
+fn cache_parameter_sets_from_annexb(
+    codec: BitstreamCodec,
+    raw: &[u8],
+    cached_vps: &mut Option<Vec<u8>>,
+    cached_sps: &mut Option<Vec<u8>>,
+    cached_pps: &mut Option<Vec<u8>>,
+) {
+    for nal in split_annexb_nals(raw) {
+        if nal.is_empty() {
+            continue;
+        }
+        match codec {
+            BitstreamCodec::H264 => match nal[0] & 0x1F {
+                7 => *cached_sps = Some(nal.to_vec()),
+                8 => *cached_pps = Some(nal.to_vec()),
+                _ => {}
+            },
+            BitstreamCodec::Hevc => match (nal[0] >> 1) & 0x3F {
+                32 => *cached_vps = Some(nal.to_vec()),
+                33 => *cached_sps = Some(nal.to_vec()),
+                34 => *cached_pps = Some(nal.to_vec()),
+                _ => {}
+            },
+        }
+    }
+}
+
+fn extract_dims(codec: BitstreamCodec, sps: &[u8]) -> Option<(u32, u32)> {
+    match codec {
+        BitstreamCodec::H264 => parse_h264_sps_dimensions(sps),
+        BitstreamCodec::Hevc => parse_hevc_sps_dimensions(sps),
+    }
+}
+
+fn compute_duration_90k(prev_us: u64, cur_us: u64) -> u32 {
+    if prev_us == 0 || cur_us <= prev_us {
+        return 1500; // 1/60s fallback at 90kHz
+    }
+    let delta_90k = ((cur_us - prev_us) * 90) / 1000;
+    delta_90k.clamp(300, 9_000) as u32
+}
+
+fn flush_active_fragment(seg: &mut ActiveSegmentState, tx: &mpsc::SyncSender<WriterCmd>) {
+    if seg.frag_video.is_empty() && seg.frag_audio.is_empty() {
+        return;
+    }
+    let frag = build_fmp4_fragment(
+        seg.frag_seq,
+        seg.video_base_dts_90k,
+        &seg.frag_video,
+        seg.audio_base_dts_48k,
+        &seg.frag_audio,
+    );
+    let frag_len = frag.len() as u64;
+    let sum_v_dur: u64 = seg.frag_video.iter().map(|v| v.duration_90k as u64).sum();
+    let sum_a_dur: u64 = (seg.frag_audio.len() as u64) * (AAC_FRAME_SAMPLES as u64);
+
+    let _ = tx.send(WriterCmd::WriteFragment(frag));
+    seg.frag_seq += 1;
+    seg.segment_bytes += frag_len;
+    seg.video_base_dts_90k += sum_v_dur;
+    seg.audio_base_dts_48k += sum_a_dur;
+    seg.frag_video.clear();
+    seg.frag_audio.clear();
+    seg.frag_dur_90k = 0;
+}
+
+fn close_active_segment(
+    seg: &mut ActiveSegmentState,
+    aac: &mut Option<AacEncoder>,
+    tx: &mpsc::SyncSender<WriterCmd>,
+    status: &Arc<Mutex<RecorderLiveStatus>>,
+    on_log: &Arc<dyn Fn(String) + Send + Sync>,
+    reason: &str,
+) {
+    if let Some(ref mut enc) = aac {
+        let mut tail = Vec::new();
+        let _ = enc.flush(&mut tail);
+        seg.total_audio_48k += (tail.len() as u64) * (AAC_FRAME_SAMPLES as u64);
+        seg.frag_audio.extend(tail);
+    }
+    flush_active_fragment(seg, tx);
+    let _ = tx.send(WriterCmd::CloseSegment);
+    let active_file_copy = status
+        .lock()
+        .map(|g| g.active_file.clone())
+        .unwrap_or_default();
+    if let Ok(mut g) = status.lock() {
+        g.recording = false;
+        g.waiting_stream = true;
+    }
+    on_log(format!(
+        "Đã chốt hoàn chỉnh tệp MP4 ({reason}): {active_file_copy}"
+    ));
+    // Re-create clean AAC encoder state for any future segment or reconnect.
+    *aac = AacEncoder::new_48k_stereo().ok();
+}
+
+fn run_mux_thread(
+    stop_flag: Arc<AtomicBool>,
+    tx: mpsc::SyncSender<WriterCmd>,
+    opts: RecorderOpts,
+    status: Arc<Mutex<RecorderLiveStatus>>,
+    on_log: Arc<dyn Fn(String) + Send + Sync>,
+) {
+    let mut pkt_reader: Option<ShmPacketReader> = ShmPacketReader::open_default().ok();
+    let mut aud_reader: Option<ShmAudioReader> = ShmAudioReader::open_default().ok();
+    let mut aac = match AacEncoder::new_48k_stereo() {
+        Ok(enc) => Some(enc),
+        Err(e) => {
+            on_log(format!("Cảnh báo AAC MFT: {e} (sẽ ghi hình không tiếng)."));
+            None
+        }
+    };
+
+    let mut pkt_cursor = PacketReadCursor::default();
+    let mut raw_buf = Vec::with_capacity(256 * 1024);
+    let mut pending: Vec<PendingPacket> = Vec::with_capacity(8);
+
+    let mut cached_vps: Option<Vec<u8>> = None;
+    let mut cached_sps: Option<Vec<u8>> = None;
+    let mut cached_pps: Option<Vec<u8>> = None;
+    let mut active_seg: Option<ActiveSegmentState> = None;
+    let mut segment_counter: u32 = 0;
+    let mut pcm_chunk = [0i16; AAC_FRAME_SAMPLES * 2];
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        if pkt_reader.is_none() {
+            pkt_reader = ShmPacketReader::open_default().ok();
+        }
+        if aud_reader.is_none() {
+            aud_reader = ShmAudioReader::open_default().ok();
+        }
+
+        let Some(ref reader) = pkt_reader else {
+            thread::sleep(Duration::from_millis(80));
+            continue;
+        };
+
+        let mut got_packet = false;
+        while let Some(meta) = reader.read_next(&mut pkt_cursor, &mut raw_buf) {
+            got_packet = true;
+            let Some(codec) = BitstreamCodec::from_shm_codec(meta.codec) else {
+                continue;
+            };
+            cache_parameter_sets_from_annexb(
+                codec,
+                &raw_buf,
+                &mut cached_vps,
+                &mut cached_sps,
+                &mut cached_pps,
+            );
+            let Some(mut au) = parse_access_unit(codec, &raw_buf) else {
+                continue;
+            };
+            if au.vps.is_none() {
+                au.vps = cached_vps.clone();
+            }
+            if au.sps.is_none() {
+                au.sps = cached_sps.clone();
+            }
+            if au.pps.is_none() {
+                au.pps = cached_pps.clone();
+            }
+
+            let dims = au
+                .sps
+                .as_deref()
+                .and_then(|sps| extract_dims(au.codec, sps));
+
+            if let Some(ref mut seg) = active_seg {
+                seg.last_packet_rx = Instant::now();
+                let (w, h) = dims.unwrap_or((seg.cfg.width, seg.cfg.height));
+                let sps_changed = au
+                    .sps
+                    .as_ref()
+                    .map(|s| s != &seg.cfg.sps)
+                    .unwrap_or(false)
+                    || au
+                        .pps
+                        .as_ref()
+                        .map(|p| p != &seg.cfg.pps)
+                        .unwrap_or(false);
+                let split_hit = opts.split_minutes > 0
+                    && seg.started_at.elapsed() >= Duration::from_secs(opts.split_minutes as u64 * 60)
+                    && au.is_keyframe;
+                let fat32_hit = seg.segment_bytes >= FAT32_MAX_SEGMENT_BYTES && au.is_keyframe;
+
+                if au.codec != seg.cfg.codec
+                    || w != seg.cfg.width
+                    || h != seg.cfg.height
+                    || sps_changed
+                    || split_hit
+                    || fat32_hit
+                {
+                    let reason = if split_hit {
+                        "chuyển đoạn theo thời lượng"
+                    } else if fat32_hit {
+                        "chuyển đoạn giới hạn 3.8GB"
+                    } else {
+                        "thay đổi độ phân giải luồng"
+                    };
+                    let mut closing = active_seg.take().unwrap();
+                    close_active_segment(&mut closing, &mut aac, &tx, &status, &on_log, reason);
+
+                    if au.codec != BitstreamCodec::Hevc {
+                        au.vps = None;
+                    }
+                    if let (Some(sps), Some(pps), Some((nw, nh))) =
+                        (au.sps.clone(), au.pps.clone(), dims)
+                    {
+                        if au.is_keyframe {
+                            segment_counter += 1;
+                            let asc = aac
+                                .as_ref()
+                                .map(|e| e.audio_specific_config())
+                                .unwrap_or([0x11, 0x90]);
+                            let cfg = Fmp4TrackConfig {
+                                codec: au.codec,
+                                width: nw,
+                                height: nh,
+                                vps: au.vps.clone().unwrap_or_default(),
+                                sps,
+                                pps,
+                                audio_specific_config: asc,
+                            };
+                            let init = build_fmp4_init_segment(&cfg);
+                            let fname = make_segment_filename(segment_counter);
+                            let _ = tx.send(WriterCmd::OpenSegment {
+                                file_name: fname.clone(),
+                                init_bytes: init,
+                            });
+                            let aud_cur = 0u64;
+                            let dur = compute_duration_90k(0, meta.ts_us);
+                            let new_seg = ActiveSegmentState {
+                                cfg,
+                                segment_seq_num: segment_counter,
+                                started_at: Instant::now(),
+                                segment_bytes: 0,
+                                frag_seq: 1,
+                                video_base_dts_90k: 0,
+                                audio_base_dts_48k: 0,
+                                last_pkt_ts_us: meta.ts_us,
+                                last_packet_rx: Instant::now(),
+                                last_live_audio_rx: Instant::now(),
+                                audio_cursor: aud_cur,
+                                frag_video: vec![VideoSample {
+                                    avcc_payload: au.length_prefixed_nals,
+                                    duration_90k: dur,
+                                    is_keyframe: true,
+                                }],
+                                frag_audio: Vec::new(),
+                                frag_dur_90k: dur as u64,
+                                total_video_90k: dur as u64,
+                                total_audio_48k: 0,
+                            };
+                            if let Ok(mut g) = status.lock() {
+                                g.recording = true;
+                                g.waiting_stream = false;
+                                g.active_file = fname;
+                                g.width = nw;
+                                g.height = nh;
+                                g.codec_label = match new_seg.cfg.codec {
+                                    BitstreamCodec::H264 => "H.264".to_owned(),
+                                    BitstreamCodec::Hevc => "HEVC".to_owned(),
+                                };
+                            }
+                            active_seg = Some(new_seg);
+                            continue;
+                        }
+                    }
+                    pending.clear();
+                } else {
+                    let dur = compute_duration_90k(seg.last_pkt_ts_us, meta.ts_us);
+                    seg.last_pkt_ts_us = meta.ts_us;
+                    seg.frag_dur_90k += dur as u64;
+                    seg.total_video_90k += dur as u64;
+                    seg.frag_video.push(VideoSample {
+                        avcc_payload: au.length_prefixed_nals,
+                        duration_90k: dur,
+                        is_keyframe: au.is_keyframe,
+                    });
+
+                    if let Ok(mut g) = status.lock() {
+                        g.video_frames += 1;
+                        g.elapsed_secs = seg.started_at.elapsed().as_secs();
+                    }
+
+                    // Drain live 48kHz audio into AAC encoder.
+                    if let (Some(ref ar), Some(ref mut enc)) = (&aud_reader, &mut aac) {
+                        let mut pulled_any = false;
+                        while ar.try_read_exact_s16_stereo(&mut seg.audio_cursor, &mut pcm_chunk) {
+                            pulled_any = true;
+                            let prev_len = seg.frag_audio.len();
+                            let _ = enc.push_pcm_i16(&pcm_chunk, &mut seg.frag_audio);
+                            let added = seg.frag_audio.len().saturating_sub(prev_len) as u64;
+                            seg.total_audio_48k += added * (AAC_FRAME_SAMPLES as u64);
+                        }
+                        if pulled_any {
+                            seg.last_live_audio_rx = Instant::now();
+                        }
+                    }
+
+                    // Silence keep-alive if Máy 1 audio stream is silent/absent so A/V tracks stay locked.
+                    if seg.last_live_audio_rx.elapsed() >= Duration::from_millis(120) {
+                        if let Some(ref mut enc) = aac {
+                            let video_ms = seg.total_video_90k / 90;
+                            let audio_ms = seg.total_audio_48k / 48;
+                            if video_ms > audio_ms + 80 {
+                                let silence = [0i16; AAC_FRAME_SAMPLES * 2];
+                                while (seg.total_audio_48k / 48) + 25 < video_ms {
+                                    let prev_len = seg.frag_audio.len();
+                                    let _ = enc.push_pcm_i16(&silence, &mut seg.frag_audio);
+                                    let added =
+                                        seg.frag_audio.len().saturating_sub(prev_len) as u64;
+                                    if added == 0 {
+                                        seg.total_audio_48k += AAC_FRAME_SAMPLES as u64;
+                                        break;
+                                    }
+                                    seg.total_audio_48k += added * (AAC_FRAME_SAMPLES as u64);
+                                }
+                            }
+                        }
+                    }
+
+                    if seg.frag_dur_90k >= 90_000
+                        || (seg.frag_dur_90k >= 45_000 && au.is_keyframe)
+                        || seg.frag_video.len() >= 90
+                    {
+                        flush_active_fragment(seg, &tx);
+                    }
+                    continue;
+                }
+            }
+
+            // ActiveSegment not started yet: run 4-frame PendingInit confirmation
+            // (filters Moonlight's initial 1-frame 1280x720 decode probe).
+            let (w, h) = match dims {
+                Some(d) => d,
+                None => continue,
+            };
+            if pending
+                .last()
+                .map(|p| p.codec != codec || p.width != w || p.height != h)
+                .unwrap_or(false)
+            {
+                pending.clear();
+            }
+            pending.push(PendingPacket {
+                meta,
+                codec,
+                width: w,
+                height: h,
+                au,
+            });
+            if pending.len() > 24 {
+                pending.remove(0);
+            }
+
+            let have_keyframe = pending.iter().any(|p| p.au.is_keyframe);
+            let have_params = pending.iter().any(|p| p.au.sps.is_some() && p.au.pps.is_some());
+            if pending.len() >= 4 && have_keyframe && have_params {
+                let first_kf_idx = pending
+                    .iter()
+                    .position(|p| p.au.is_keyframe)
+                    .unwrap_or(0);
+                let latest_vps = pending
+                    .iter()
+                    .rev()
+                    .find_map(|p| p.au.vps.clone())
+                    .unwrap_or_default();
+                let latest_sps = pending
+                    .iter()
+                    .rev()
+                    .find_map(|p| p.au.sps.clone())
+                    .unwrap_or_default();
+                let latest_pps = pending
+                    .iter()
+                    .rev()
+                    .find_map(|p| p.au.pps.clone())
+                    .unwrap_or_default();
+                let asc = aac
+                    .as_ref()
+                    .map(|e| e.audio_specific_config())
+                    .unwrap_or([0x11, 0x90]);
+                let cfg = Fmp4TrackConfig {
+                    codec,
+                    width: w,
+                    height: h,
+                    vps: latest_vps,
+                    sps: latest_sps,
+                    pps: latest_pps,
+                    audio_specific_config: asc,
+                };
+                let init_bytes = build_fmp4_init_segment(&cfg);
+                segment_counter += 1;
+                let fname = make_segment_filename(segment_counter);
+                let _ = tx.send(WriterCmd::OpenSegment {
+                    file_name: fname.clone(),
+                    init_bytes,
+                });
+
+                let aud_cur = 0u64;
+                let mut prev_ts = 0u64;
+                let mut frag_video = Vec::new();
+                let mut frag_dur = 0u64;
+                for p in pending.drain(..).skip(first_kf_idx) {
+                    let dur = compute_duration_90k(prev_ts, p.meta.ts_us);
+                    prev_ts = p.meta.ts_us;
+                    frag_dur += dur as u64;
+                    frag_video.push(VideoSample {
+                        avcc_payload: p.au.length_prefixed_nals,
+                        duration_90k: dur,
+                        is_keyframe: p.au.is_keyframe,
+                    });
+                }
+
+                let frame_count = frag_video.len() as u64;
+                let codec_lbl = match cfg.codec {
+                    BitstreamCodec::H264 => "H.264".to_owned(),
+                    BitstreamCodec::Hevc => "HEVC".to_owned(),
+                };
+                active_seg = Some(ActiveSegmentState {
+                    cfg,
+                    segment_seq_num: segment_counter,
+                    started_at: Instant::now(),
+                    segment_bytes: 0,
+                    frag_seq: 1,
+                    video_base_dts_90k: 0,
+                    audio_base_dts_48k: 0,
+                    last_pkt_ts_us: prev_ts,
+                    last_packet_rx: Instant::now(),
+                    last_live_audio_rx: Instant::now(),
+                    audio_cursor: aud_cur,
+                    frag_video,
+                    frag_audio: Vec::new(),
+                    frag_dur_90k: frag_dur,
+                    total_video_90k: frag_dur,
+                    total_audio_48k: 0,
+                });
+
+                if let Ok(mut g) = status.lock() {
+                    g.recording = true;
+                    g.waiting_stream = false;
+                    g.active_file = fname.clone();
+                    g.width = w;
+                    g.height = h;
+                    g.codec_label = codec_lbl.clone();
+                    g.video_frames += frame_count;
+                }
+                on_log(format!(
+                    "Bắt đầu ghi tự động {}x{} ({}): {} (đích: {}, host: {})",
+                    w, h, codec_lbl, fname,
+                    match &opts.target {
+                        RecordTarget::LocalOrSmb { folder, .. } => folder.clone(),
+                        RecordTarget::LanStreamNas { endpoint } => format!("NAS {endpoint}"),
+                    },
+                    opts.host_label
+                ));
+            }
+        }
+
+        // Auto-finalize cleanly when Máy 1 disconnects (SHM inactive or stalled > 2.5s while inactive).
+        let stream_active = reader.is_active();
+        if let Some(ref mut seg) = active_seg {
+            if let Ok(mut g) = status.lock() {
+                g.elapsed_secs = seg.started_at.elapsed().as_secs();
+            }
+            if !stream_active
+                && (!got_packet || seg.last_packet_rx.elapsed() >= Duration::from_millis(2500))
+            {
+                let mut closing = active_seg.take().unwrap();
+                close_active_segment(
+                    &mut closing,
+                    &mut aac,
+                    &tx,
+                    &status,
+                    &on_log,
+                    "Máy 1 ngắt kết nối",
+                );
+                pending.clear();
+                cached_vps = None;
+                cached_sps = None;
+                cached_pps = None;
+            } else if seg.frag_dur_90k >= 90_000 && seg.last_packet_rx.elapsed() >= Duration::from_millis(500) {
+                flush_active_fragment(seg, &tx);
+            }
+        } else if !stream_active && !pending.is_empty() {
+            pending.clear();
+        }
+
+        if !got_packet {
+            thread::sleep(Duration::from_millis(12));
+        }
+    }
+
+    if let Some(mut closing) = active_seg.take() {
+        let _ = closing.segment_seq_num;
+        close_active_segment(
+            &mut closing,
+            &mut aac,
+            &tx,
+            &status,
+            &on_log,
+            "người dùng bấm dừng",
+        );
+    }
+    let _ = tx.send(WriterCmd::Shutdown);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discovery::{probe_manual_nas_ip, NasScanner};
+    use crate::fmp4::Fmp4TrackConfig;
+
+    #[test]
+    fn nas_vault_server_streams_and_persists_fmp4_and_handles_ping() {
+        let base = std::env::temp_dir().join(format!("lanstream_nas_test_{}", now_epoch_ms()));
+        let vault_dir = base.join("vault");
+        let _ = fs::remove_dir_all(&base);
+
+        let srv = NasVaultServer::start(
+            vault_dir.clone(),
+            "nas-test-id".to_owned(),
+            "TEST-NAS-PC3".to_owned(),
+            0,
+            0,
+            0,
+            Arc::new(|_| {}),
+        )
+        .expect("NasVaultServer should bind ephemeral ports");
+
+        let scanner =
+            NasScanner::start(srv.udp_port, srv.tcp_port).expect("NasScanner should start");
+
+        let mut udp_found = None;
+        for _ in 0..25 {
+            if let Some(node) = scanner
+                .nodes()
+                .into_iter()
+                .find(|n| n.host_id == "nas-test-id")
+            {
+                udp_found = Some(node);
+                break;
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+        let discovered = udp_found.expect("NasScanner should find NasVaultServer over UDP");
+        assert_eq!(discovered.nas_port, srv.tcp_port);
+
+        let probed = probe_manual_nas_ip(&format!("127.0.0.1:{}", srv.tcp_port), LAN_NAS_PORT)
+            .expect("probe_manual_nas_ip PING should succeed");
+        assert_eq!(probed.host_name, "TEST-NAS-PC3");
+
+        let sample_payload = build_fmp4_init_segment(&Fmp4TrackConfig {
+            codec: BitstreamCodec::H264,
+            width: 1920,
+            height: 1080,
+            vps: Vec::new(),
+            sps: vec![0x67, 0x64, 0x00, 0x2A, 0xAC, 0xD9, 0x40, 0x78, 0x02, 0x27, 0xE5],
+            pps: vec![0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0],
+            audio_specific_config: [0x11, 0x90],
+        });
+
+        let target = RecordTarget::LanStreamNas {
+            endpoint: format!("127.0.0.1:{}", srv.tcp_port),
+        };
+        let mut sink =
+            open_primary_sink(&target, "LANStream_Test_Ping.mp4", 0).expect("LSNAS1 open ok");
+        write_bytes_to_sink(&mut sink, &sample_payload).expect("write fMP4 init ok");
+        close_sink(sink);
+
+        thread::sleep(Duration::from_millis(120));
+        let stats = srv.stats();
+        assert_eq!(stats.files_saved, 1);
+        assert_eq!(stats.bytes_received, sample_payload.len() as u64);
+        assert!(vault_dir.join("LANStream_Test_Ping.mp4").exists());
+
+        scanner.stop();
+        srv.stop();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn spool_failover_saves_locally_when_nas_offline_and_recovers() {
+        let base = std::env::temp_dir().join(format!("lanstream_spool_test_{}", now_epoch_ms()));
+        let spool_dir = base.join("spool");
+        let vault_dir = base.join("vault");
+        let _ = fs::remove_dir_all(&base);
+
+        // Pick a free ephemeral port, close the listener so it is guaranteed offline.
+        let closed_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        let cfg = Fmp4TrackConfig {
+            codec: BitstreamCodec::H264,
+            width: 1920,
+            height: 1080,
+            vps: Vec::new(),
+            sps: vec![0x67, 0x64, 0x00, 0x2A, 0xAC, 0xD9, 0x40, 0x78, 0x02, 0x27, 0xE5],
+            pps: vec![0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0],
+            audio_specific_config: [0x11, 0x90],
+        };
+        let init = build_fmp4_init_segment(&cfg);
+        let frag = build_fmp4_fragment(
+            1,
+            0,
+            &[VideoSample {
+                avcc_payload: vec![0, 0, 0, 4, 0x65, 0x88, 0x84, 0x21],
+                duration_90k: 1500,
+                is_keyframe: true,
+            }],
+            0,
+            &[],
+        );
+
+        let (tx, rx) = mpsc::sync_channel::<WriterCmd>(16);
+        let opts = RecorderOpts {
+            target: RecordTarget::LanStreamNas {
+                endpoint: format!("127.0.0.1:{port}"),
+            },
+            min_free_gb: 0,
+            split_minutes: 0,
+            spool_dir: spool_dir.clone(),
+            host_label: "SP-TEST".to_owned(),
+        };
+        let live_status = Arc::new(Mutex::new(RecorderLiveStatus::default()));
+        let w_status = Arc::clone(&live_status);
+        let w_handle = thread::spawn(move || {
+            run_writer_thread(rx, opts, w_status, Arc::new(|_| {}));
+        });
+
+        tx.send(WriterCmd::OpenSegment {
+            file_name: "LANStream_Spool_Failover.mp4".to_owned(),
+            init_bytes: init.clone(),
+        })
+        .unwrap();
+        tx.send(WriterCmd::WriteFragment(frag.clone())).unwrap();
+        tx.send(WriterCmd::CloseSegment).unwrap();
+
+        let mut spooled = false;
+        for _ in 0..30 {
+            let st = live_status.lock().unwrap().clone();
+            if st.using_spool_failover && spool_dir.join("LANStream_Spool_Failover.mp4").exists() {
+                spooled = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(spooled, "Writer must fail over cleanly to local spool when NAS is offline");
+
+        let raw_spool = fs::read(spool_dir.join("LANStream_Spool_Failover.mp4")).unwrap();
+        assert_eq!(raw_spool.len(), init.len() + frag.len());
+        assert!(raw_spool.windows(4).any(|w| w == b"ftyp"));
+        assert!(raw_spool.windows(4).any(|w| w == b"moov"));
+        assert!(raw_spool.windows(4).any(|w| w == b"moof"));
+        assert!(raw_spool.windows(4).any(|w| w == b"mdat"));
+
+        // Bring NasVaultServer online on that same port -> writer thread must auto-recover spool file.
+        let srv = NasVaultServer::start(
+            vault_dir.clone(),
+            "nas-recover".to_owned(),
+            "RECOVER-NAS".to_owned(),
+            port,
+            0,
+            0,
+            Arc::new(|_| {}),
+        )
+        .expect("NasVaultServer should bind recovery port");
+
+        let mut recovered = false;
+        for _ in 0..40 {
+            if vault_dir.join("LANStream_Spool_Failover.mp4").exists()
+                && !spool_dir.join("LANStream_Spool_Failover.mp4").exists()
+            {
+                recovered = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+        assert!(recovered, "Writer should automatically flush spooled MP4 once NAS comes online");
+
+        let uploaded = fs::read(vault_dir.join("LANStream_Spool_Failover.mp4")).unwrap();
+        assert_eq!(uploaded, raw_spool);
+
+        let _ = tx.send(WriterCmd::Shutdown);
+        let _ = w_handle.join();
+        srv.stop();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn auto_prune_removes_only_oldest_lanstream_mp4_files() {
+        let base = std::env::temp_dir().join(format!("lanstream_prune_test_{}", now_epoch_ms()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let protected = base.join("LANStream_2026_active.mp4");
+        let old1 = base.join("LANStream_2026_old1.mp4");
+        let keep_personal = base.join("personal_movie.mp4");
+        let keep_txt = base.join("notes.txt");
+
+        fs::write(&old1, vec![0xABu8; 4096]).unwrap();
+        thread::sleep(Duration::from_millis(25));
+        fs::write(&protected, vec![0xCDu8; 4096]).unwrap();
+        fs::write(&keep_personal, b"keep-me").unwrap();
+        fs::write(&keep_txt, b"keep-txt").unwrap();
+
+        let (free_now, total_now) = query_disk_space(&base).unwrap();
+        // Ask for a threshold larger than current volume free space to trigger oldest removal.
+        let impossible_threshold = free_now.saturating_add(total_now.min(1024 * 1024 * 1024)).max(u64::MAX / 2);
+        let removed = prune_vault_dir(&base, impossible_threshold, Some(&protected));
+
+        assert_eq!(removed, 1, "Only unprotected LANStream_*.mp4 should be pruned");
+        assert!(!old1.exists());
+        assert!(protected.exists(), "Active/protected file must never be deleted");
+        assert!(keep_personal.exists(), "Unrelated user MP4 must never be deleted");
+        assert!(keep_txt.exists(), "Unrelated text file must never be deleted");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

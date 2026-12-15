@@ -6,7 +6,7 @@ use std::io::Write;
 use std::mem::{size_of, zeroed};
 use std::net::Ipv4Addr;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1778,7 +1778,7 @@ pub fn install_firewall_rules(
     cmds.push("netsh advfirewall firewall delete rule name=\"LANStream UDP\" >nul 2>&1".to_owned());
     cmds.push("netsh advfirewall firewall add rule name=\"LANStream UDP\" dir=in action=allow protocol=UDP localport=48195,47998-48010,48198-48210 enable=yes profile=any".to_owned());
     cmds.push("netsh advfirewall firewall delete rule name=\"LANStream TCP\" >nul 2>&1".to_owned());
-    cmds.push("netsh advfirewall firewall add rule name=\"LANStream TCP\" dir=in action=allow protocol=TCP localport=48196,47984,47989,47990,48010,48184,48189,48190,48210 enable=yes profile=any".to_owned());
+    cmds.push("netsh advfirewall firewall add rule name=\"LANStream TCP\" dir=in action=allow protocol=TCP localport=48196,48197,47984,47989,47990,48010,48184,48189,48190,48210 enable=yes profile=any".to_owned());
 
     let joined = cmds.join(" & ");
     if elevated {
@@ -1813,6 +1813,154 @@ pub fn install_firewall_rules(
     }
 
     Ok(check_firewall_ready())
+}
+
+pub fn query_disk_space(path: &Path) -> Option<(u64, u64)> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    for candidate in path.ancestors() {
+        let s = candidate.as_os_str().to_string_lossy();
+        if s.is_empty() {
+            continue;
+        }
+        let mut normalized = s.into_owned();
+        // UNC roots (\\server\share) need a trailing backslash for GetDiskFreeSpaceExW.
+        if normalized.starts_with(r"\\") && !normalized.ends_with('\\') {
+            normalized.push('\\');
+        }
+        let wide = to_wide(&normalized);
+        let mut free_avail = 0u64;
+        let mut total_bytes = 0u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                PCWSTR(wide.as_ptr()),
+                Some(&mut free_avail),
+                Some(&mut total_bytes),
+                None,
+            )
+            .is_ok()
+        };
+        if ok && total_bytes > 0 {
+            return Some((free_avail, total_bytes));
+        }
+    }
+    None
+}
+
+fn extract_smb_share_root(path_str: &str) -> Option<String> {
+    let trimmed = path_str.trim();
+    if !trimmed.starts_with(r"\\") {
+        return None;
+    }
+    let rest = trimmed.trim_start_matches('\\');
+    let mut parts = rest.split('\\').filter(|p| !p.is_empty());
+    let server = parts.next()?;
+    let share = parts.next()?;
+    Some(format!(r"\\{server}\{share}"))
+}
+
+pub fn connect_smb_share_if_needed(path_str: &str, user: &str, pass: &str) -> Result<(), String> {
+    let Some(share_root) = extract_smb_share_root(path_str) else {
+        return Ok(());
+    };
+
+    // Fast path: already connected/accessible without prompt when credentials are omitted.
+    if user.trim().is_empty() && pass.trim().is_empty() {
+        if Path::new(&share_root).exists() || query_disk_space(Path::new(&share_root)).is_some() {
+            return Ok(());
+        }
+    }
+
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::NetworkManagement::WNet::{
+        WNetAddConnection2W, NETRESOURCEW, NET_CONNECT_FLAGS, RESOURCETYPE_DISK,
+    };
+
+    let mut remote_w = to_wide(&share_root);
+    let user_w = (!user.trim().is_empty()).then(|| to_wide(user.trim()));
+    let pass_w = (!pass.is_empty()).then(|| to_wide(pass));
+
+    let nr = NETRESOURCEW {
+        dwType: RESOURCETYPE_DISK,
+        lpRemoteName: PWSTR(remote_w.as_mut_ptr()),
+        ..unsafe { std::mem::zeroed() }
+    };
+
+    let pass_ptr = pass_w
+        .as_ref()
+        .map(|w| PCWSTR(w.as_ptr()))
+        .unwrap_or(PCWSTR::null());
+    let user_ptr = user_w
+        .as_ref()
+        .map(|w| PCWSTR(w.as_ptr()))
+        .unwrap_or(PCWSTR::null());
+
+    let err = unsafe { WNetAddConnection2W(&nr, pass_ptr, user_ptr, NET_CONNECT_FLAGS(0)) };
+    // 0 = NO_ERROR, 85 = ERROR_ALREADY_ASSIGNED, 1219 = ERROR_SESSION_CREDENTIAL_CONFLICT (already connected)
+    if err.0 == 0 || err.0 == 85 || err.0 == 1219 {
+        return Ok(());
+    }
+
+    let detail = match err.0 {
+        5 | 1326 => "Sai tài khoản/mật khẩu hoặc NAS từ chối truy cập (Access Denied).".to_owned(),
+        53 | 67 | 1203 => "Không tìm thấy máy chủ SMB hoặc sai tên thư mục chia sẻ (\\IP\\Share).".to_owned(),
+        121 => "Quá thời gian kết nối SMB tới NAS.".to_owned(),
+        code => format!("Mã lỗi Windows SMB #{code}."),
+    };
+    Err(format!("Không kết nối được SMB {share_root}: {detail}"))
+}
+
+pub fn pick_folder_dialog(title: &str, initial: Option<&Path>) -> Option<PathBuf> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IBindCtx,
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
+        FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    };
+
+    unsafe {
+        let co_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let co_inited = co_hr.is_ok();
+
+        let result: Option<PathBuf> = (|| {
+            let dlg: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let opts = dlg.GetOptions().ok()?;
+            let _ = dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR);
+            let title_w = to_wide(title);
+            let _ = dlg.SetTitle(PCWSTR(title_w.as_ptr()));
+
+            if let Some(init_dir) = initial {
+                if init_dir.exists() {
+                    let init_w = to_wide(&init_dir.to_string_lossy());
+                    if let Ok(item) = SHCreateItemFromParsingName::<_, Option<&IBindCtx>, IShellItem>(
+                        PCWSTR(init_w.as_ptr()),
+                        None,
+                    ) {
+                        let _ = dlg.SetFolder(&item);
+                    }
+                }
+            }
+
+            if dlg.Show(None).is_err() {
+                return None;
+            }
+            let item: IShellItem = dlg.GetResult().ok()?;
+            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let selected = pwstr.to_string().ok().map(PathBuf::from);
+            CoTaskMemFree(Some(pwstr.0 as *const c_void));
+            selected
+        })();
+
+        if co_inited {
+            CoUninitialize();
+        }
+        result
+    }
 }
 
 #[cfg(test)]
@@ -1892,5 +2040,24 @@ mod tests {
         assert!(parse_http_url("http://github.com/namhbcf1/lanstream").is_err());
         assert!(parse_http_url("http://192.168.1.50/setup.exe").is_err());
         assert!(parse_http_url("ftp://github.com/file.exe").is_err());
+    }
+
+    #[test]
+    fn query_disk_space_returns_valid_capacity_for_existing_and_nested_paths() {
+        let base = std::env::temp_dir();
+        let (free_b, total_b) =
+            query_disk_space(&base).expect("temp_dir must report valid NTFS/ReFS capacity");
+        assert!(total_b > 0);
+        assert!(free_b <= total_b);
+
+        let non_existent_child = base
+            .join("lanstream_nonexistent_dir_v130")
+            .join("nested_child");
+        let (child_free, child_total) = query_disk_space(&non_existent_child)
+            .expect("ancestor walk should resolve parent volume capacity");
+        assert_eq!(child_total, total_b);
+        assert!(child_free > 0);
+        assert!(extract_smb_share_root(r"\\192.168.1.99\LANStream\2026").as_deref() == Some(r"\\192.168.1.99\LANStream"));
+        assert!(extract_smb_share_root(r"D:\Recordings").is_none());
     }
 }

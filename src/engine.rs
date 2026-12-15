@@ -1949,4 +1949,260 @@ size=0
             }
         }
     }
+
+    #[test]
+    #[ignore]
+    fn live_e2e_unlimited_fhd_nas_recording_and_disconnect_finalize() {
+        use crate::recorder::{NasVaultServer, RecordTarget, RecorderOpts, RecorderSession};
+        use windows::core::PCWSTR;
+        use windows::Win32::Media::MediaFoundation::{
+            IMFSourceReader, MFCreateSourceReaderFromURL, MFShutdown, MFStartup,
+            MFSTARTUP_NOSOCKET, MF_MT_FRAME_SIZE, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+            MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+        };
+        use windows::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED,
+        };
+
+        let vendor = resolve_vendor_paths();
+        assert!(vendor.sunshine_exe.exists(), "sunshine.exe missing");
+        assert!(vendor.moonlight_exe.exists(), "moonlight.exe missing");
+        assert!(vendor.tap_dll.exists(), "lanstream_tap.dll missing");
+
+        let base = std::env::temp_dir().join("lanstream_live_nas_rec_e2e");
+        let vault_dir = base.join("nas_vault");
+        let spool_dir = base.join("spool");
+        let state_dir = base.join("sender_state");
+        let moonlight_state_dir = vendor
+            .moonlight_exe
+            .parent()
+            .map(|p| p.join("Moonlight Game Streaming Project"));
+
+        let _ = fs::remove_dir_all(&base);
+        if let Some(ref d) = moonlight_state_dir {
+            let _ = fs::remove_dir_all(d);
+        }
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let nas_srv = NasVaultServer::start(
+            vault_dir.clone(),
+            "e2e-nas-vault".to_owned(),
+            "E2E-NAS-PC3".to_owned(),
+            0,
+            0,
+            0,
+            Arc::new(|_| {}),
+        )
+        .expect("NasVaultServer should start on ephemeral ports");
+
+        let hw = detect_gpus_and_displays();
+        let sender = SenderSession::start(
+            &vendor.sunshine_exe,
+            &state_dir,
+            "nas-e2e-host",
+            "NAS-E2E-PC1",
+            &hw.primary_gpu,
+            60,
+            "auto",
+            "auto",
+            hw.has_nvidia,
+            crate::win_native::get_windows_build_number(),
+            true,
+            "",
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        )
+        .expect("SenderSession should boot");
+
+        let scanner = Arc::new(Mutex::new(Some(
+            ReceiverScanner::start(LAN_DISCOVERY_PORT, LAN_PAIR_PORT).unwrap(),
+        )));
+        let mut found = None;
+        for _ in 0..35 {
+            if let Some(h) = scanner
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .find_by_host_id("nas-e2e-host")
+            {
+                found = Some(h);
+                break;
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+        let mut host = found.expect("Scanner should discover loopback SenderSession");
+        host.ip = "127.0.0.1".to_owned();
+
+        let recorder = RecorderSession::start(
+            RecorderOpts {
+                target: RecordTarget::LanStreamNas {
+                    endpoint: format!("127.0.0.1:{}", nas_srv.tcp_port),
+                },
+                min_free_gb: 0,
+                split_minutes: 0,
+                spool_dir: spool_dir.clone(),
+                host_label: "NAS-E2E-PC1".to_owned(),
+            },
+            Arc::new(|_| {}),
+        )
+        .expect("RecorderSession should arm before stream start");
+
+        let rec = ReceiverSession::start(
+            vendor.moonlight_exe.clone(),
+            ReceiverLaunchOpts {
+                host,
+                client_name: "NAS-E2E-PC2".to_owned(),
+                tap_dll: vendor.tap_dll.clone(),
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                bitrate_kbps: 20_000,
+                display_mode: "windowed".to_owned(),
+                video_codec: "H.264".to_owned(),
+                audio_device: "vcam".to_owned(),
+                available_audio: vec![],
+                virtual_capture_card: true,
+                prevent_minimize_freeze: true,
+                auto_reconnect: false,
+            },
+            Arc::clone(&scanner),
+            Arc::new(|_, _| {}),
+            Arc::new(|_| {}),
+        )
+        .expect("ReceiverSession should start");
+
+        // Wait until RecorderSession captures >= 90 video frames and > 100 KB streamed to NAS.
+        let mut captured_live = false;
+        for _ in 0..240 {
+            let rst = recorder.status();
+            let nst = nas_srv.stats();
+            if rst.recording && rst.video_frames >= 90 && nst.bytes_received >= 100_000 {
+                captured_live = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+        assert!(
+            captured_live,
+            "RecorderSession should capture >= 90 FHD frames (>100KB) into NAS: {:?}",
+            recorder.status()
+        );
+
+        let rec_st = recorder.status();
+        assert_eq!((rec_st.width, rec_st.height), (1920, 1080));
+        assert!(!rec_st.using_spool_failover);
+
+        // Simulate Máy 1 abrupt disconnect while Máy 2 capture stays open -> auto-finalize MP4!
+        sender.stop();
+
+        let mut finalized_on_disconnect = false;
+        for _ in 0..100 {
+            let rst = recorder.status();
+            let nst = nas_srv.stats();
+            if !rst.recording && rst.segments_saved >= 1 && nst.active_streams == 0 && nst.files_saved >= 1 {
+                finalized_on_disconnect = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            finalized_on_disconnect,
+            "RecorderSession must auto-finalize completed MP4 on Máy 1 disconnect: rec={:?}, nas={:?}",
+            recorder.status(),
+            nas_srv.stats()
+        );
+
+        recorder.stop();
+        rec.stop();
+        if let Some(sc) = scanner.lock().unwrap().take() {
+            sc.stop();
+        }
+        let nas_stats = nas_srv.stats();
+        nas_srv.stop();
+
+        // Find the saved MP4 inside NAS vault and validate real Windows Media Foundation playback!
+        let saved_mp4 = fs::read_dir(&vault_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("mp4"))
+            .expect("Expected saved LANStream_*.mp4 inside NAS vault");
+        let meta = fs::metadata(&saved_mp4).unwrap();
+        assert!(meta.len() >= 100_000, "Saved MP4 too small: {}", meta.len());
+        assert!(nas_stats.files_saved >= 1);
+
+        unsafe {
+            let co = CoInitializeEx(None, COINIT_MULTITHREADED);
+            MFStartup(0x0002_0070, MFSTARTUP_NOSOCKET).expect("MFStartup ok");
+
+            let wide_path: Vec<u16> = saved_mp4
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let reader: IMFSourceReader =
+                MFCreateSourceReaderFromURL(PCWSTR(wide_path.as_ptr()), None)
+                    .expect("Windows MFCreateSourceReaderFromURL must open saved fMP4 cleanly");
+
+            let v_idx = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+            let a_idx = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+            let v_mt = reader
+                .GetNativeMediaType(v_idx, 0)
+                .expect("Video native media type present in MP4");
+            let frame_size = v_mt
+                .GetUINT64(&MF_MT_FRAME_SIZE)
+                .expect("MF_MT_FRAME_SIZE readable");
+            let vw = (frame_size >> 32) as u32;
+            let vh = (frame_size & 0xFFFF_FFFF) as u32;
+            assert_eq!((vw, vh), (1920, 1080), "MP4 video dimensions must be 1920x1080");
+
+            let _a_mt = reader
+                .GetNativeMediaType(a_idx, 0)
+                .expect("AAC audio native media type present in MP4");
+
+            let mut v_samples_read = 0usize;
+            for _ in 0..15 {
+                let mut flags = 0u32;
+                let mut sample = None;
+                reader
+                    .ReadSample(v_idx, 0, None, Some(&mut flags), None, Some(&mut sample))
+                    .expect("ReadSample video ok");
+                if sample.is_some() {
+                    v_samples_read += 1;
+                }
+                if v_samples_read >= 5 {
+                    break;
+                }
+            }
+            assert!(v_samples_read >= 5, "Expected >= 5 video samples readable by Windows MF, got {v_samples_read}");
+
+            let mut a_samples_read = 0usize;
+            for _ in 0..10 {
+                let mut flags = 0u32;
+                let mut sample = None;
+                reader
+                    .ReadSample(a_idx, 0, None, Some(&mut flags), None, Some(&mut sample))
+                    .expect("ReadSample audio ok");
+                if sample.is_some() {
+                    a_samples_read += 1;
+                }
+                if a_samples_read >= 2 {
+                    break;
+                }
+            }
+            assert!(a_samples_read >= 2, "Expected >= 2 AAC audio samples readable by Windows MF, got {a_samples_read}");
+
+            drop(reader);
+            let _ = MFShutdown();
+            if co.is_ok() {
+                CoUninitialize();
+            }
+        }
+
+        let _ = fs::remove_dir_all(&base);
+        if let Some(ref d) = moonlight_state_dir {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
 }

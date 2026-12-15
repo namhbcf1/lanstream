@@ -16,7 +16,12 @@ Cầu nối truyền hình ảnh & âm thanh Dual-PC qua mạng LAN biến toàn
   - Trong **OBS Studio** (`Video Capture Device`) hoặc **TikTok LIVE Studio** (`Add source -> Capture card`):
     - **Video device**: chọn **`LANStream Capture Card`**.
     - **Audio capture**: tự động khớp **`LANStream Capture Card`** (giống Capture Card cắm dây UVC).
+  - **Ghi lưu tự động FHD không giới hạn (`0%` nén lại, Crash-proof `fMP4`)**: mặc định bật sẵn khi bắt đầu thu trên Máy 2, tự động đóng gói luồng video gốc (`H.264`/`HEVC`) kèm âm thanh `AAC` (`CLSID_AACMFTEncoder`) vào file `.mp4` (hỗ trợ lưu vào thư mục Máy 2, đường dẫn `SMB` dạng `\\IP\Share`, hoặc gửi thẳng qua mạng sang **Máy 3: Kho Lưu Trữ NAS**). Nếu Máy 1 đột ngột ngắt kết nối hoặc bấm **Ngắt Thu**, file `.mp4` tự động chốt hoàn chỉnh để xem lại ngay; nếu NAS/SMB tạm mất mạng, bộ đệm **Spool dự phòng** (`%LOCALAPPDATA%\LANStream\Spool`) tự giữ frame và đồng bộ lại ngay khi NAS trực tuyến.
   - Bấm **`Lỗi Online`** hoặc **`Gửi Lỗi`** ở thanh trên để đẩy và xem nhật ký chẩn đoán đa tiến trình trực tuyến tại **`https://lanstream-logs.bangachieu2.workers.dev`**.
+
+- **Máy 3: Kho Lưu Trữ NAS (Cổng TCP `48197` / UDP `48198`)**
+  - Cài cùng 1 file `LANStream` trên một máy thứ 3 trong mạng LAN (hoặc NAS Windows), mở tab **Máy 3: Kho Lưu Trữ NAS** và bấm **Bật Kho Lưu Trữ NAS**.
+  - Nhận luồng `.mp4` trực tiếp từ Máy 2 (`0%` CPU nén lại), tự khám phá qua UDP `48198`, giữ chống tràn ổ đĩa với tùy chọn tự xoay vòng xóa tệp `LANStream_*.mp4` cũ nhất (`3 GB` / `10 GB` / `25 GB` / `Tắt`).
 
 ## Kiến trúc Zero-Auth / Zero-Password
 
@@ -49,7 +54,7 @@ Yêu cầu: Windows, Rust toolchain (`cargo`), PowerShell và NSIS (`makensis.ex
 4. Đóng gói bộ cài NSIS (tạo thư mục `dist\` trước nếu chưa có):
    ```powershell
    New-Item -ItemType Directory -Force -Path dist | Out-Null
-   & "C:\Program Files (x86)\NSIS\makensis.exe" "/DAPP_VERSION=1.2.0" "installer.nsi"
+   & "C:\Program Files (x86)\NSIS\makensis.exe" "/DAPP_VERSION=1.3.0" "installer.nsi"
    ```
 5. Dọn tệp build/tạm (`target\`, tệp `.tmp`/`.log`/`.part` và cache cấu hình Moonlight tạm) mà vẫn giữ `dist\`, `src\`, `crates\`, `assets\` và `vendor\`:
    ```powershell

@@ -7,9 +7,18 @@ use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 
 pub const VIDEO_SHM_NAME: &str = "Local\\LANStream_VCam_Video_v1";
 pub const AUDIO_SHM_NAME: &str = "Local\\LANStream_VCam_Audio_v1";
+pub const PACKET_SHM_NAME: &str = "Local\\LANStream_VCam_Packet_v1";
 
 pub const VIDEO_MAGIC: u32 = 0x4C53_5631; // "LSV1"
 pub const AUDIO_MAGIC: u32 = 0x4C53_4131; // "LSA1"
+pub const PACKET_MAGIC: u32 = 0x4C53_504B; // "LSPK"
+
+pub const VIDEO_CODEC_H264: u32 = 1;
+pub const VIDEO_CODEC_HEVC: u32 = 2;
+pub const VIDEO_CODEC_AV1: u32 = 3;
+
+const PKT_REC_DATA: u32 = 0x504B_5431;
+const PKT_REC_WRAP: u32 = 0x504B_5752;
 
 pub const STATE_IDLE: u32 = 0;
 pub const STATE_STREAMING: u32 = 1;
@@ -29,7 +38,12 @@ pub const AUDIO_RING_FRAMES: usize = 65_536;
 pub const AUDIO_RING_BYTES: usize = AUDIO_RING_FRAMES * 4;
 pub const AUDIO_SHM_TOTAL_BYTES: usize = HEADER_BYTES + AUDIO_RING_BYTES;
 
+pub const PACKET_RING_BYTES: usize = 16 * 1024 * 1024;
+pub const PACKET_SHM_TOTAL_BYTES: usize = HEADER_BYTES + PACKET_RING_BYTES;
+pub const MAX_COMPRESSED_PACKET_BYTES: usize = 4 * 1024 * 1024;
+
 pub const TELEMETRY_TIMEOUT_MS: u64 = 1_800;
+pub const PACKET_HEARTBEAT_TIMEOUT_MS: u64 = 3_500;
 
 const PAGE_READWRITE: u32 = 0x04;
 const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
@@ -599,6 +613,356 @@ impl ShmAudioReader {
         *read_cursor += take as u64;
         true
     }
+
+    /// Reads `out_stereo_i16.len() / 2` stereo frames only if that many frames are available
+    /// in the 48kHz ring. Returns `false` if waiting on producer or inactive.
+    pub fn try_read_exact_s16_stereo(
+        &self,
+        read_cursor: &mut u64,
+        out_stereo_i16: &mut [i16],
+    ) -> bool {
+        let frames_needed = out_stereo_i16.len() / 2;
+        if frames_needed == 0 {
+            return false;
+        }
+        let hdr = self.header();
+        if hdr.magic.load(Ordering::Acquire) != AUDIO_MAGIC {
+            return false;
+        }
+        let state = hdr.state.load(Ordering::Acquire);
+        let hb = hdr.heartbeat_ms.load(Ordering::Acquire);
+        let write_pos = hdr.write_frame_pos.load(Ordering::Acquire);
+        let now = now_tick_ms();
+        if state != STATE_STREAMING
+            || write_pos == 0
+            || hb == 0
+            || now.saturating_sub(hb) > TELEMETRY_TIMEOUT_MS
+        {
+            return false;
+        }
+
+        fence(Ordering::Acquire);
+        if *read_cursor == 0 || *read_cursor > write_pos || write_pos.saturating_sub(*read_cursor) > 4800 {
+            *read_cursor = write_pos.saturating_sub(frames_needed as u64);
+        }
+        let avail = (write_pos - *read_cursor) as usize;
+        if avail < frames_needed {
+            return false;
+        }
+        let ring_base = unsafe { self.map.base().add(HEADER_BYTES) as *const i16 };
+        let mut dst_off = 0usize;
+        let mut rem = frames_needed;
+        let mut cur = *read_cursor;
+        while rem > 0 {
+            let ring_idx = (cur as usize) % AUDIO_RING_FRAMES;
+            let chunk_frames = rem.min(AUDIO_RING_FRAMES - ring_idx);
+            unsafe {
+                copy_nonoverlapping(
+                    ring_base.add(ring_idx * 2),
+                    out_stereo_i16.as_mut_ptr().add(dst_off * 2),
+                    chunk_frames * 2,
+                );
+            }
+            dst_off += chunk_frames;
+            cur += chunk_frames as u64;
+            rem -= chunk_frames;
+        }
+        *read_cursor += frames_needed as u64;
+        true
+    }
+}
+
+#[repr(C)]
+struct PacketShmHeader {
+    magic: AtomicU32,
+    state: AtomicU32,
+    heartbeat_ms: AtomicU64,
+    session_id: AtomicU64,
+    write_byte_pos: AtomicU64,
+    latest_rec_byte_pos: AtomicU64,
+    write_pkt_seq: AtomicU64,
+    codec_id: AtomicU32,
+    reserved: u32,
+}
+
+const _: () = assert!(size_of::<PacketShmHeader>() <= HEADER_BYTES);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PacketRecordHdr {
+    tag: u32,
+    codec: u32,
+    ts_us: u64,
+    payload_len: u32,
+    seq_lo: u32,
+}
+
+const _: () = assert!(size_of::<PacketRecordHdr>() == 24);
+
+#[derive(Default, Clone, Debug)]
+pub struct PacketReadCursor {
+    pub session_id: u64,
+    pub byte_pos: u64,
+    pub initialized: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CompressedPacketMeta {
+    pub codec: u32,
+    pub ts_us: u64,
+    pub seq_lo: u32,
+    pub session_id: u64,
+}
+
+pub struct ShmPacketWriter {
+    map: ShmMapping,
+}
+
+impl ShmPacketWriter {
+    pub fn open_default() -> Result<Self, String> {
+        Self::open_named(PACKET_SHM_NAME)
+    }
+
+    pub fn open_named(name: &str) -> Result<Self, String> {
+        let map = ShmMapping::open_or_create(name, PACKET_SHM_TOTAL_BYTES)?;
+        let writer = Self { map };
+        writer.init_if_needed();
+        Ok(writer)
+    }
+
+    #[inline]
+    fn header(&self) -> &PacketShmHeader {
+        unsafe { &*(self.map.base() as *const PacketShmHeader) }
+    }
+
+    fn init_if_needed(&self) {
+        let hdr = self.header();
+        if hdr.magic.load(Ordering::Acquire) != PACKET_MAGIC {
+            hdr.state.store(STATE_IDLE, Ordering::Release);
+            hdr.heartbeat_ms.store(0, Ordering::Release);
+            hdr.session_id.store(0, Ordering::Release);
+            hdr.write_byte_pos.store(0, Ordering::Release);
+            hdr.latest_rec_byte_pos.store(0, Ordering::Release);
+            hdr.write_pkt_seq.store(0, Ordering::Release);
+            hdr.codec_id.store(0, Ordering::Release);
+            fence(Ordering::Release);
+            hdr.magic.store(PACKET_MAGIC, Ordering::Release);
+        }
+    }
+
+    pub fn write_packet(&self, codec: u32, ts_us: u64, payload: &[u8]) -> bool {
+        if payload.is_empty() || payload.len() > MAX_COMPRESSED_PACKET_BYTES {
+            return false;
+        }
+        let hdr = self.header();
+        if hdr.magic.load(Ordering::Acquire) != PACKET_MAGIC {
+            self.init_if_needed();
+        }
+        if hdr.state.load(Ordering::Acquire) != STATE_STREAMING {
+            let sid = unix_now_ms().max(1);
+            hdr.session_id.store(sid, Ordering::Release);
+        }
+
+        let aligned_len = (payload.len() + 7) & !7;
+        let rec_bytes = size_of::<PacketRecordHdr>() + aligned_len;
+        let mut cur_pos = hdr.write_byte_pos.load(Ordering::Relaxed);
+        let mut ring_off = (cur_pos as usize) & (PACKET_RING_BYTES - 1);
+        let ring_base = unsafe { self.map.base().add(HEADER_BYTES) };
+
+        if ring_off + rec_bytes > PACKET_RING_BYTES {
+            let tail = PACKET_RING_BYTES - ring_off;
+            if tail >= size_of::<PacketRecordHdr>() {
+                let wrap_hdr = PacketRecordHdr {
+                    tag: PKT_REC_WRAP,
+                    codec: 0,
+                    ts_us: 0,
+                    payload_len: 0,
+                    seq_lo: 0,
+                };
+                unsafe {
+                    copy_nonoverlapping(
+                        &wrap_hdr as *const PacketRecordHdr as *const u8,
+                        ring_base.add(ring_off),
+                        size_of::<PacketRecordHdr>(),
+                    );
+                }
+            }
+            cur_pos += tail as u64;
+            ring_off = 0;
+        }
+
+        let seq_next = hdr.write_pkt_seq.load(Ordering::Relaxed).wrapping_add(1);
+        let rec_hdr = PacketRecordHdr {
+            tag: PKT_REC_DATA,
+            codec,
+            ts_us,
+            payload_len: payload.len() as u32,
+            seq_lo: seq_next as u32,
+        };
+        unsafe {
+            copy_nonoverlapping(
+                &rec_hdr as *const PacketRecordHdr as *const u8,
+                ring_base.add(ring_off),
+                size_of::<PacketRecordHdr>(),
+            );
+            copy_nonoverlapping(
+                payload.as_ptr(),
+                ring_base.add(ring_off + size_of::<PacketRecordHdr>()),
+                payload.len(),
+            );
+        }
+
+        fence(Ordering::Release);
+        hdr.latest_rec_byte_pos.store(cur_pos, Ordering::Release);
+        hdr.write_byte_pos.store(cur_pos + rec_bytes as u64, Ordering::Release);
+        hdr.codec_id.store(codec, Ordering::Relaxed);
+        hdr.write_pkt_seq.store(seq_next, Ordering::Release);
+        hdr.heartbeat_ms.store(now_tick_ms(), Ordering::Release);
+        hdr.state.store(STATE_STREAMING, Ordering::Release);
+        true
+    }
+
+    pub fn mark_stopped(&self) {
+        let hdr = self.header();
+        hdr.state.store(STATE_IDLE, Ordering::Release);
+        hdr.heartbeat_ms.store(0, Ordering::Release);
+    }
+}
+
+pub struct ShmPacketReader {
+    map: ShmMapping,
+}
+
+impl ShmPacketReader {
+    pub fn open_default() -> Result<Self, String> {
+        Self::open_named(PACKET_SHM_NAME)
+    }
+
+    pub fn open_named(name: &str) -> Result<Self, String> {
+        let map = ShmMapping::open_or_create(name, PACKET_SHM_TOTAL_BYTES)?;
+        Ok(Self { map })
+    }
+
+    #[inline]
+    fn header(&self) -> &PacketShmHeader {
+        unsafe { &*(self.map.base() as *const PacketShmHeader) }
+    }
+
+    pub fn is_active(&self) -> bool {
+        let hdr = self.header();
+        if hdr.magic.load(Ordering::Acquire) != PACKET_MAGIC {
+            return false;
+        }
+        let state = hdr.state.load(Ordering::Acquire);
+        let hb = hdr.heartbeat_ms.load(Ordering::Acquire);
+        state == STATE_STREAMING
+            && hb != 0
+            && now_tick_ms().saturating_sub(hb) <= PACKET_HEARTBEAT_TIMEOUT_MS
+    }
+
+    pub fn read_next(
+        &self,
+        cursor: &mut PacketReadCursor,
+        out_payload: &mut Vec<u8>,
+    ) -> Option<CompressedPacketMeta> {
+        if !self.is_active() {
+            return None;
+        }
+        let hdr = self.header();
+        let write_pos = hdr.write_byte_pos.load(Ordering::Acquire);
+        if write_pos == 0 {
+            return None;
+        }
+        let hdr_session = hdr.session_id.load(Ordering::Acquire);
+        let lag_cap = (PACKET_RING_BYTES - 2 * 1024 * 1024) as u64;
+        if !cursor.initialized
+            || cursor.session_id != hdr_session
+            || cursor.byte_pos > write_pos
+            || write_pos.saturating_sub(cursor.byte_pos) > lag_cap
+        {
+            cursor.session_id = hdr_session;
+            cursor.byte_pos = hdr.latest_rec_byte_pos.load(Ordering::Acquire);
+            cursor.initialized = true;
+        }
+
+        let ring_base = unsafe { self.map.base().add(HEADER_BYTES) };
+        for _ in 0..3 {
+            let cur_write_pos = hdr.write_byte_pos.load(Ordering::Acquire);
+            if cursor.byte_pos >= cur_write_pos {
+                return None;
+            }
+            if cur_write_pos.saturating_sub(cursor.byte_pos) > (PACKET_RING_BYTES - 512 * 1024) as u64 {
+                cursor.byte_pos = hdr.latest_rec_byte_pos.load(Ordering::Acquire);
+                continue;
+            }
+            let start_pos = cursor.byte_pos;
+            let ring_off = (start_pos as usize) & (PACKET_RING_BYTES - 1);
+            let rem_in_ring = PACKET_RING_BYTES - ring_off;
+            if rem_in_ring < size_of::<PacketRecordHdr>() {
+                cursor.byte_pos += rem_in_ring as u64;
+                continue;
+            }
+
+            let mut rec_hdr = PacketRecordHdr {
+                tag: 0,
+                codec: 0,
+                ts_us: 0,
+                payload_len: 0,
+                seq_lo: 0,
+            };
+            unsafe {
+                copy_nonoverlapping(
+                    ring_base.add(ring_off),
+                    &mut rec_hdr as *mut PacketRecordHdr as *mut u8,
+                    size_of::<PacketRecordHdr>(),
+                );
+            }
+            if rec_hdr.tag == PKT_REC_WRAP {
+                cursor.byte_pos += rem_in_ring as u64;
+                continue;
+            }
+            if rec_hdr.tag != PKT_REC_DATA {
+                cursor.byte_pos = cur_write_pos;
+                return None;
+            }
+            let plen = rec_hdr.payload_len as usize;
+            let aligned_len = (plen + 7) & !7;
+            if plen == 0
+                || plen > MAX_COMPRESSED_PACKET_BYTES
+                || ring_off + size_of::<PacketRecordHdr>() + aligned_len > PACKET_RING_BYTES
+            {
+                cursor.byte_pos = cur_write_pos;
+                return None;
+            }
+
+            out_payload.resize(plen, 0);
+            unsafe {
+                copy_nonoverlapping(
+                    ring_base.add(ring_off + size_of::<PacketRecordHdr>()),
+                    out_payload.as_mut_ptr(),
+                    plen,
+                );
+            }
+            fence(Ordering::Acquire);
+            let post_write_pos = hdr.write_byte_pos.load(Ordering::Acquire);
+            if post_write_pos.saturating_sub(start_pos) > (PACKET_RING_BYTES - 512 * 1024) as u64
+                || hdr.session_id.load(Ordering::Acquire) != hdr_session
+            {
+                cursor.byte_pos = hdr.latest_rec_byte_pos.load(Ordering::Acquire);
+                cursor.session_id = hdr.session_id.load(Ordering::Acquire);
+                continue;
+            }
+
+            cursor.byte_pos = start_pos + (size_of::<PacketRecordHdr>() + aligned_len) as u64;
+            return Some(CompressedPacketMeta {
+                codec: rec_hdr.codec,
+                ts_us: rec_hdr.ts_us,
+                seq_lo: rec_hdr.seq_lo,
+                session_id: hdr_session,
+            });
+        }
+        None
+    }
 }
 
 pub fn mark_all_shm_stopped() {
@@ -607,6 +971,9 @@ pub fn mark_all_shm_stopped() {
     }
     if let Ok(a) = ShmAudioWriter::open_default() {
         a.mark_stopped();
+    }
+    if let Ok(p) = ShmPacketWriter::open_default() {
+        p.mark_stopped();
     }
 }
 
@@ -831,5 +1198,44 @@ mod tests {
         assert!(content.contains("Line \\\"1\\\"\\nLine 2"));
         assert!(content.contains("\"details\":{\"hr\":\"0x887A0005\"}"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn packet_ring_wraps_across_16mb_and_resyncs_on_overflow() {
+        let name = format!("Local\\LANStream_Test_Pkt_{}", std::process::id());
+        let writer = ShmPacketWriter::open_named(&name).unwrap();
+        let reader = ShmPacketReader::open_named(&name).unwrap();
+
+        let p1 = vec![0xAAu8; 3 * 1024 * 1024];
+        assert!(writer.write_packet(VIDEO_CODEC_H264, 1000, &p1));
+
+        let mut cursor = PacketReadCursor::default();
+        let mut out = Vec::new();
+        let meta1 = reader.read_next(&mut cursor, &mut out).expect("should read initial latest pkt");
+        assert_eq!(meta1.codec, VIDEO_CODEC_H264);
+        assert_eq!(out.len(), p1.len());
+
+        // Write 5 more 3 MiB packets to wrap past 16 MiB ring boundary cleanly
+        for i in 2..=6u64 {
+            let mut pkt = vec![i as u8; 3 * 1024 * 1024];
+            pkt[0] = 0x55;
+            assert!(writer.write_packet(VIDEO_CODEC_HEVC, i * 10_000, &pkt));
+        }
+
+        // Reader fell behind 15 MiB -> O(1) resyncs to latest without deadlock
+        let meta_last = reader.read_next(&mut cursor, &mut out).expect("should resync after overflow");
+        assert_eq!(meta_last.codec, VIDEO_CODEC_HEVC);
+        assert_eq!(meta_last.ts_us, 60_000);
+        assert_eq!(out[0], 0x55);
+        assert_eq!(out[1], 6);
+
+        // Next sequential write follows without resync skip
+        assert!(writer.write_packet(VIDEO_CODEC_H264, 70_000, &[0x99; 64]));
+        let meta_next = reader.read_next(&mut cursor, &mut out).expect("should read sequential next");
+        assert_eq!(meta_next.ts_us, 70_000);
+        assert_eq!(out, vec![0x99; 64]);
+
+        writer.mark_stopped();
+        assert!(!reader.is_active());
     }
 }

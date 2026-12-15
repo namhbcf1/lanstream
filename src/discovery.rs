@@ -460,6 +460,286 @@ impl ReceiverScanner {
     }
 }
 
+pub const LAN_NAS_PORT: u16 = 48197;
+pub const LAN_NAS_DISCOVERY_PORT: u16 = 48198;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DiscoveredNas {
+    pub host_id: String,
+    pub host_name: String,
+    pub ip: String,
+    pub nas_port: u16,
+    pub free_gb: u64,
+    pub total_gb: u64,
+    pub file_count: u32,
+    #[serde(skip)]
+    pub last_seen_ms: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct NasWireInfo {
+    ok: bool,
+    proto: String,
+    #[serde(rename = "type")]
+    msg_type: String,
+    host_id: String,
+    host_name: String,
+    nas_port: u16,
+    free_gb: u64,
+    total_gb: u64,
+    file_count: u32,
+}
+
+fn upsert_discovered_nas(
+    map: &mut HashMap<String, DiscoveredNas>,
+    mut incoming: DiscoveredNas,
+    nics: &[LanInterface],
+    now_ms: u64,
+) {
+    let (chosen_ip, chosen_seen_ms) = match map.get(&incoming.host_id) {
+        Some(prev) if incoming.ip == "127.0.0.1" && prev.ip != "127.0.0.1" => {
+            (prev.ip.clone(), now_ms)
+        }
+        Some(prev)
+            if now_ms.saturating_sub(prev.last_seen_ms) < 5000
+                && matches!(
+                    classify_ip_nic_kind(&prev.ip, nics),
+                    Some(NicKind::Ethernet | NicKind::DirectCable)
+                )
+                && matches!(classify_ip_nic_kind(&incoming.ip, nics), Some(NicKind::Wifi)) =>
+        {
+            (prev.ip.clone(), prev.last_seen_ms)
+        }
+        _ => (incoming.ip.clone(), now_ms),
+    };
+    incoming.ip = chosen_ip;
+    incoming.last_seen_ms = chosen_seen_ms;
+    map.insert(incoming.host_id.clone(), incoming);
+}
+
+fn ping_nas_tcp(ip: Ipv4Addr, port: u16, connect_timeout: Duration) -> Result<DiscoveredNas, String> {
+    let addr = SocketAddr::from((ip, port));
+    let mut stream = TcpStream::connect_timeout(&addr, connect_timeout)
+        .map_err(|e| format!("Kết nối tới Kho NAS {ip}:{port} thất bại: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(1200)));
+    stream
+        .write_all(b"PING\n")
+        .map_err(|e| format!("Gửi lệnh kiểm tra Kho NAS lỗi: {e}"))?;
+
+    let mut raw = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 512];
+    while raw.len() < 4096 {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&tmp[..n]);
+                if raw.contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let line = String::from_utf8_lossy(&raw);
+    let first_line = line.lines().next().unwrap_or("").trim();
+    let wire: NasWireInfo = serde_json::from_str(first_line)
+        .map_err(|e| format!("Phản hồi Kho NAS tại {ip}:{port} không hợp lệ: {e}"))?;
+    if !wire.ok || wire.proto != DISCOVERY_PROTO || wire.msg_type != "NAS_HERE" {
+        return Err("Thiết bị phản hồi không phải Kho Lưu Trữ LANStream NAS.".to_owned());
+    }
+    Ok(DiscoveredNas {
+        host_id: wire.host_id,
+        host_name: wire.host_name,
+        ip: ip.to_string(),
+        nas_port: if wire.nas_port > 0 { wire.nas_port } else { port },
+        free_gb: wire.free_gb,
+        total_gb: wire.total_gb,
+        file_count: wire.file_count,
+        last_seen_ms: now_epoch_ms(),
+    })
+}
+
+pub fn probe_manual_nas_ip(ip_str: &str, default_port: u16) -> Result<DiscoveredNas, String> {
+    let (ip, resolved_port) = crate::transport::resolve_host_and_port(ip_str, default_port)?;
+    ping_nas_tcp(ip, resolved_port, Duration::from_millis(800))
+}
+
+fn sweep_nas_subnets(nas_port: u16) -> Vec<DiscoveredNas> {
+    let nics = list_lan_interfaces();
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+    for nic in nics {
+        if nic.kind == NicKind::DirectCable {
+            continue;
+        }
+        let o = nic.address.octets();
+        for host_octet in 1u8..=254 {
+            let candidate = Ipv4Addr::new(o[0], o[1], o[2], host_octet);
+            if candidate != nic.address && seen.insert(candidate) {
+                candidates.push(candidate);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let queue = Arc::new(Mutex::new(candidates));
+    let found = Arc::new(Mutex::new(Vec::<DiscoveredNas>::new()));
+    let mut workers = Vec::with_capacity(32);
+    for _ in 0..32 {
+        let q = Arc::clone(&queue);
+        let out = Arc::clone(&found);
+        workers.push(thread::spawn(move || loop {
+            let next_ip = q.lock().ok().and_then(|mut g| g.pop());
+            let Some(ip) = next_ip else { break };
+            if let Ok(nas) = ping_nas_tcp(ip, nas_port, Duration::from_millis(90)) {
+                if let Ok(mut list) = out.lock() {
+                    list.push(nas);
+                }
+            }
+        }));
+    }
+    for w in workers {
+        let _ = w.join();
+    }
+    found.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+pub struct NasScanner {
+    nodes: Arc<Mutex<HashMap<String, DiscoveredNas>>>,
+    stop_flag: Arc<AtomicBool>,
+    scan_now_flag: Arc<AtomicBool>,
+    deep_sweep_flag: Arc<AtomicBool>,
+    thread_handle: Option<thread::JoinHandle<()>>,
+}
+
+impl NasScanner {
+    pub fn start(discovery_port: u16, nas_port: u16) -> Result<Self, String> {
+        let socket = UdpSocket::bind(("0.0.0.0", 0))
+            .map_err(|e| format!("Không mở được UDP dò Kho NAS: {e}"))?;
+        let _ = socket.set_broadcast(true);
+        let _ = socket.set_read_timeout(Some(Duration::from_millis(180)));
+
+        let nodes = Arc::new(Mutex::new(HashMap::<String, DiscoveredNas>::new()));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let scan_now_flag = Arc::new(AtomicBool::new(true));
+        let deep_sweep_flag = Arc::new(AtomicBool::new(false));
+
+        let th_nodes = Arc::clone(&nodes);
+        let th_stop = Arc::clone(&stop_flag);
+        let th_scan = Arc::clone(&scan_now_flag);
+        let th_sweep = Arc::clone(&deep_sweep_flag);
+
+        let handle = thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let mut last_probe = 0u64;
+            let started_at = now_epoch_ms();
+            let mut did_auto_sweep = false;
+
+            while !th_stop.load(Ordering::Relaxed) {
+                let now = now_epoch_ms();
+                if th_scan.swap(false, Ordering::Relaxed) || now.saturating_sub(last_probe) >= 1500 {
+                    last_probe = now;
+                    let pkt = format!(
+                        r#"{{"proto":"{DISCOVERY_PROTO}","type":"NAS_DISCOVER","ts":{now}}}"#
+                    );
+                    let mut targets: HashSet<SocketAddr> = HashSet::new();
+                    targets.insert(SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), discovery_port)));
+                    targets.insert(SocketAddr::from((Ipv4Addr::new(255, 255, 255, 255), discovery_port)));
+                    for nic in list_lan_interfaces() {
+                        targets.insert(SocketAddr::from((nic.broadcast, discovery_port)));
+                    }
+                    for addr in targets {
+                        let _ = socket.send_to(pkt.as_bytes(), addr);
+                    }
+                    if let Ok(mut map) = th_nodes.lock() {
+                        map.retain(|_, n| now.saturating_sub(n.last_seen_ms) <= 9000);
+                    }
+                }
+
+                while let Ok((n, src)) = socket.recv_from(&mut buf) {
+                    if let Ok(wire) = serde_json::from_slice::<NasWireInfo>(&buf[..n]) {
+                        if wire.ok
+                            && wire.proto == DISCOVERY_PROTO
+                            && wire.msg_type == "NAS_HERE"
+                            && !wire.host_id.is_empty()
+                        {
+                            let nics = list_lan_interfaces();
+                            let incoming = DiscoveredNas {
+                                host_id: wire.host_id,
+                                host_name: wire.host_name,
+                                ip: src.ip().to_string(),
+                                nas_port: if wire.nas_port > 0 { wire.nas_port } else { nas_port },
+                                free_gb: wire.free_gb,
+                                total_gb: wire.total_gb,
+                                file_count: wire.file_count,
+                                last_seen_ms: now_epoch_ms(),
+                            };
+                            if let Ok(mut map) = th_nodes.lock() {
+                                upsert_discovered_nas(&mut map, incoming, &nics, now_epoch_ms());
+                            }
+                        }
+                    }
+                }
+
+                let count = th_nodes.lock().map(|m| m.len()).unwrap_or(0);
+                if !did_auto_sweep && count == 0 && now.saturating_sub(started_at) >= 2400 {
+                    did_auto_sweep = true;
+                    th_sweep.store(true, Ordering::Relaxed);
+                }
+
+                if th_sweep.swap(false, Ordering::Relaxed) {
+                    let found = sweep_nas_subnets(nas_port);
+                    let nics = list_lan_interfaces();
+                    let sweep_now = now_epoch_ms();
+                    if let Ok(mut map) = th_nodes.lock() {
+                        for nas in found {
+                            upsert_discovered_nas(&mut map, nas, &nics, sweep_now);
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            nodes,
+            stop_flag,
+            scan_now_flag,
+            deep_sweep_flag,
+            thread_handle: Some(handle),
+        })
+    }
+
+    pub fn scan_now(&self) {
+        self.scan_now_flag.store(true, Ordering::Relaxed);
+        self.deep_sweep_flag.store(true, Ordering::Relaxed);
+    }
+
+    pub fn upsert_manual(&self, nas: DiscoveredNas) {
+        if let Ok(mut map) = self.nodes.lock() {
+            map.insert(nas.host_id.clone(), nas);
+        }
+    }
+
+    pub fn nodes(&self) -> Vec<DiscoveredNas> {
+        let Ok(map) = self.nodes.lock() else {
+            return Vec::new();
+        };
+        let mut list: Vec<DiscoveredNas> = map.values().cloned().collect();
+        list.sort_by(|a, b| a.host_name.cmp(&b.host_name));
+        list
+    }
+
+    pub fn stop(mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(h) = self.thread_handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 fn classify_ip_nic_kind(ip_str: &str, nics: &[LanInterface]) -> Option<NicKind> {
     let ip: Ipv4Addr = ip_str.trim().parse().ok()?;
     let ip_u = u32::from(ip);

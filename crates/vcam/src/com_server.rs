@@ -671,6 +671,10 @@ unsafe fn run_video_push_loop(
     let shm = ShmVideoReader::open_default().ok();
     let standby_nv12 = build_standby_nv12_640x360();
     let mut scratch_nv12 = Vec::new();
+    let mut last_live_nv12 = Vec::new();
+    let mut last_w: u32 = 0;
+    let mut last_h: u32 = 0;
+    let mut last_live_qpc: i64 = 0;
     let mut ycbcr_scratch = Vec::new();
     let frame_bytes = fmt.byte_len();
     let interval_100ns = fmt.interval_100ns();
@@ -698,8 +702,27 @@ unsafe fn run_video_push_loop(
             let dst = std::slice::from_raw_parts_mut(ptr, frame_bytes);
             let live_frame = shm.as_ref().and_then(|r| r.read_latest_nv12(&mut scratch_nv12));
             let is_live = live_frame.is_some();
+            let now_q = qpc_now();
             let actual_len = if let Some((sw, sh, _seq)) = live_frame {
+                last_w = sw;
+                last_h = sh;
+                last_live_qpc = now_q;
+                last_live_nv12.resize(scratch_nv12.len(), 0);
+                last_live_nv12.copy_from_slice(&scratch_nv12);
                 write_nv12_into_output(&scratch_nv12, sw, sh, &fmt, dst, &mut ycbcr_scratch)
+            } else if last_w >= 2
+                && last_h >= 2
+                && !last_live_nv12.is_empty()
+                && now_q.saturating_sub(last_live_qpc) <= freq * 8
+            {
+                write_nv12_into_output(
+                    &last_live_nv12,
+                    last_w,
+                    last_h,
+                    &fmt,
+                    dst,
+                    &mut ycbcr_scratch,
+                )
             } else {
                 write_nv12_into_output(&standby_nv12, 640, 360, &fmt, dst, &mut ycbcr_scratch)
             };
