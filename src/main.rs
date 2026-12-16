@@ -38,8 +38,8 @@ use theme::{
 };
 use win_native::{
     check_firewall_ready, check_vcam_registered, detect_gpus_and_displays,
-    get_windows_build_number, install_firewall_rules, is_process_elevated,
-    list_audio_render_endpoints, list_lan_interfaces, pick_folder_dialog,
+    ensure_tailscale_lan_access, get_windows_build_number, install_firewall_rules,
+    is_process_elevated, list_audio_render_endpoints, list_lan_interfaces, pick_folder_dialog,
     pick_preferred_vb_cable, query_disk_space, register_vcam_dll, GpuDisplayReport,
     LanInterface, SingleInstanceGuard,
 };
@@ -123,6 +123,8 @@ struct AppSettings {
     audio_device: String,
     #[serde(default)]
     manual_ip: String,
+    #[serde(default)]
+    last_sender_ip: String,
     #[serde(default)]
     auto_start_sender: bool,
     #[serde(default = "default_true")]
@@ -338,6 +340,7 @@ fn load_or_default_settings(caps: &SystemSnapshot, mode_override: Option<TabMode
         gpu_hardware_decode: false,
         audio_device: default_audio_device(),
         manual_ip: String::new(),
+        last_sender_ip: String::new(),
         auto_start_sender: false,
         virtual_capture_card: true,
         transport_mode: transport::TransportMode::default(),
@@ -603,6 +606,26 @@ impl LanStreamApp {
             if !app.caps.vcam_ready && app.caps.elevated {
                 app.spawn_register_vcam(true);
             }
+            {
+                let tx_ts = app.tx.clone();
+                let sc_ts = Arc::clone(&app.scanner);
+                let nas_ts = Arc::clone(&app.nas_scanner);
+                thread::spawn(move || {
+                    if let Some(msg) = ensure_tailscale_lan_access() {
+                        let _ = tx_ts.send(UiEvent::Log(msg));
+                        if let Ok(guard) = sc_ts.lock() {
+                            if let Some(ref sc) = *guard {
+                                sc.scan_now();
+                            }
+                        }
+                        if let Ok(guard) = nas_ts.lock() {
+                            if let Some(ref sc) = *guard {
+                                sc.scan_now();
+                            }
+                        }
+                    }
+                });
+            }
             if app.settings.mode == TabMode::Receiver || app.settings.mode == TabMode::NasVault {
                 app.ensure_scanner_started();
             }
@@ -714,6 +737,14 @@ impl LanStreamApp {
                     *guard = Some(sc);
                 }
             }
+            if let Some(ref sc) = *guard {
+                if !self.settings.last_sender_ip.trim().is_empty() {
+                    sc.add_seed_ip(&self.settings.last_sender_ip);
+                }
+                if !self.settings.manual_ip.trim().is_empty() {
+                    sc.add_seed_ip(&self.settings.manual_ip);
+                }
+            }
         }
         if let Ok(mut guard) = self.nas_scanner.lock() {
             if guard.is_none() {
@@ -722,6 +753,11 @@ impl LanStreamApp {
                     discovery::LAN_NAS_PORT,
                 ) {
                     *guard = Some(sc);
+                }
+            }
+            if let Some(ref sc) = *guard {
+                if !self.settings.record_nas_ip.trim().is_empty() {
+                    sc.add_seed_ip(&self.settings.record_nas_ip);
                 }
             }
         }
@@ -741,6 +777,21 @@ impl LanStreamApp {
                         .first()
                         .map(|h| format!("{}:{}", h.ip, h.stream_port))
                         .unwrap_or_default();
+                }
+                if !self.smoke_mode && self.screenshot.is_none() {
+                    if let Some(sel_ip) = self
+                        .discovered_hosts
+                        .iter()
+                        .find(|h| format!("{}:{}", h.ip, h.stream_port) == self.selected_host_key)
+                        .map(|h| h.ip.as_str())
+                        .filter(|ip| *ip != "127.0.0.1")
+                    {
+                        if self.settings.last_sender_ip != sel_ip {
+                            self.settings.last_sender_ip = sel_ip.to_owned();
+                            sc.add_seed_ip(sel_ip);
+                            save_settings(&self.settings);
+                        }
+                    }
                 }
             }
         }
@@ -933,6 +984,9 @@ impl LanStreamApp {
         let caps = self.caps.clone();
 
         thread::spawn(move || {
+            if let Some(msg) = ensure_tailscale_lan_access() {
+                let _ = tx.send(UiEvent::Log(msg));
+            }
             let log_tx = tx.clone();
             let pair_tx = tx.clone();
             let res = SenderSession::start(
@@ -987,6 +1041,11 @@ impl LanStreamApp {
         }
         self.banner_error = None;
         save_settings(&self.settings);
+        if let Ok(guard) = self.scanner.lock() {
+            if let Some(ref sc) = *guard {
+                sc.add_seed_ip(&ip);
+            }
+        }
         let tx = self.tx.clone();
         thread::spawn(move || match probe_manual_ip(&ip, LAN_PAIR_PORT) {
             Ok(h) => {
@@ -1016,6 +1075,16 @@ impl LanStreamApp {
         self.banner_error = None;
         self.receiver_busy = true;
         self.receiver_status_detail = "Đang kết nối...".to_owned();
+        if let Some(ref h) = host_opt {
+            if h.ip != "127.0.0.1" {
+                self.settings.last_sender_ip = h.ip.clone();
+                if let Ok(guard) = self.scanner.lock() {
+                    if let Some(ref sc) = *guard {
+                        sc.add_seed_ip(&h.ip);
+                    }
+                }
+            }
+        }
         save_settings(&self.settings);
 
         let tx = self.tx.clone();
@@ -1027,6 +1096,9 @@ impl LanStreamApp {
         let scanner = Arc::clone(&self.scanner);
 
         thread::spawn(move || {
+            if let Some(msg) = ensure_tailscale_lan_access() {
+                let _ = tx.send(UiEvent::Log(msg));
+            }
             let target_host = match host_opt {
                 Some(h) => h,
                 None => match probe_manual_ip(cfg.manual_ip.trim(), LAN_PAIR_PORT) {
@@ -1103,6 +1175,11 @@ impl LanStreamApp {
         }
         self.banner_error = None;
         save_settings(&self.settings);
+        if let Ok(guard) = self.scanner.lock() {
+            if let Some(ref sc) = *guard {
+                sc.add_seed_ip(&ip);
+            }
+        }
         let tx = self.tx.clone();
         thread::spawn(move || match discovery::probe_manual_nas_ip(&ip, discovery::LAN_NAS_PORT) {
             Ok(nas) => {
@@ -1440,8 +1517,13 @@ impl LanStreamApp {
                 }
                 UiEvent::ManualHostFound(host) => {
                     self.selected_host_key = format!("{}:{}", host.ip, host.stream_port);
+                    if host.ip != "127.0.0.1" && self.settings.last_sender_ip != host.ip {
+                        self.settings.last_sender_ip = host.ip.clone();
+                        save_settings(&self.settings);
+                    }
                     if let Ok(guard) = self.scanner.lock() {
                         if let Some(ref sc) = *guard {
+                            sc.add_seed_ip(&host.ip);
                             sc.upsert_manual(host.clone());
                         }
                     }
@@ -1459,8 +1541,10 @@ impl LanStreamApp {
                     } else {
                         nas.ip.clone()
                     };
+                    save_settings(&self.settings);
                     if let Ok(guard) = self.nas_scanner.lock() {
                         if let Some(ref sc) = *guard {
+                            sc.add_seed_ip(&nas.ip);
                             sc.upsert_manual(nas.clone());
                         }
                     }
@@ -2791,6 +2875,11 @@ impl LanStreamApp {
                                         )
                                         .changed()
                                     {
+                                        if let Ok(guard) = self.nas_scanner.lock() {
+                                            if let Some(ref sc) = *guard {
+                                                sc.add_seed_ip(&self.settings.record_nas_ip);
+                                            }
+                                        }
                                         save_settings(&self.settings);
                                     }
                                 }
@@ -2803,6 +2892,11 @@ impl LanStreamApp {
                                 .desired_width(136.0),
                         );
                         if nas_ip_resp.changed() {
+                            if let Ok(guard) = self.nas_scanner.lock() {
+                                if let Some(ref sc) = *guard {
+                                    sc.add_seed_ip(&self.settings.record_nas_ip);
+                                }
+                            }
                             save_settings(&self.settings);
                         }
                         if nas_ip_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {

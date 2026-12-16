@@ -2039,6 +2039,92 @@ pub fn newest_lanstream_mp4_in_dir(dir: &Path) -> Option<PathBuf> {
     best.map(|(_, path)| path)
 }
 
+fn is_tailscale_cgnat(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 100 && (64..=127).contains(&o[1])
+}
+
+fn detect_lan_route_hijacked_by_tailscale() -> bool {
+    for nic in list_lan_interfaces() {
+        if !matches!(nic.kind, NicKind::Ethernet | NicKind::Wifi) {
+            continue;
+        }
+        let o = nic.address.octets();
+        let peer_last = if o[3] == 1 { 2 } else { 1 };
+        let peer = Ipv4Addr::new(o[0], o[1], o[2], peer_last);
+        if let Ok(sock) = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+            if sock.connect((peer, 48195)).is_ok() {
+                if let Ok(std::net::SocketAddr::V4(v4)) = sock.local_addr() {
+                    if is_tailscale_cgnat(*v4.ip()) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn prefs_indicate_exit_node_blocking_lan(json_bytes: &[u8]) -> bool {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(json_bytes) else {
+        return false;
+    };
+    let exit_id = val
+        .get("ExitNodeID")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let allow_lan = val
+        .get("ExitNodeAllowLANAccess")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    !exit_id.is_empty() && !allow_lan
+}
+
+fn tailscale_exit_node_blocks_lan(ts_exe: &Path) -> bool {
+    let Ok(out) = Command::new(ts_exe)
+        .args(["debug", "prefs"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return false;
+    };
+    out.status.success() && prefs_indicate_exit_node_blocking_lan(&out.stdout)
+}
+
+/// Ensures Tailscale Exit Node / accepted subnet routes never hijack local physical LAN traffic.
+pub fn ensure_tailscale_lan_access() -> Option<String> {
+    let candidates = [
+        Path::new(r"C:\Program Files\Tailscale\tailscale.exe"),
+        Path::new(r"C:\Program Files (x86)\Tailscale\tailscale.exe"),
+    ];
+    let ts_exe = candidates.into_iter().find(|p| p.exists())?;
+
+    let hijacked = detect_lan_route_hijacked_by_tailscale();
+    let wfp_blocked = tailscale_exit_node_blocks_lan(ts_exe);
+    if !hijacked && !wfp_blocked {
+        return None;
+    }
+
+    let _ = Command::new(ts_exe)
+        .args(["set", "--exit-node-allow-lan-access=true", "--accept-routes=false"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+
+    thread::sleep(Duration::from_millis(250));
+    if detect_lan_route_hijacked_by_tailscale() {
+        let _ = Command::new(ts_exe)
+            .args(["set", "--exit-node="])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+
+    Some(
+        "Phát hiện Tailscale chiếm đường mạng nội bộ; đã tự chuyển lưu lượng LAN đi thẳng không vòng qua VPN."
+            .to_owned(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2152,5 +2238,17 @@ mod tests {
         assert_eq!(newest_lanstream_mp4_in_dir(&probe_dir), Some(newer_f));
         notify_explorer_dir_updated(&probe_dir);
         let _ = std::fs::remove_dir_all(&probe_dir);
+
+        assert!(is_tailscale_cgnat(Ipv4Addr::new(100, 69, 168, 63)));
+        assert!(!is_tailscale_cgnat(Ipv4Addr::new(192, 168, 1, 51)));
+        assert!(prefs_indicate_exit_node_blocking_lan(
+            br#"{"ExitNodeID":"nTXtsL8nV121CNTRL","ExitNodeAllowLANAccess":false}"#
+        ));
+        assert!(!prefs_indicate_exit_node_blocking_lan(
+            br#"{"ExitNodeID":"nTXtsL8nV121CNTRL","ExitNodeAllowLANAccess":true}"#
+        ));
+        assert!(!prefs_indicate_exit_node_blocking_lan(
+            br#"{"ExitNodeID":"","ExitNodeAllowLANAccess":false}"#
+        ));
     }
 }

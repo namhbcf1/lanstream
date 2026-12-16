@@ -129,6 +129,7 @@ impl SenderHub {
             while !http_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, peer)) => {
+                        let _ = stream.set_nonblocking(false);
                         let meta = http_meta.lock().map(|g| g.clone()).unwrap();
                         let pair_fn = Arc::clone(&on_pair);
                         let log_fn = Arc::clone(&http_log);
@@ -317,14 +318,22 @@ fn handle_http_client(
                 write_http_json(stream, 200, "OK", &ok_body);
             }
             Err(err) => {
-                on_log(format!("Ghép nối {} chưa khớp: {err}", peer.ip()));
+                let is_pending = err.contains("Chưa thấy yêu cầu ghép nối đang chờ");
+                if !is_pending {
+                    on_log(format!("Ghép nối {} chưa khớp: {err}", peer.ip()));
+                }
+                let (status_code, reason, code) = if is_pending {
+                    (409, "Conflict", "PAIR_PENDING")
+                } else {
+                    (502, "Bad Gateway", "PAIR_FAILED")
+                };
                 let msg = serde_json::to_string(&serde_json::json!({
                     "ok": false,
-                    "errorCode": "PAIR_FAILED",
+                    "errorCode": code,
                     "message": err
                 }))
                 .unwrap_or_default();
-                write_http_json(stream, 502, "Bad Gateway", &msg);
+                write_http_json(stream, status_code, reason, &msg);
             }
         }
         return;
@@ -333,8 +342,18 @@ fn handle_http_client(
     write_http_json(stream, 404, "Not Found", r#"{"ok":false,"errorCode":"NOT_FOUND"}"#);
 }
 
+fn parse_seed_ipv4(raw: &str) -> Option<Ipv4Addr> {
+    let host = raw.trim().split(':').next()?.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let ip: Ipv4Addr = host.parse().ok()?;
+    (!ip.is_unspecified()).then_some(ip)
+}
+
 pub struct ReceiverScanner {
     hosts: Arc<Mutex<HashMap<String, DiscoveredHost>>>,
+    seed_ips: Arc<Mutex<HashSet<Ipv4Addr>>>,
     stop_flag: Arc<AtomicBool>,
     scan_now_flag: Arc<AtomicBool>,
     deep_sweep_flag: Arc<AtomicBool>,
@@ -349,11 +368,13 @@ impl ReceiverScanner {
         let _ = socket.set_read_timeout(Some(Duration::from_millis(180)));
 
         let hosts = Arc::new(Mutex::new(HashMap::<String, DiscoveredHost>::new()));
+        let seed_ips = Arc::new(Mutex::new(HashSet::<Ipv4Addr>::new()));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let scan_now_flag = Arc::new(AtomicBool::new(true));
         let deep_sweep_flag = Arc::new(AtomicBool::new(false));
 
         let th_hosts = Arc::clone(&hosts);
+        let th_seeds = Arc::clone(&seed_ips);
         let th_stop = Arc::clone(&stop_flag);
         let th_scan = Arc::clone(&scan_now_flag);
         let th_sweep = Arc::clone(&deep_sweep_flag);
@@ -362,7 +383,7 @@ impl ReceiverScanner {
             let mut buf = [0u8; 2048];
             let mut last_probe = 0u64;
             let started_at = now_epoch_ms();
-            let mut did_auto_sweep = false;
+            let mut last_sweep_ms = 0u64;
 
             while !th_stop.load(Ordering::Relaxed) {
                 let now = now_epoch_ms();
@@ -376,12 +397,54 @@ impl ReceiverScanner {
                     for nic in list_lan_interfaces() {
                         targets.insert(SocketAddr::from((nic.broadcast, discovery_port)));
                     }
+
+                    let seed_list: Vec<Ipv4Addr> = th_seeds
+                        .lock()
+                        .map(|s| s.iter().copied().collect())
+                        .unwrap_or_default();
+                    for ip in &seed_list {
+                        targets.insert(SocketAddr::from((*ip, discovery_port)));
+                    }
+
+                    let mut stale_checks: Vec<(Ipv4Addr, u16)> = Vec::new();
+                    let mut known_ips: HashSet<Ipv4Addr> = HashSet::new();
+                    if let Ok(map) = th_hosts.lock() {
+                        for h in map.values() {
+                            if let Ok(ip) = h.ip.trim().parse::<Ipv4Addr>() {
+                                known_ips.insert(ip);
+                                targets.insert(SocketAddr::from((ip, discovery_port)));
+                                if now.saturating_sub(h.last_seen_ms) > 7500 {
+                                    stale_checks.push((ip, if h.pair_port > 0 { h.pair_port } else { pair_port }));
+                                }
+                            }
+                        }
+                    }
+
                     for addr in targets {
                         let _ = socket.send_to(discover_pkt.as_bytes(), addr);
                     }
 
+                    let mut tcp_refreshed: Vec<DiscoveredHost> = Vec::new();
+                    for (ip, pport) in stale_checks {
+                        if let Ok(h) = probe_host_info_tcp(ip, pport, Duration::from_millis(500)) {
+                            tcp_refreshed.push(h);
+                        }
+                    }
+                    for seed_ip in seed_list {
+                        if !known_ips.contains(&seed_ip) {
+                            if let Ok(h) = probe_host_info_tcp(seed_ip, pair_port, Duration::from_millis(450)) {
+                                tcp_refreshed.push(h);
+                            }
+                        }
+                    }
+
+                    let nics = list_lan_interfaces();
+                    let after_now = now_epoch_ms();
                     if let Ok(mut map) = th_hosts.lock() {
-                        map.retain(|_, h| now.saturating_sub(h.last_seen_ms) <= 8500);
+                        for h in tcp_refreshed {
+                            upsert_discovered_host(&mut map, h, &nics, after_now);
+                        }
+                        map.retain(|_, h| after_now.saturating_sub(h.last_seen_ms) <= 18_000);
                     }
                 }
 
@@ -394,14 +457,17 @@ impl ReceiverScanner {
                     }
                 }
 
-                // Auto fallback: if UDP broadcast is isolated between Wi-Fi and LAN AP, run one fast /24 TCP sweep.
+                // Auto fallback: if UDP broadcast is isolated between Wi-Fi and LAN AP, sweep /24 subnets.
                 let host_count = th_hosts.lock().map(|m| m.len()).unwrap_or(0);
-                if !did_auto_sweep && host_count == 0 && now.saturating_sub(started_at) >= 2200 {
-                    did_auto_sweep = true;
+                let auto_due = host_count == 0
+                    && ((last_sweep_ms == 0 && now.saturating_sub(started_at) >= 1800)
+                        || (last_sweep_ms > 0 && now.saturating_sub(last_sweep_ms) >= 12_000));
+                if auto_due {
                     th_sweep.store(true, Ordering::Relaxed);
                 }
 
                 if th_sweep.swap(false, Ordering::Relaxed) {
+                    last_sweep_ms = now_epoch_ms();
                     let found = sweep_lan_subnets(pair_port);
                     let nics = list_lan_interfaces();
                     let sweep_now = now_epoch_ms();
@@ -416,6 +482,7 @@ impl ReceiverScanner {
 
         Ok(Self {
             hosts,
+            seed_ips,
             stop_flag,
             scan_now_flag,
             deep_sweep_flag,
@@ -426,6 +493,16 @@ impl ReceiverScanner {
     pub fn scan_now(&self) {
         self.scan_now_flag.store(true, Ordering::Relaxed);
         self.deep_sweep_flag.store(true, Ordering::Relaxed);
+    }
+
+    pub fn add_seed_ip(&self, raw: &str) {
+        if let Some(ip) = parse_seed_ipv4(raw) {
+            if let Ok(mut set) = self.seed_ips.lock() {
+                if set.insert(ip) {
+                    self.scan_now_flag.store(true, Ordering::Relaxed);
+                }
+            }
+        }
     }
 
     #[allow(dead_code)]
@@ -587,14 +664,14 @@ fn sweep_nas_subnets(nas_port: u16) -> Vec<DiscoveredNas> {
 
     let queue = Arc::new(Mutex::new(candidates));
     let found = Arc::new(Mutex::new(Vec::<DiscoveredNas>::new()));
-    let mut workers = Vec::with_capacity(32);
-    for _ in 0..32 {
+    let mut workers = Vec::with_capacity(64);
+    for _ in 0..64 {
         let q = Arc::clone(&queue);
         let out = Arc::clone(&found);
         workers.push(thread::spawn(move || loop {
             let next_ip = q.lock().ok().and_then(|mut g| g.pop());
             let Some(ip) = next_ip else { break };
-            if let Ok(nas) = ping_nas_tcp(ip, nas_port, Duration::from_millis(90)) {
+            if let Ok(nas) = ping_nas_tcp(ip, nas_port, Duration::from_millis(260)) {
                 if let Ok(mut list) = out.lock() {
                     list.push(nas);
                 }
@@ -609,6 +686,7 @@ fn sweep_nas_subnets(nas_port: u16) -> Vec<DiscoveredNas> {
 
 pub struct NasScanner {
     nodes: Arc<Mutex<HashMap<String, DiscoveredNas>>>,
+    seed_ips: Arc<Mutex<HashSet<Ipv4Addr>>>,
     stop_flag: Arc<AtomicBool>,
     scan_now_flag: Arc<AtomicBool>,
     deep_sweep_flag: Arc<AtomicBool>,
@@ -623,11 +701,13 @@ impl NasScanner {
         let _ = socket.set_read_timeout(Some(Duration::from_millis(180)));
 
         let nodes = Arc::new(Mutex::new(HashMap::<String, DiscoveredNas>::new()));
+        let seed_ips = Arc::new(Mutex::new(HashSet::<Ipv4Addr>::new()));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let scan_now_flag = Arc::new(AtomicBool::new(true));
         let deep_sweep_flag = Arc::new(AtomicBool::new(false));
 
         let th_nodes = Arc::clone(&nodes);
+        let th_seeds = Arc::clone(&seed_ips);
         let th_stop = Arc::clone(&stop_flag);
         let th_scan = Arc::clone(&scan_now_flag);
         let th_sweep = Arc::clone(&deep_sweep_flag);
@@ -636,7 +716,7 @@ impl NasScanner {
             let mut buf = [0u8; 2048];
             let mut last_probe = 0u64;
             let started_at = now_epoch_ms();
-            let mut did_auto_sweep = false;
+            let mut last_sweep_ms = 0u64;
 
             while !th_stop.load(Ordering::Relaxed) {
                 let now = now_epoch_ms();
@@ -651,11 +731,54 @@ impl NasScanner {
                     for nic in list_lan_interfaces() {
                         targets.insert(SocketAddr::from((nic.broadcast, discovery_port)));
                     }
+
+                    let seed_list: Vec<Ipv4Addr> = th_seeds
+                        .lock()
+                        .map(|s| s.iter().copied().collect())
+                        .unwrap_or_default();
+                    for ip in &seed_list {
+                        targets.insert(SocketAddr::from((*ip, discovery_port)));
+                    }
+
+                    let mut stale_checks: Vec<(Ipv4Addr, u16)> = Vec::new();
+                    let mut known_ips: HashSet<Ipv4Addr> = HashSet::new();
+                    if let Ok(map) = th_nodes.lock() {
+                        for n in map.values() {
+                            if let Ok(ip) = n.ip.trim().parse::<Ipv4Addr>() {
+                                known_ips.insert(ip);
+                                targets.insert(SocketAddr::from((ip, discovery_port)));
+                                if now.saturating_sub(n.last_seen_ms) > 8000 {
+                                    stale_checks.push((ip, if n.nas_port > 0 { n.nas_port } else { nas_port }));
+                                }
+                            }
+                        }
+                    }
+
                     for addr in targets {
                         let _ = socket.send_to(pkt.as_bytes(), addr);
                     }
+
+                    let mut tcp_refreshed: Vec<DiscoveredNas> = Vec::new();
+                    for (ip, nport) in stale_checks {
+                        if let Ok(nas) = ping_nas_tcp(ip, nport, Duration::from_millis(500)) {
+                            tcp_refreshed.push(nas);
+                        }
+                    }
+                    for seed_ip in seed_list {
+                        if !known_ips.contains(&seed_ip) {
+                            if let Ok(nas) = ping_nas_tcp(seed_ip, nas_port, Duration::from_millis(450)) {
+                                tcp_refreshed.push(nas);
+                            }
+                        }
+                    }
+
+                    let nics = list_lan_interfaces();
+                    let after_now = now_epoch_ms();
                     if let Ok(mut map) = th_nodes.lock() {
-                        map.retain(|_, n| now.saturating_sub(n.last_seen_ms) <= 9000);
+                        for nas in tcp_refreshed {
+                            upsert_discovered_nas(&mut map, nas, &nics, after_now);
+                        }
+                        map.retain(|_, n| after_now.saturating_sub(n.last_seen_ms) <= 20_000);
                     }
                 }
 
@@ -685,12 +808,15 @@ impl NasScanner {
                 }
 
                 let count = th_nodes.lock().map(|m| m.len()).unwrap_or(0);
-                if !did_auto_sweep && count == 0 && now.saturating_sub(started_at) >= 2400 {
-                    did_auto_sweep = true;
+                let auto_due = count == 0
+                    && ((last_sweep_ms == 0 && now.saturating_sub(started_at) >= 2000)
+                        || (last_sweep_ms > 0 && now.saturating_sub(last_sweep_ms) >= 15_000));
+                if auto_due {
                     th_sweep.store(true, Ordering::Relaxed);
                 }
 
                 if th_sweep.swap(false, Ordering::Relaxed) {
+                    last_sweep_ms = now_epoch_ms();
                     let found = sweep_nas_subnets(nas_port);
                     let nics = list_lan_interfaces();
                     let sweep_now = now_epoch_ms();
@@ -705,6 +831,7 @@ impl NasScanner {
 
         Ok(Self {
             nodes,
+            seed_ips,
             stop_flag,
             scan_now_flag,
             deep_sweep_flag,
@@ -715,6 +842,16 @@ impl NasScanner {
     pub fn scan_now(&self) {
         self.scan_now_flag.store(true, Ordering::Relaxed);
         self.deep_sweep_flag.store(true, Ordering::Relaxed);
+    }
+
+    pub fn add_seed_ip(&self, raw: &str) {
+        if let Some(ip) = parse_seed_ipv4(raw) {
+            if let Ok(mut set) = self.seed_ips.lock() {
+                if set.insert(ip) {
+                    self.scan_now_flag.store(true, Ordering::Relaxed);
+                }
+            }
+        }
     }
 
     pub fn upsert_manual(&self, nas: DiscoveredNas) {
@@ -819,11 +956,12 @@ fn http_exchange_tcp(
     port: u16,
     request_str: &str,
     connect_timeout: Duration,
+    read_timeout: Duration,
 ) -> Result<(u16, String), String> {
     let addr = SocketAddr::from((ip, port));
     let mut stream = TcpStream::connect_timeout(&addr, connect_timeout)
         .map_err(|e| format!("Kết nối tới {ip}:{port} thất bại: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
+    let _ = stream.set_read_timeout(Some(read_timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(1200)));
     stream
         .write_all(request_str.as_bytes())
@@ -842,10 +980,19 @@ fn http_exchange_tcp(
     Ok((status, body.to_owned()))
 }
 
-pub fn probe_manual_ip(ip_str: &str, pair_port: u16) -> Result<DiscoveredHost, String> {
-    let (ip, resolved_port) = crate::transport::resolve_host_and_port(ip_str, pair_port)?;
+fn probe_host_info_tcp(
+    ip: Ipv4Addr,
+    resolved_port: u16,
+    connect_timeout: Duration,
+) -> Result<DiscoveredHost, String> {
     let req = format!("GET /info HTTP/1.1\r\nHost: {ip}:{resolved_port}\r\nConnection: close\r\n\r\n");
-    let (status, body) = http_exchange_tcp(ip, resolved_port, &req, Duration::from_millis(1200))?;
+    let (status, body) = http_exchange_tcp(
+        ip,
+        resolved_port,
+        &req,
+        connect_timeout,
+        Duration::from_millis(1500),
+    )?;
     if status != 200 {
         return Err(format!(
             "Không thấy LANStream đang phát tại {ip}:{resolved_port} (HTTP {status})."
@@ -856,10 +1003,10 @@ pub fn probe_manual_ip(ip_str: &str, pair_port: u16) -> Result<DiscoveredHost, S
     if !wire.ok || wire.proto != DISCOVERY_PROTO {
         return Err("Thiết bị phản hồi không phải LANStream.".to_owned());
     }
-    let effective_pair_port = if resolved_port != pair_port {
-        resolved_port
-    } else {
+    let effective_pair_port = if wire.pair_port > 0 {
         wire.pair_port
+    } else {
+        resolved_port
     };
     Ok(DiscoveredHost {
         host_id: wire.host_id,
@@ -874,6 +1021,15 @@ pub fn probe_manual_ip(ip_str: &str, pair_port: u16) -> Result<DiscoveredHost, S
         view_only: wire.view_only,
         last_seen_ms: now_epoch_ms(),
     })
+}
+
+pub fn probe_manual_ip(ip_str: &str, pair_port: u16) -> Result<DiscoveredHost, String> {
+    let (ip, resolved_port) = crate::transport::resolve_host_and_port(ip_str, pair_port)?;
+    let mut host = probe_host_info_tcp(ip, resolved_port, Duration::from_millis(1200))?;
+    if resolved_port != pair_port {
+        host.pair_port = resolved_port;
+    }
+    Ok(host)
 }
 
 pub fn post_auto_pair(
@@ -892,7 +1048,13 @@ pub fn post_auto_pair(
         "POST /auto-pair HTTP/1.1\r\nHost: {ip}:{resolved_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
         json_body.len()
     );
-    let (status, body) = http_exchange_tcp(ip, resolved_port, &req, Duration::from_millis(1500))?;
+    let (status, body) = http_exchange_tcp(
+        ip,
+        resolved_port,
+        &req,
+        Duration::from_millis(1500),
+        Duration::from_millis(10_000),
+    )?;
     if status == 200 {
         return Ok(());
     }
@@ -929,7 +1091,7 @@ pub fn sweep_lan_subnets(pair_port: u16) -> Vec<DiscoveredHost> {
 
     let queue = Arc::new(Mutex::new(candidates));
     let found = Arc::new(Mutex::new(Vec::<DiscoveredHost>::new()));
-    let worker_count = 32;
+    let worker_count = 64;
     let mut workers = Vec::with_capacity(worker_count);
 
     for _ in 0..worker_count {
@@ -941,26 +1103,9 @@ pub fn sweep_lan_subnets(pair_port: u16) -> Vec<DiscoveredHost> {
                 Err(_) => None,
             };
             let Some(ip) = next_ip else { break };
-            let req = format!("GET /info HTTP/1.1\r\nHost: {ip}:{pair_port}\r\nConnection: close\r\n\r\n");
-            if let Ok((200, body)) = http_exchange_tcp(ip, pair_port, &req, Duration::from_millis(120)) {
-                if let Ok(wire) = serde_json::from_str::<WireInfo>(&body) {
-                    if wire.ok && wire.proto == DISCOVERY_PROTO {
-                        if let Ok(mut list) = out.lock() {
-                            list.push(DiscoveredHost {
-                                host_id: wire.host_id,
-                                host_name: wire.host_name,
-                                ip: ip.to_string(),
-                                gpu_name: wire.gpu_name,
-                                refresh_hz: wire.refresh_hz,
-                                stream_port: wire.stream_port,
-                                pair_port: wire.pair_port,
-                                capture_method: wire.capture_method,
-                                encoder_method: wire.encoder_method,
-                                view_only: wire.view_only,
-                                last_seen_ms: now_epoch_ms(),
-                            });
-                        }
-                    }
+            if let Ok(host) = probe_host_info_tcp(ip, pair_port, Duration::from_millis(260)) {
+                if let Ok(mut list) = out.lock() {
+                    list.push(host);
                 }
             }
         }));
@@ -1112,5 +1257,53 @@ mod tests {
             let guard = hosts.lock().unwrap();
             assert_eq!(guard.get("pc1-dual-nic").unwrap().ip, "169.254.12.99");
         }
+    }
+
+    #[test]
+    fn seed_ip_discovers_and_keeps_host_alive_without_udp_broadcast() {
+        let dummy_udp = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let blocked_disc_port = dummy_udp.local_addr().unwrap().port();
+        drop(dummy_udp);
+
+        let meta = SenderMetadata {
+            host_id: "seed-pc1-test".to_owned(),
+            host_name: "SEED-PC1".to_owned(),
+            gpu_name: "NVIDIA GeForce RTX 3070".to_owned(),
+            refresh_hz: 330,
+            stream_port: 47989,
+            capture_method: "ddx".to_owned(),
+            encoder_method: "nvenc".to_owned(),
+            view_only: true,
+        };
+
+        let hub = SenderHub::start(
+            meta,
+            0,
+            0,
+            Arc::new(|_, _, _| Ok(())),
+            Arc::new(|_| {}),
+        )
+        .expect("SenderHub should bind ephemeral ports");
+
+        // Point ReceiverScanner at a non-matching UDP port so broadcast discovery never succeeds.
+        let scanner = ReceiverScanner::start(blocked_disc_port, hub.pair_port)
+            .expect("ReceiverScanner should start");
+        scanner.add_seed_ip("127.0.0.1");
+
+        let mut found = None;
+        for _ in 0..25 {
+            if let Some(h) = scanner.find_by_host_id("seed-pc1-test") {
+                found = Some(h);
+                break;
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+
+        let host = found.expect("ReceiverScanner must discover host via TCP /info seed fallback");
+        assert_eq!(host.ip, "127.0.0.1");
+        assert_eq!(host.pair_port, hub.pair_port);
+
+        scanner.stop();
+        hub.stop();
     }
 }

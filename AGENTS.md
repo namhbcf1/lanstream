@@ -56,8 +56,9 @@ Set-Location "C:\Users\Administrator\Desktop\lanstream"
 
 - **Chuc nang chinh (`TabMode::Sender`):**
   - Khoi chay `vendor\streamer\sunshine.exe` trong `JobGuard` (`CREATE_NO_WINDOW`) voi cau hinh zero-auth trong `%APPDATA%\LANStream`.
-  - Mo `SenderHub`: UDP discovery cong `48195` (`DISCOVERY_PROTO = "lanstream-v1"`), HTTP `/auto-pair` cong `48196` de tu dong ghep cap PIN khong can nhap mat khau/Web UI.
-  -Uu tien IP card mang day truoc Wi-Fi khi quang ba (`wired_subnet_priority_beats_recent_wifi_broadcast`).
+  - Mo `SenderHub`: UDP discovery cong `48195` (`DISCOVERY_PROTO = "lanstream-v1"`), HTTP `/auto-pair` cong `48196` de tu dong ghep cap PIN khong can nhap mat khau/Web UI (tra `409 Conflict` `PAIR_PENDING` khong spam log khi `Moonlight.exe` chua tao xong Yeu cau).
+  -Uu tien IP card mang day truoc Wi-Fi khi quang ba (`wired_subnet_priority_beats_recent_wifi_broadcast`), `ReceiverScanner` va `NasScanner` ho tro `seed_ips` (`last_sender_ip`, `record_nas_ip`) + xac minh TCP keep-alive khi Wi-Fi rot Broadcast; `win_native::ensure_tailscale_lan_access` tu phat hien & go chan LAN neu may bat Tailscale Exit Node / Accept Routes.
+  - `auto_pair_if_needed` ngat gui PIN ngay khi HTTP `200`, cho `Moonlight.exe pair` thoat han toi da `12s` truoc khi chay `Moonlight.exe list` de khong ghi de `srvcert` rong; `prune_stale_moonlight_hosts_in_file` tu xoa cac host bi ket `srvcert` rong.
   - Tham so phat:
     - `DEFAULT_SUNSHINE_PORT = 47989`, `FALLBACK_SUNSHINE_PORT = 48189`, RTSP `48010`, Video UDP `47998`, Control UDP `47999`, Audio UDP `48000`, `LAN_PACKET_SIZE = 1392`.
     - `capture`: `wgc` (`win_build >= 22621`) hoac `ddx`, giu nguyen tan so quet man hinh goc (300 Hz / 420 Hz), tat Display Device virtualization (`dd_*_option = disabled`).

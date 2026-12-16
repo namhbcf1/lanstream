@@ -8,12 +8,15 @@ use crate::win_native::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::c_void;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::net::TcpStream;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -265,22 +268,39 @@ pub fn submit_sunshine_pin(
     pass: &str,
     pin: &str,
     client_name: &str,
+    remote_ip: &str,
 ) -> Result<(), String> {
-    for attempt in 0..5 {
+    for attempt in 0..6 {
         if let Ok((200, body)) = winhttp_local_https(admin_port, "GET", "/api/pin", Some((user, pass)), None, 2500) {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
                 if let Some(arr) = val.get("pairings").and_then(|v| v.as_array()) {
                     if arr.is_empty() {
-                        if attempt < 4 {
+                        if attempt < 5 {
                             thread::sleep(Duration::from_millis(180));
                             continue;
                         }
                         return Err("Chưa thấy yêu cầu ghép nối đang chờ trên Máy 1.".to_owned());
                     }
-                    for entry in arr {
-                        let Some(id) = entry.get("id").and_then(|v| v.as_str()) else {
-                            continue;
-                        };
+
+                    let mut ordered_ids: Vec<&str> = Vec::with_capacity(arr.len());
+                    if !remote_ip.is_empty() {
+                        for entry in arr.iter().rev() {
+                            if entry.get("address").and_then(|v| v.as_str()) == Some(remote_ip) {
+                                if let Some(id) = entry.get("id").and_then(|v| v.as_str()) {
+                                    ordered_ids.push(id);
+                                }
+                            }
+                        }
+                    }
+                    for entry in arr.iter().rev() {
+                        if let Some(id) = entry.get("id").and_then(|v| v.as_str()) {
+                            if !ordered_ids.contains(&id) {
+                                ordered_ids.push(id);
+                            }
+                        }
+                    }
+
+                    for id in ordered_ids {
                         let post_body = serde_json::json!({
                             "pairing_id": id,
                             "pin": pin,
@@ -293,7 +313,7 @@ pub fn submit_sunshine_pin(
                             "/api/pin",
                             Some((user, pass)),
                             Some(&post_body),
-                            3000,
+                            8000,
                         ) {
                             if (200..300).contains(&st) {
                                 let rejected = serde_json::from_str::<serde_json::Value>(&resp)
@@ -310,22 +330,12 @@ pub fn submit_sunshine_pin(
                 }
             }
         }
-        break;
+        if attempt < 5 {
+            thread::sleep(Duration::from_millis(180));
+        }
     }
 
-    let post_body = serde_json::json!({ "pin": pin, "name": client_name }).to_string();
-    let (st, resp) = winhttp_local_https(
-        admin_port,
-        "POST",
-        "/api/pin",
-        Some((user, pass)),
-        Some(&post_body),
-        3000,
-    )?;
-    if !(200..300).contains(&st) {
-        return Err(format!("Sunshine /api/pin trả về HTTP {st}: {resp}"));
-    }
-    Ok(())
+    Err("Không đọc được danh sách ghép nối nội bộ trên Máy 1.".to_owned())
 }
 
 pub struct SenderSession {
@@ -507,7 +517,7 @@ impl SenderSession {
             LAN_PAIR_PORT,
             LAN_DISCOVERY_PORT,
             Arc::new(move |pin, client_name, remote_ip| {
-                submit_sunshine_pin(admin_port, &pin_user, &pin_pass, pin, client_name)?;
+                submit_sunshine_pin(admin_port, &pin_user, &pin_pass, pin, client_name, remote_ip)?;
                 on_client_paired(format!("{client_name} ({remote_ip})"));
                 Ok(())
             }),
@@ -641,7 +651,192 @@ fn moonlight_ini_paths(moonlight_exe: &Path) -> Vec<PathBuf> {
     paths
 }
 
-fn prune_stale_moonlight_hosts_in_file(ini_path: &Path, host_ip: &str, host_name: &str) -> bool {
+fn is_empty_srvcert_value(raw_val: &str) -> bool {
+    let inner = raw_val
+        .trim()
+        .trim_matches('"')
+        .trim()
+        .strip_prefix("@ByteArray(")
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or_else(|| raw_val.trim().trim_matches('"'));
+    let stripped = inner
+        .replace("-----BEGIN CERTIFICATE-----", "")
+        .replace("-----END CERTIFICATE-----", "")
+        .replace("\\n", "")
+        .replace("\\r", "")
+        .replace(['\n', '\r', ' ', '\t'], "");
+    stripped.is_empty()
+}
+
+fn generate_fresh_moonlight_uniqueid(salt: u32) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x0123_4567_89AB_CDEF);
+    let mixed = nanos
+        ^ ((std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        ^ ((salt as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    let nonzero = if mixed == 0 { 0xA5A5_5A5A_1234_5678 } else { mixed };
+    format!("{nonzero:016x}")
+}
+
+/// Generates a 2048-bit RSA key and X.509 client cert backdated -10y..+20y via Moonlight's `libcrypto-3-x64.dll`
+/// so cross-PC clock skew cannot cause `X509_V_ERR_CERT_NOT_YET_VALID` on Sunshine port 47984.
+pub fn generate_backdated_moonlight_cert_and_key(moonlight_exe: &Path) -> Option<(String, String)> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(lpLibFileName: *const u16) -> *mut c_void;
+        fn GetProcAddress(hModule: *mut c_void, lpProcName: *const u8) -> *mut c_void;
+        fn FreeLibrary(hLibModule: *mut c_void) -> i32;
+    }
+
+    struct LibGuard(*mut c_void);
+    impl Drop for LibGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    FreeLibrary(self.0);
+                }
+            }
+        }
+    }
+
+    let dll_path = moonlight_exe.parent()?.join("libcrypto-3-x64.dll");
+    if !dll_path.exists() {
+        return None;
+    }
+
+    let wide_path: Vec<u16> = dll_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let hmod = unsafe { LoadLibraryW(wide_path.as_ptr()) };
+    if hmod.is_null() {
+        return None;
+    }
+    let _lib = LibGuard(hmod);
+
+    macro_rules! load_sym {
+        ($name:literal, $ty:ty) => {{
+            let p = unsafe { GetProcAddress(hmod, concat!($name, "\0").as_ptr()) };
+            if p.is_null() {
+                return None;
+            }
+            unsafe { std::mem::transmute::<*mut c_void, $ty>(p) }
+        }};
+    }
+
+    let evp_pkey_q_keygen = load_sym!(
+        "EVP_PKEY_Q_keygen",
+        unsafe extern "C" fn(*mut c_void, *const u8, *const u8, usize) -> *mut c_void
+    );
+    let evp_pkey_free = load_sym!("EVP_PKEY_free", unsafe extern "C" fn(*mut c_void));
+    let x509_new = load_sym!("X509_new", unsafe extern "C" fn() -> *mut c_void);
+    let x509_free = load_sym!("X509_free", unsafe extern "C" fn(*mut c_void));
+    let x509_set_version = load_sym!("X509_set_version", unsafe extern "C" fn(*mut c_void, i32) -> i32);
+    let x509_get_serial = load_sym!("X509_get_serialNumber", unsafe extern "C" fn(*mut c_void) -> *mut c_void);
+    let asn1_integer_set = load_sym!("ASN1_INTEGER_set", unsafe extern "C" fn(*mut c_void, i32) -> i32);
+    let x509_gmtime_adj = load_sym!("X509_gmtime_adj", unsafe extern "C" fn(*mut c_void, i32) -> *mut c_void);
+    let x509_getm_not_before = load_sym!("X509_getm_notBefore", unsafe extern "C" fn(*mut c_void) -> *mut c_void);
+    let x509_getm_not_after = load_sym!("X509_getm_notAfter", unsafe extern "C" fn(*mut c_void) -> *mut c_void);
+    let x509_set_pubkey = load_sym!("X509_set_pubkey", unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32);
+    let x509_get_subject_name = load_sym!("X509_get_subject_name", unsafe extern "C" fn(*mut c_void) -> *mut c_void);
+    let x509_name_add_entry = load_sym!(
+        "X509_NAME_add_entry_by_txt",
+        unsafe extern "C" fn(*mut c_void, *const u8, i32, *const u8, i32, i32, i32) -> i32
+    );
+    let x509_set_issuer_name = load_sym!("X509_set_issuer_name", unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32);
+    let evp_sha256 = load_sym!("EVP_sha256", unsafe extern "C" fn() -> *mut c_void);
+    let x509_sign = load_sym!("X509_sign", unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i32);
+    let bio_new = load_sym!("BIO_new", unsafe extern "C" fn(*mut c_void) -> *mut c_void);
+    let bio_s_mem = load_sym!("BIO_s_mem", unsafe extern "C" fn() -> *mut c_void);
+    let bio_free = load_sym!("BIO_free", unsafe extern "C" fn(*mut c_void) -> i32);
+    let bio_read = load_sym!("BIO_read", unsafe extern "C" fn(*mut c_void, *mut u8, i32) -> i32);
+    let pem_write_bio_x509 = load_sym!("PEM_write_bio_X509", unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32);
+    let pem_write_bio_private_key = load_sym!(
+        "PEM_write_bio_PrivateKey",
+        unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut u8, i32, *mut c_void, *mut c_void) -> i32
+    );
+
+    let to_qt_escaped = |raw_pem: &str| raw_pem.replace("\r\n", "\n").replace('\n', "\\n");
+
+    unsafe {
+        let pkey = evp_pkey_q_keygen(null_mut(), null(), b"RSA\0".as_ptr(), 2048);
+        if pkey.is_null() {
+            return None;
+        }
+        let x509 = x509_new();
+        if x509.is_null() {
+            evp_pkey_free(pkey);
+            return None;
+        }
+
+        let mut ok = x509_set_version(x509, 2) == 1
+            && asn1_integer_set(x509_get_serial(x509), 0) == 1
+            && !x509_gmtime_adj(x509_getm_not_before(x509), -315_360_000).is_null()
+            && !x509_gmtime_adj(x509_getm_not_after(x509), 630_720_000).is_null()
+            && x509_set_pubkey(x509, pkey) == 1;
+
+        if ok {
+            let subj = x509_get_subject_name(x509);
+            let cn = b"NVIDIA GameStream Client";
+            ok = !subj.is_null()
+                && x509_name_add_entry(subj, b"CN\0".as_ptr(), 0x1001, cn.as_ptr(), cn.len() as i32, -1, 0) == 1
+                && x509_set_issuer_name(x509, subj) == 1
+                && x509_sign(x509, pkey, evp_sha256()) > 0;
+        }
+
+        let read_bio = |write_ok: bool, bio: *mut c_void| -> Option<String> {
+            if !write_ok || bio.is_null() {
+                if !bio.is_null() {
+                    bio_free(bio);
+                }
+                return None;
+            }
+            let mut buf = vec![0u8; 16_384];
+            let n = bio_read(bio, buf.as_mut_ptr(), buf.len() as i32);
+            bio_free(bio);
+            if n <= 0 {
+                return None;
+            }
+            String::from_utf8(buf[..n as usize].to_vec()).ok()
+        };
+
+        let result = if ok {
+            let b_cert = bio_new(bio_s_mem());
+            let cert_written = !b_cert.is_null() && pem_write_bio_x509(b_cert, x509) == 1;
+            let cert_pem = read_bio(cert_written, b_cert);
+
+            let b_key = bio_new(bio_s_mem());
+            let key_written = !b_key.is_null()
+                && pem_write_bio_private_key(b_key, pkey, null_mut(), null_mut(), 0, null_mut(), null_mut()) == 1;
+            let key_pem = read_bio(key_written, b_key);
+
+            match (cert_pem, key_pem) {
+                (Some(c), Some(k)) => Some((
+                    format!("\"@ByteArray({})\"", to_qt_escaped(&c)),
+                    format!("@ByteArray({})", to_qt_escaped(&k)),
+                )),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        x509_free(x509);
+        evp_pkey_free(pkey);
+        result
+    }
+}
+
+fn prune_stale_moonlight_hosts_in_file(
+    ini_path: &Path,
+    host_ip: &str,
+    host_name: &str,
+    new_uniqueid: Option<&str>,
+    new_cert_and_key: Option<(&str, &str)>,
+) -> bool {
     let Ok(raw) = fs::read_to_string(ini_path) else {
         return false;
     };
@@ -655,18 +850,110 @@ fn prune_stale_moonlight_hosts_in_file(ini_path: &Path, host_ip: &str, host_name
 
     let mut state = ParseState::BeforeHosts;
     let mut found_hosts = false;
+    let mut in_general = false;
+    let mut saw_uid_key = false;
+    let mut saw_cert_key = false;
+    let mut saw_key_key = false;
+    let mut general_changed = false;
     let mut before_hosts: Vec<String> = Vec::new();
     let mut hosts_lines: Vec<String> = Vec::new();
     let mut after_hosts: Vec<String> = Vec::new();
+
+    let flush_general_missing = |buf: &mut Vec<String>,
+                                 in_gen: bool,
+                                 saw_uid: bool,
+                                 saw_cert: bool,
+                                 saw_key: bool,
+                                 changed: &mut bool| {
+        if !in_gen {
+            return;
+        }
+        let mut trailing_blanks = 0usize;
+        while buf.last().is_some_and(|l| l.trim().is_empty()) {
+            buf.pop();
+            trailing_blanks += 1;
+        }
+        if !saw_uid {
+            if let Some(new_uid) = new_uniqueid {
+                buf.push(format!("uniqueid={new_uid}"));
+                *changed = true;
+            }
+        }
+        if let Some((cert_val, key_val)) = new_cert_and_key {
+            if !saw_cert {
+                buf.push(format!("certificate={cert_val}"));
+                *changed = true;
+            }
+            if !saw_key {
+                buf.push(format!("key={key_val}"));
+                *changed = true;
+            }
+        }
+        for _ in 0..trailing_blanks {
+            buf.push(String::new());
+        }
+    };
 
     for line in raw.lines() {
         let trimmed = line.trim();
         match state {
             ParseState::BeforeHosts => {
                 if trimmed.eq_ignore_ascii_case("[hosts]") {
+                    flush_general_missing(
+                        &mut before_hosts,
+                        in_general,
+                        saw_uid_key,
+                        saw_cert_key,
+                        saw_key_key,
+                        &mut general_changed,
+                    );
                     found_hosts = true;
+                    in_general = false;
                     state = ParseState::InHosts;
                 } else {
+                    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                        flush_general_missing(
+                            &mut before_hosts,
+                            in_general,
+                            saw_uid_key,
+                            saw_cert_key,
+                            saw_key_key,
+                            &mut general_changed,
+                        );
+                        in_general = trimmed.eq_ignore_ascii_case("[general]");
+                        saw_uid_key = false;
+                        saw_cert_key = false;
+                        saw_key_key = false;
+                    } else if in_general {
+                        if let (Some(new_uid), Some(old_uid)) =
+                            (new_uniqueid, trimmed.strip_prefix("uniqueid="))
+                        {
+                            saw_uid_key = true;
+                            if old_uid.trim() != new_uid {
+                                general_changed = true;
+                                before_hosts.push(format!("uniqueid={new_uid}"));
+                                continue;
+                            }
+                        } else if let (Some((cert_val, _)), Some(old_cert)) =
+                            (new_cert_and_key, trimmed.strip_prefix("certificate="))
+                        {
+                            saw_cert_key = true;
+                            if old_cert.trim() != cert_val {
+                                general_changed = true;
+                                before_hosts.push(format!("certificate={cert_val}"));
+                                continue;
+                            }
+                        } else if let (Some((_, key_val)), Some(old_key)) =
+                            (new_cert_and_key, trimmed.strip_prefix("key="))
+                        {
+                            saw_key_key = true;
+                            if old_key.trim() != key_val {
+                                general_changed = true;
+                                before_hosts.push(format!("key={key_val}"));
+                                continue;
+                            }
+                        }
+                    }
                     before_hosts.push(line.to_owned());
                 }
             }
@@ -685,7 +972,20 @@ fn prune_stale_moonlight_hosts_in_file(ini_path: &Path, host_ip: &str, host_name
     }
 
     if !found_hosts {
-        return false;
+        flush_general_missing(
+            &mut before_hosts,
+            in_general,
+            saw_uid_key,
+            saw_cert_key,
+            saw_key_key,
+            &mut general_changed,
+        );
+        if !general_changed {
+            return false;
+        }
+        let mut rewritten = before_hosts.join(newline);
+        rewritten.push_str(newline);
+        return fs::write(ini_path, rewritten).is_ok();
     }
 
     let mut entries: BTreeMap<usize, Vec<String>> = BTreeMap::new();
@@ -706,10 +1006,12 @@ fn prune_stale_moonlight_hosts_in_file(ini_path: &Path, host_ip: &str, host_name
                         let ip_match = !host_ip.is_empty()
                             && matches!(k, "localaddress" | "manualaddress" | "remoteaddress")
                             && val == host_ip;
-                        let name_match = !host_name.is_empty()
+                        let name_match = (!host_name.is_empty()
                             && k == "hostname"
-                            && val.eq_ignore_ascii_case(host_name);
-                        if ip_match || name_match {
+                            && val.eq_ignore_ascii_case(host_name))
+                            || (k == "hostname" && val.eq_ignore_ascii_case("RUST-E2E-PC1"));
+                        let empty_cert_match = k == "srvcert" && is_empty_srvcert_value(v);
+                        if ip_match || name_match || empty_cert_match {
                             matching_indices.insert(idx);
                         }
                     }
@@ -720,7 +1022,7 @@ fn prune_stale_moonlight_hosts_in_file(ini_path: &Path, host_ip: &str, host_name
         extras.push(line);
     }
 
-    if matching_indices.is_empty() {
+    if matching_indices.is_empty() && !general_changed {
         return false;
     }
 
@@ -750,9 +1052,99 @@ fn prune_stale_moonlight_hosts_in_file(ini_path: &Path, host_ip: &str, host_name
     fs::write(ini_path, rewritten).is_ok()
 }
 
-fn prune_stale_moonlight_hosts(moonlight_exe: &Path, host_ip: &str, host_name: &str) {
-    for ini_path in moonlight_ini_paths(moonlight_exe) {
-        let _ = prune_stale_moonlight_hosts_in_file(&ini_path, host_ip, host_name);
+fn moonlight_ini_has_valid_srvcert_in_file(ini_path: &Path, host_ip: &str, host_name: &str) -> bool {
+    let Ok(raw) = fs::read_to_string(ini_path) else {
+        return false;
+    };
+    let mut in_hosts = false;
+    let mut entries: BTreeMap<usize, Vec<(String, String)>> = BTreeMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !in_hosts {
+            if trimmed.eq_ignore_ascii_case("[hosts]") {
+                in_hosts = true;
+            }
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            break;
+        }
+        if let Some((idx_str, rest)) = trimmed.split_once('\\') {
+            if !idx_str.is_empty() && idx_str.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(idx) = idx_str.parse::<usize>() {
+                    if let Some((k, v)) = rest.split_once('=') {
+                        entries
+                            .entry(idx)
+                            .or_default()
+                            .push((k.trim().to_owned(), v.to_owned()));
+                    }
+                }
+            }
+        }
+    }
+
+    entries.values().any(|kvs| {
+        let matched = kvs.iter().any(|(k, v)| {
+            let val = v.trim().trim_matches('"');
+            (!host_ip.is_empty()
+                && matches!(k.as_str(), "localaddress" | "manualaddress" | "remoteaddress")
+                && val == host_ip)
+                || (!host_name.is_empty()
+                    && k == "hostname"
+                    && val.eq_ignore_ascii_case(host_name))
+        });
+        let has_cert = kvs
+            .iter()
+            .any(|(k, v)| k == "srvcert" && !is_empty_srvcert_value(v));
+        matched && has_cert
+    })
+}
+
+fn moonlight_ini_has_valid_srvcert(moonlight_exe: &Path, host_ip: &str, host_name: &str) -> bool {
+    moonlight_ini_paths(moonlight_exe)
+        .into_iter()
+        .any(|p| moonlight_ini_has_valid_srvcert_in_file(&p, host_ip, host_name))
+}
+
+fn prune_stale_moonlight_hosts(
+    moonlight_exe: &Path,
+    host_ip: &str,
+    host_name: &str,
+    new_uniqueid: Option<&str>,
+    new_cert_and_key: Option<(&str, &str)>,
+) {
+    let paths = moonlight_ini_paths(moonlight_exe);
+    if paths.is_empty() {
+        let bin_dir = moonlight_exe.parent().unwrap_or_else(|| Path::new("."));
+        if bin_dir.join("portable.dat").exists() {
+            let ini_dir = bin_dir.join("Moonlight Game Streaming Project");
+            if fs::create_dir_all(&ini_dir).is_ok() {
+                let mut lines = vec!["[General]".to_owned()];
+                if let Some((cert_val, key_val)) = new_cert_and_key {
+                    lines.push(format!("certificate={cert_val}"));
+                    lines.push(format!("key={key_val}"));
+                }
+                if let Some(uid) = new_uniqueid {
+                    lines.push(format!("uniqueid={uid}"));
+                }
+                lines.push(String::new());
+                lines.push("[hosts]".to_owned());
+                lines.push("size=0".to_owned());
+                lines.push(String::new());
+                let _ = fs::write(ini_dir.join("Moonlight.ini"), lines.join("\n"));
+            }
+        }
+        return;
+    }
+
+    for ini_path in paths {
+        let _ = prune_stale_moonlight_hosts_in_file(
+            &ini_path,
+            host_ip,
+            host_name,
+            new_uniqueid,
+            new_cert_and_key,
+        );
     }
 }
 
@@ -770,73 +1162,145 @@ fn auto_pair_if_needed(
         return Ok(());
     }
 
-    prune_stale_moonlight_hosts(moonlight_exe, host_ip, host_name);
-
-    on_log("Đang ghép nối tự động qua mạng LAN (không cần gõ PIN)...".to_owned());
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(4209);
-    let pin = format!("{:04}", 1000 + (nanos % 9000));
-
     let bin_dir = moonlight_exe.parent().unwrap_or_else(|| Path::new("."));
-    let mut pair_child = Command::new(moonlight_exe)
-        .args(["pair", host_target, "--pin", &pin])
-        .current_dir(bin_dir)
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("Chạy Moonlight pair thất bại: {e}"))?;
-
-    if let Some(ref j) = job {
-        j.assign_pid(pair_child.id());
-    }
-
-    let mask_stop = Arc::new(AtomicBool::new(false));
-    let mask_thread = spawn_pair_window_mask(pair_child.id(), Arc::clone(&mask_stop));
-
-    let retry_delays_ms = [450u64, 800, 1100, 1400, 1800];
     let mut last_err = "Chưa thấy phản hồi ghép nối từ Máy 1.".to_owned();
-    let mut paired_ok = false;
 
-    for delay in retry_delays_ms {
-        thread::sleep(Duration::from_millis(delay));
-        match post_auto_pair(host_ip, pair_port, &pin, client_name) {
-            Ok(()) => {
-                // Let `Moonlight.exe pair` finish saving `srvcert` into `Moonlight.ini` and exit
-                // cleanly before spawning `Moonlight.exe list`, preventing QSettings write races.
-                for _ in 0..25 {
+    for full_attempt in 0..2u32 {
+        let fresh_uid = generate_fresh_moonlight_uniqueid(full_attempt);
+        let fresh_cert_key = generate_backdated_moonlight_cert_and_key(moonlight_exe);
+        prune_stale_moonlight_hosts(
+            moonlight_exe,
+            host_ip,
+            host_name,
+            Some(&fresh_uid),
+            fresh_cert_key.as_ref().map(|(c, k)| (c.as_str(), k.as_str())),
+        );
+
+        if full_attempt == 0 {
+            on_log("Đang ghép nối tự động qua mạng LAN (không cần gõ PIN)...".to_owned());
+        } else {
+            on_log("Đang thử lại đồng bộ chứng chỉ ghép nối LAN (lần 2)...".to_owned());
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(4209);
+        let pin = format!(
+            "{:04}",
+            1000 + ((nanos.wrapping_add(full_attempt.wrapping_mul(137))) % 9000)
+        );
+
+        let mut pair_child = Command::new(moonlight_exe)
+            .args(["pair", host_target, "--pin", &pin])
+            .current_dir(bin_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Chạy Moonlight pair thất bại: {e}"))?;
+
+        if let Some(ref j) = job {
+            j.assign_pid(pair_child.id());
+        }
+
+        let saw_pair_error = Arc::new(AtomicBool::new(false));
+        let pair_err_line = Arc::new(Mutex::new(None::<String>));
+        let err_handle = pair_child.stderr.take().map(|stderr| {
+            let err_flag = Arc::clone(&saw_pair_error);
+            let err_slot = Arc::clone(&pair_err_line);
+            thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    if line.contains("Request failed:") || line.contains("Pairing failed") {
+                        err_flag.store(true, Ordering::Relaxed);
+                        if let Ok(mut g) = err_slot.lock() {
+                            *g = Some(line);
+                        }
+                    }
+                }
+            })
+        });
+
+        let mask_stop = Arc::new(AtomicBool::new(false));
+        let mask_thread = spawn_pair_window_mask(pair_child.id(), Arc::clone(&mask_stop));
+
+        let retry_delays_ms = [650u64, 550, 650, 800, 1000, 1200];
+        let mut pin_accepted = false;
+        for delay in retry_delays_ms {
+            if saw_pair_error.load(Ordering::Relaxed) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(delay));
+            if saw_pair_error.load(Ordering::Relaxed) {
+                break;
+            }
+            match post_auto_pair(host_ip, pair_port, &pin, client_name) {
+                Ok(()) => {
+                    pin_accepted = true;
+                    break;
+                }
+                Err(e) => {
+                    last_err = e;
                     if let Ok(Some(_)) = pair_child.try_wait() {
                         break;
                     }
-                    thread::sleep(Duration::from_millis(100));
-                }
-                for _ in 0..6 {
-                    thread::sleep(Duration::from_millis(450));
-                    if list_moonlight_apps(moonlight_exe, host_target).is_ok() {
-                        paired_ok = true;
-                        break;
-                    }
-                }
-                if paired_ok {
-                    break;
                 }
             }
-            Err(e) => {
-                last_err = e;
+        }
+
+        if pin_accepted {
+            // `CliPair.qml` opens a modal "Pairing completed successfully" dialog instead of quitting,
+            // so poll read-only `Moonlight.ini` for non-empty `srvcert` (up to 9s), then cleanly close `pair_child`.
+            for _ in 0..60 {
+                if moonlight_ini_has_valid_srvcert(moonlight_exe, host_ip, host_name) {
+                    for _ in 0..3 {
+                        if let Ok(Some(_)) = pair_child.try_wait() {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(150));
+                    }
+                    break;
+                }
+                if saw_pair_error.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Ok(Some(_)) = pair_child.try_wait() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(150));
+            }
+        }
+
+        mask_stop.store(true, Ordering::Relaxed);
+        let _ = mask_thread.join();
+        let _ = pair_child.kill();
+        let _ = pair_child.wait();
+        if let Some(eh) = err_handle {
+            let _ = eh.join();
+        }
+
+        if pin_accepted {
+            for _ in 0..3 {
+                if list_moonlight_apps(moonlight_exe, host_target).is_ok() {
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(300));
+            }
+            last_err = pair_err_line
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "Máy 2 chưa lưu xong chứng chỉ ghép nối với Máy 1.".to_owned());
+        } else if saw_pair_error.load(Ordering::Relaxed) {
+            if let Ok(Some(line)) = pair_err_line.lock().map(|g| g.clone()) {
+                last_err = format!("Máy 1 từ chối phiên ghép nối cũ ({line}).");
             }
         }
     }
 
-    mask_stop.store(true, Ordering::Relaxed);
-    let _ = mask_thread.join();
-    let _ = pair_child.kill();
-    let _ = pair_child.wait();
-
-    if paired_ok {
-        Ok(())
-    } else {
-        Err(last_err)
-    }
+    Err(last_err)
 }
 
 #[derive(Clone)]
@@ -1260,7 +1724,7 @@ uniqueid=e11ac87f59e38359
 1\\localaddress=192.168.1.128
 1\\manualaddress=
 1\\srvcert=@ByteArray()
-size=3
+size=4
 2\\hostname=OTHER-HOST
 2\\localaddress=192.168.1.99
 2\\manualaddress=192.168.1.99
@@ -1269,19 +1733,39 @@ size=3
 3\\hostname=OLD-NAME
 3\\manualaddress=127.0.0.1
 3\\srvcert=@ByteArray(STALE_CERT)
+4\\hostname=UNRELATED-EMPTY-CERT
+4\\localaddress=192.168.1.77
+4\\manualaddress=192.168.1.77
+4\\srvcert=@ByteArray(-----BEGIN CERTIFICATE-----\\n-----END CERTIFICATE-----\\n)
 
 [gcmapping]
 size=0
 ";
         fs::write(&ini_path, sample).unwrap();
 
+        let fresh_uid = generate_fresh_moonlight_uniqueid(7);
+        assert_eq!(fresh_uid.len(), 16);
+        assert!(fresh_uid.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+
+        let (backdated_cert, backdated_key) =
+            generate_backdated_moonlight_cert_and_key(&resolve_vendor_paths().moonlight_exe)
+                .expect("backdated client cert generation should succeed");
+        assert!(backdated_cert.starts_with("\"@ByteArray(-----BEGIN CERTIFICATE-----\\n"));
+        assert!(backdated_key.starts_with("@ByteArray(-----BEGIN PRIVATE KEY-----\\n"));
+
         assert!(prune_stale_moonlight_hosts_in_file(
             &ini_path,
             "127.0.0.1",
-            "RUST-E2E-PC1"
+            "RUST-E2E-PC1",
+            Some(&fresh_uid),
+            Some((&backdated_cert, &backdated_key)),
         ));
         let updated = fs::read_to_string(&ini_path).unwrap();
-        assert!(updated.contains("uniqueid=e11ac87f59e38359"));
+        assert!(!updated.contains("certificate=\"@ByteArray(CERT_DATA)\""));
+        assert!(updated.contains(&format!("certificate={backdated_cert}")));
+        assert!(updated.contains(&format!("key={backdated_key}")));
+        assert!(!updated.contains("uniqueid=e11ac87f59e38359"));
+        assert!(updated.contains(&format!("uniqueid={fresh_uid}")));
         assert!(updated.contains("size=1"));
         assert!(updated.contains("1\\hostname=OTHER-HOST"));
         assert!(updated.contains("1\\srvcert=@ByteArray(KEEP_CERT)"));
@@ -1289,12 +1773,26 @@ size=0
         assert!(!updated.contains("RUST-E2E-PC1"));
         assert!(!updated.contains("127.0.0.1"));
         assert!(!updated.contains("STALE_CERT"));
+        assert!(!updated.contains("UNRELATED-EMPTY-CERT"));
         assert!(updated.contains("[gcmapping]"));
+
+        assert!(moonlight_ini_has_valid_srvcert_in_file(
+            &ini_path,
+            "192.168.1.99",
+            "OTHER-HOST",
+        ));
+        assert!(!moonlight_ini_has_valid_srvcert_in_file(
+            &ini_path,
+            "127.0.0.1",
+            "RUST-E2E-PC1",
+        ));
 
         assert!(!prune_stale_moonlight_hosts_in_file(
             &ini_path,
             "127.0.0.1",
-            "RUST-E2E-PC1"
+            "RUST-E2E-PC1",
+            Some(&fresh_uid),
+            Some((&backdated_cert, &backdated_key)),
         ));
         let _ = fs::remove_dir_all(&tmp_dir);
     }

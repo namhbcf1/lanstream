@@ -339,6 +339,7 @@ impl NasVaultServer {
             while !tcp_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, peer)) => {
+                        let _ = stream.set_nonblocking(false);
                         let dir = tcp_dir.clone();
                         let st = Arc::clone(&tcp_stats);
                         let btot = Arc::clone(&tcp_bytes);
@@ -798,6 +799,7 @@ impl RecorderSession {
         }
     }
 
+    #[allow(dead_code)]
     pub fn stop(mut self) {
         self.stop_inner();
     }
