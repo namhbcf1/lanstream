@@ -24,6 +24,7 @@ import shutil
 import signal
 import socket
 import socketserver
+import struct
 import subprocess
 import sys
 import threading
@@ -113,8 +114,46 @@ def read_tcp_congestion_control() -> str:
         return "cubic"
 
 
+def has_ffmpeg_cli() -> bool:
+    return shutil.which("ffmpeg") is not None
+
+
 def has_vaapi_transcode() -> bool:
-    return shutil.which("ffmpeg") is not None and os.path.exists(VAAPI_DEVICE)
+    return has_ffmpeg_cli() and os.path.exists(VAAPI_DEVICE)
+
+
+def is_fragmented_mp4(src_path: Path) -> bool:
+    try:
+        sz = src_path.stat().st_size
+        if sz < 64:
+            return False
+        with open(src_path, "rb") as fh:
+            pos = 0
+            checked = 0
+            while pos + 8 <= sz and checked < 32:
+                hdr = fh.read(8)
+                if len(hdr) < 8:
+                    break
+                bsz, btype = struct.unpack(">I4s", hdr)
+                if btype == b"moof":
+                    return True
+                if bsz == 1:
+                    ext = fh.read(8)
+                    if len(ext) < 8:
+                        break
+                    bsz = struct.unpack(">Q", ext)[0]
+                    if bsz < 16:
+                        break
+                elif bsz == 0:
+                    break
+                elif bsz < 8:
+                    break
+                pos += bsz
+                checked += 1
+                fh.seek(pos)
+    except OSError:
+        return False
+    return False
 
 
 def preview_filename_for(master_name: str) -> str:
@@ -148,6 +187,7 @@ class NasState:
         self.http_port = http_port
         self.min_free_gb = max(0, int(min_free_gb))
         self.min_free_bytes = self.min_free_gb * 1024 * 1024 * 1024
+        self.ffmpeg_ready = has_ffmpeg_cli()
         self.hw_transcode = has_vaapi_transcode()
         self.tcp_cc = read_tcp_congestion_control()
         self.lock = threading.Lock()
@@ -174,6 +214,7 @@ class NasState:
     def remove_preview_artifacts(self, master_name: str) -> None:
         pname = preview_filename_for(master_name)
         for p in (
+            self.vault_dir / f".{master_name}.faststart.part",
             self.preview_dir / pname,
             self.preview_dir / f"{pname}.part",
             self.ram_hot_dir / pname,
@@ -263,7 +304,7 @@ class NasState:
             return None
 
     def enqueue_preview(self, master_name: str, urgent: bool = False) -> None:
-        if not self.hw_transcode or not is_lanstream_mp4_name(master_name):
+        if (not self.hw_transcode and not self.ffmpeg_ready) or not is_lanstream_mp4_name(master_name):
             return
         with self.preview_cond:
             if master_name in self.preview_pending:
@@ -276,7 +317,7 @@ class NasState:
             self.preview_cond.notify_all()
 
     def scan_and_queue_missing_previews(self) -> None:
-        if not self.hw_transcode or not self.vault_dir.exists():
+        if (not self.hw_transcode and not self.ffmpeg_ready) or not self.vault_dir.exists():
             return
         items: list[tuple[float, str]] = []
         with self.lock:
@@ -285,7 +326,8 @@ class NasState:
             for entry in os.scandir(self.vault_dir):
                 if not entry.is_file() or not is_lanstream_mp4_name(entry.name):
                     continue
-                resolved = str(Path(entry.path).resolve())
+                src_p = Path(entry.path)
+                resolved = str(src_p.resolve())
                 if resolved in active_paths:
                     continue
                 try:
@@ -294,14 +336,21 @@ class NasState:
                     continue
                 if st.st_size < 65_536:
                     continue
-                prev = self.disk_preview_path(entry.name)
-                if prev.is_file():
-                    try:
-                        if prev.stat().st_size > 8_192 and prev.stat().st_mtime >= st.st_mtime - 2:
-                            self.promote_preview_to_ram(entry.name)
-                            continue
-                    except OSError:
-                        pass
+                needs_faststart = self.ffmpeg_ready and is_fragmented_mp4(src_p)
+                prev_ready = False
+                if self.hw_transcode:
+                    prev = self.disk_preview_path(entry.name)
+                    if prev.is_file():
+                        try:
+                            if prev.stat().st_size > 8_192 and prev.stat().st_mtime >= st.st_mtime - 2:
+                                self.promote_preview_to_ram(entry.name)
+                                prev_ready = True
+                        except OSError:
+                            pass
+                else:
+                    prev_ready = True
+                if not needs_faststart and prev_ready:
+                    continue
                 items.append((st.st_mtime, entry.name))
         except OSError:
             return
@@ -560,7 +609,108 @@ def build_vaapi_live_stream_cmd(src_path: Path, start_sec: float) -> list[str]:
     return cmd
 
 
+def remux_master_faststart_if_fragmented(state: NasState, master_name: str) -> bool:
+    """Losslessly flattens fragmented fMP4 (hundreds of moof+mdat boxes) into a standard +faststart MP4
+    with a single moov index at byte 32 so SMB Explorer thumbnails, video players, and NLE editors open instantly."""
+    if not state.ffmpeg_ready:
+        return False
+    src_path = state.master_path(master_name)
+    if not src_path.is_file():
+        return False
+    resolved = str(src_path.resolve())
+    with state.lock:
+        if resolved in state.active_streams:
+            return False
+    try:
+        orig_st = src_path.stat()
+    except OSError:
+        return False
+    if orig_st.st_size < 65_536 or not is_fragmented_mp4(src_path):
+        return False
+
+    free_b, _ = query_disk_space(state.vault_dir)
+    if free_b > 0 and free_b < orig_st.st_size + 256 * 1024 * 1024:
+        return False
+
+    tmp_part = state.vault_dir / f".{master_name}.faststart.part"
+    try:
+        tmp_part.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+    cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+    if shutil.which("nice") is not None:
+        cmd = ["nice", "-n", "10"] + cmd
+    cmd += [
+        "-i",
+        str(src_path),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-c",
+        "copy",
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+        str(tmp_part),
+    ]
+
+    ok = False
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        while proc.poll() is None:
+            if state.stop_event.is_set():
+                proc.terminate()
+                break
+            time.sleep(0.15)
+        if proc.returncode == 0 and tmp_part.is_file():
+            new_sz = tmp_part.stat().st_size
+            if new_sz >= int(orig_st.st_size * 0.90) and not is_fragmented_mp4(tmp_part):
+                ok = True
+    except OSError:
+        ok = False
+
+    if not ok or state.stop_event.is_set():
+        try:
+            tmp_part.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+    with state.lock:
+        if resolved in state.active_streams:
+            try:
+                tmp_part.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+
+    try:
+        cur_st = src_path.stat()
+        if cur_st.st_size != orig_st.st_size:
+            tmp_part.unlink(missing_ok=True)
+            return False
+        os.chmod(tmp_part, 0o664)
+        os.utime(tmp_part, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+        os.replace(tmp_part, src_path)
+        try:
+            os.utime(state.vault_dir, None)
+        except OSError:
+            pass
+        return True
+    except OSError:
+        try:
+            tmp_part.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+
 def transcode_preview_proxy(state: NasState, master_name: str) -> None:
+    if not state.hw_transcode:
+        return
     src_path = state.master_path(master_name)
     if not src_path.is_file():
         return
@@ -569,17 +719,26 @@ def transcode_preview_proxy(state: NasState, master_name: str) -> None:
         if resolved in state.active_streams:
             return
     try:
-        if src_path.stat().st_size < 65_536:
+        src_st = src_path.stat()
+        if src_st.st_size < 65_536:
             return
     except OSError:
         return
+
+    disk_prev = state.disk_preview_path(master_name)
+    if disk_prev.is_file():
+        try:
+            if disk_prev.stat().st_size > 8_192 and disk_prev.stat().st_mtime >= src_st.st_mtime - 2:
+                state.promote_preview_to_ram(master_name)
+                return
+        except OSError:
+            pass
 
     state.preview_dir.mkdir(parents=True, exist_ok=True)
     state.ram_hot_dir.mkdir(parents=True, exist_ok=True)
     state.ram_work_dir.mkdir(parents=True, exist_ok=True)
     pname = preview_filename_for(master_name)
     ram_work_part = state.ram_work_dir / f"{pname}.part"
-    disk_prev = state.disk_preview_path(master_name)
     disk_part = state.preview_dir / f"{pname}.part"
 
     success = False
@@ -631,7 +790,7 @@ def transcode_preview_proxy(state: NasState, master_name: str) -> None:
 
 
 def run_preview_worker(state: NasState) -> None:
-    if state.hw_transcode:
+    if state.hw_transcode or state.ffmpeg_ready:
         state.scan_and_queue_missing_previews()
     while not state.stop_event.is_set():
         next_name: str | None = None
@@ -646,6 +805,7 @@ def run_preview_worker(state: NasState) -> None:
         if next_name is None:
             continue
         try:
+            remux_master_faststart_if_fragmented(state, next_name)
             transcode_preview_proxy(state, next_name)
         finally:
             with state.preview_cond:
