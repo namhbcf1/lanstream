@@ -1014,6 +1014,14 @@ fn secondary_cable_priority(name: &str) -> u8 {
 pub fn pick_preferred_dedicated_mic_cable(
     endpoints: &[AudioRenderEndpointInfo],
 ) -> Option<AudioRenderEndpointInfo> {
+    // Keep the previously named cable paired across rescans and restarts.
+    if let Some(ep) = endpoints.iter().find(|ep| {
+        ep.is_secondary_cable && ep.mic_pair_name.as_deref()
+            .and_then(split_endpoint_adapter)
+            .is_some_and(|(desc, _)| desc == crate::MICRO_PC1_LABEL)
+    }) {
+        return Some(ep.clone());
+    }
     if let Some(ep) = endpoints
         .iter()
         .filter(|e| e.is_secondary_cable && !e.in_use_by_other)
@@ -2802,6 +2810,13 @@ mod tests {
 
         // When only primary CABLE Input exists and TRUONGPHATDPI holds it, return None.
         assert!(pick_preferred_dedicated_mic_cable(&[primary_busy.clone()]).is_none());
+        let mut named = hifi_free.clone();
+        named.mic_pair_name = Some("VB-MicMay1 (VB-Audio Hi-Fi Cable)".to_owned());
+        assert_eq!(
+            pick_preferred_dedicated_mic_cable(&[cable_a_free.clone(), named.clone()])
+                .map(|ep| ep.id),
+            Some(named.id)
+        );
         // Secondary cables win over even a free primary cable; CABLE-A wins over Hi-Fi.
         assert_eq!(
             pick_preferred_dedicated_mic_cable(&[primary_free.clone(), hifi_free.clone()])

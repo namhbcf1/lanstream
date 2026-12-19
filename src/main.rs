@@ -72,7 +72,7 @@ fn default_video_codec() -> String {
 }
 
 const HIFI_CABLE_DOWNLOAD_URL: &str = "https://vb-audio.com/Cable/index.htm#DownloadASIOBridge";
-const MICRO_PC1_LABEL: &str = "Micro Máy 1";
+const MICRO_PC1_LABEL: &str = "VB-MicMay1";
 
 fn default_audio_device() -> String {
     "mic_auto".to_owned()
@@ -199,12 +199,19 @@ impl SystemSnapshot {
         let vcam_ready = check_vcam_registered();
         let hw = detect_gpus_and_displays();
         let nics = list_lan_interfaces();
-        let audio_details = list_audio_render_endpoints_detailed();
+        let mut audio_details = list_audio_render_endpoints_detailed();
+        let captures = list_audio_capture_endpoints_detailed();
+        for ep in audio_details.iter_mut().filter(|ep| ep.is_secondary_cable) {
+            if let Some((_, desc, iface)) = captures.iter().find(|(_, desc, iface)| {
+                !desc.is_empty() && win_native::capture_matches_render_adapter(&ep.name, iface)
+            }) {
+                ep.mic_pair_name = Some(format!("{desc} ({iface})"));
+            }
+        }
         let audio_endpoints: Vec<String> = audio_details.iter().map(|e| e.name.clone()).collect();
         let dedicated_mic_cable = pick_preferred_dedicated_mic_cable(&audio_details);
         let dedicated_mic_pair_label = dedicated_mic_cable.as_ref().and_then(|render| {
-            let caps = list_audio_capture_endpoints_detailed();
-            caps.into_iter()
+            captures.into_iter()
                 .find(|(_, _, iface)| {
                     win_native::capture_matches_render_adapter(&render.name, iface)
                 })
@@ -679,9 +686,9 @@ impl LanStreamApp {
                 app.spawn_register_vcam(true);
             }
             app.sync_mic_bridge();
-            if app.caps.elevated {
+            if app.caps.elevated && app.settings.audio_device == "mic_auto" {
                 if let Some(ref sec) = app.caps.dedicated_mic_cable {
-                    if sec.is_secondary_cable {
+                    if sec.is_secondary_cable && !sec.in_use_by_other {
                         match rename_paired_secondary_mic_for_render(&sec.name, MICRO_PC1_LABEL) {
                             Ok(true) => {
                                 app.push_log(format!(
@@ -2621,7 +2628,7 @@ impl LanStreamApp {
 
                         c[1].label(RichText::new("Đầu ra Âm thanh").color(FG_DIM).size(11.5));
                         let aud_lbl = if self.settings.audio_device == "mic_auto" {
-                            "Micro Máy 1 (Cáp ảo rảnh)".to_owned()
+                            "VB-MicMay1 (Cáp ảo rảnh)".to_owned()
                         } else if self.settings.audio_device == "vcam" {
                             "Capture Card Ảo (Tắt loa Máy 2)".to_owned()
                         } else if self.settings.audio_device == "default" {
@@ -2638,7 +2645,7 @@ impl LanStreamApp {
                                     .selectable_value(
                                         &mut self.settings.audio_device,
                                         "mic_auto".to_owned(),
-                                        "Micro Máy 1 (Cáp ảo rảnh)",
+                                        "VB-MicMay1 (Cáp ảo rảnh)",
                                     )
                                     .changed()
                                 {
@@ -2861,7 +2868,7 @@ impl LanStreamApp {
                         ui.horizontal(|ui| {
                             draw_led(ui, led_col);
                             ui.label(
-                                RichText::new("Micro Máy 1")
+                                RichText::new("VB-MicMay1")
                                     .color(FG)
                                     .strong()
                                     .size(11.5),
@@ -2941,7 +2948,7 @@ impl LanStreamApp {
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 if is_secondary && !lbl.starts_with(MICRO_PC1_LABEL) {
-                                    if compact_button(ui, "Đổi tên Micro Máy 1", false, true)
+                                    if compact_button(ui, "Đổi tên VB-MicMay1", false, true)
                                         .clicked()
                                     {
                                         if let Some(ref ep) = self.caps.dedicated_mic_cable {
@@ -2951,7 +2958,7 @@ impl LanStreamApp {
                                             ) {
                                                 Ok(_) => {
                                                     self.push_log(
-                                                        "Đã đổi tên micro cáp ảo thứ 2 thành \"Micro Máy 1\"."
+                                                        "Đã đổi tên micro cáp ảo thứ 2 thành \"VB-MicMay1\"."
                                                             .to_owned(),
                                                     );
                                                     self.spawn_refresh_caps();
@@ -2969,7 +2976,7 @@ impl LanStreamApp {
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new(
-                                    "Chưa thấy cáp ảo thứ 2 rảnh (CABLE Input đang có ứng dụng khác dùng). Cài VB-Audio Hi-Fi Cable miễn phí để tách riêng Micro Máy 1.",
+                                    "Chưa thấy cáp ảo thứ 2 rảnh (CABLE Input đang có ứng dụng khác dùng). Cài VB-Audio Hi-Fi Cable miễn phí để tách riêng VB-MicMay1.",
                                 )
                                 .color(AMBER)
                                 .size(10.5),

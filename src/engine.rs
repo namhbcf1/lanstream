@@ -1481,7 +1481,7 @@ impl ReceiverSession {
                         let aud_label = if active_audio == "vcam" {
                             "LANStream Capture Card"
                         } else if active_audio == "mic_auto" {
-                            "Micro Máy 1"
+                            "VB-MicMay1"
                         } else {
                             active_audio.as_str()
                         };
