@@ -251,6 +251,14 @@ extern "system" {
         lpData: *mut u8,
         lpcbData: *mut u32,
     ) -> i32;
+    fn RegSetValueExW(
+        hKey: isize,
+        lpValueName: *const u16,
+        Reserved: u32,
+        dwType: u32,
+        lpData: *const u8,
+        cbData: u32,
+    ) -> i32;
     fn RegCloseKey(hKey: isize) -> i32;
 }
 
@@ -314,6 +322,7 @@ extern "system" {
         ppv: *mut *mut c_void,
     ) -> i32;
     fn PropVariantClear(pvar: *mut PropVariant) -> i32;
+    fn CoTaskMemFree(pv: *mut c_void);
 }
 
 #[link(name = "winhttp")]
@@ -820,36 +829,314 @@ pub fn list_lan_interfaces() -> Vec<LanInterface> {
     out
 }
 
-pub fn list_audio_render_endpoints() -> Vec<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioRenderEndpointInfo {
+    pub id: String,
+    pub name: String,
+    pub is_virtual_cable: bool,
+    pub is_secondary_cable: bool,
+    pub in_use_by_other: bool,
+    pub mic_pair_name: Option<String>,
+}
+
+const MMDEV_CLSID_ENUM: GUID = GUID {
+    data1: 0xbcde0395,
+    data2: 0xe52f,
+    data3: 0x467c,
+    data4: [0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e],
+};
+const MMDEV_IID_ENUM: GUID = GUID {
+    data1: 0xa95664d2,
+    data2: 0x9614,
+    data3: 0x4f35,
+    data4: [0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6],
+};
+const IID_AUDIO_SESSION_MGR2: GUID = GUID {
+    data1: 0x77aa99a0,
+    data2: 0x1bd6,
+    data3: 0x484f,
+    data4: [0x8b, 0xc7, 0x2c, 0x65, 0x4c, 0x9a, 0x9b, 0x6f],
+};
+const IID_AUDIO_SESSION_CTL2: GUID = GUID {
+    data1: 0xbfb7ff88,
+    data2: 0x7239,
+    data3: 0x4fc9,
+    data4: [0x8f, 0xa2, 0x07, 0xc9, 0x50, 0xbe, 0x9c, 0x6d],
+};
+const PKEY_DEVICE_FRIENDLY_NAME: PropertyKey = PropertyKey {
+    fmtid: GUID {
+        data1: 0xa45c254e,
+        data2: 0xdf1c,
+        data3: 0x4efd,
+        data4: [0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0],
+    },
+    pid: 14,
+};
+const PKEY_DEVICE_DESC: PropertyKey = PropertyKey {
+    fmtid: GUID {
+        data1: 0xa45c254e,
+        data2: 0xdf1c,
+        data3: 0x4efd,
+        data4: [0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0],
+    },
+    pid: 2,
+};
+const PKEY_DEVICE_INTERFACE_FRIENDLY_NAME: PropertyKey = PropertyKey {
+    fmtid: GUID {
+        data1: 0xb3f8fa53,
+        data2: 0x0004,
+        data3: 0x438e,
+        data4: [0x90, 0x03, 0x51, 0xa4, 0x6e, 0x13, 0x9b, 0xfc],
+    },
+    pid: 6,
+};
+
+pub fn strip_pnp_adapter_index(inner: &str) -> &str {
+    let trimmed = inner.trim();
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0 {
+        let rest = trimmed[i..].trim_start();
+        if let Some(after_dash) = rest.strip_prefix('-') {
+            return after_dash.trim_start();
+        }
+    }
+    trimmed
+}
+
+fn split_endpoint_adapter(name: &str) -> Option<(&str, &str)> {
+    let trimmed = name.trim();
+    let open = trimmed.rfind('(')?;
+    let close = trimmed.rfind(')')?;
+    if close <= open || close + 1 != trimmed.len() {
+        return None;
+    }
+    let desc = trimmed[..open].trim();
+    let adapter = strip_pnp_adapter_index(&trimmed[open + 1..close]);
+    Some((desc, adapter))
+}
+
+pub fn is_primary_standard_vb_cable(name: &str) -> bool {
+    let Some((desc, adapter)) = split_endpoint_adapter(name) else {
+        return false;
+    };
+    let d = desc.to_ascii_lowercase();
+    let a = adapter.to_ascii_lowercase();
+    a == "vb-audio virtual cable" && (d == "cable input" || d == "cable in 16ch")
+}
+
+pub fn is_secondary_virtual_cable_render(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    if is_primary_standard_vb_cable(name) {
+        return false;
+    }
+    let Some((desc, adapter)) = split_endpoint_adapter(name) else {
+        return false;
+    };
+    let d = desc.to_ascii_lowercase();
+    let a = adapter.to_ascii_lowercase();
+    if a.contains("vb-audio hi-fi cable")
+        || a.contains("vb-audio cable a")
+        || a.contains("vb-audio cable b")
+        || a.contains("vb-audio cable c")
+        || a.contains("vb-audio cable d")
+    {
+        return d.contains("input") || d.contains("in ");
+    }
+    if a.contains("vb-audio voicemeeter") {
+        return d.contains("input");
+    }
+    if a.contains("virtual audio cable") && d.starts_with("line ") {
+        return true;
+    }
+    low.contains("steam streaming speakers")
+}
+
+pub fn virtual_cable_mic_name(render_name: &str) -> Option<String> {
+    let (desc, adapter) = split_endpoint_adapter(render_name)?;
+    let a_low = adapter.to_ascii_lowercase();
+    let d_low = desc.to_ascii_lowercase();
+    if a_low == "vb-audio virtual cable" && (d_low == "cable input" || d_low == "cable in 16ch") {
+        return Some(format!("CABLE Output ({adapter})"));
+    }
+    if a_low.contains("vb-audio hi-fi cable") {
+        return Some(format!("Hi-Fi Cable Output ({adapter})"));
+    }
+    if a_low.contains("vb-audio cable a") {
+        return Some(format!("CABLE-A Output ({adapter})"));
+    }
+    if a_low.contains("vb-audio cable b") {
+        return Some(format!("CABLE-B Output ({adapter})"));
+    }
+    if a_low.contains("vb-audio cable c") {
+        return Some(format!("CABLE-C Output ({adapter})"));
+    }
+    if a_low.contains("vb-audio cable d") {
+        return Some(format!("CABLE-D Output ({adapter})"));
+    }
+    if a_low.contains("vb-audio voicemeeter") {
+        let out_desc = desc.replace("Input", "Output").replace("input", "Output");
+        return Some(format!("{out_desc} ({adapter})"));
+    }
+    if a_low.contains("virtual audio cable") && d_low.starts_with("line ") {
+        return Some(format!("{desc} ({adapter})"));
+    }
+    if render_name.to_ascii_lowercase().contains("steam streaming speakers") {
+        return Some("Steam Streaming Microphone".to_owned());
+    }
+    None
+}
+
+fn secondary_cable_priority(name: &str) -> u8 {
+    let low = name.to_ascii_lowercase();
+    if low.contains("vb-audio cable a") {
+        0
+    } else if low.contains("vb-audio hi-fi cable") {
+        1
+    } else if low.contains("vb-audio cable b") {
+        2
+    } else if low.contains("vb-audio cable c") || low.contains("vb-audio cable d") {
+        3
+    } else if low.contains("voicemeeter aux input") {
+        4
+    } else if low.contains("voicemeeter input") {
+        5
+    } else if low.contains("virtual audio cable") {
+        6
+    } else {
+        7
+    }
+}
+
+pub fn pick_preferred_dedicated_mic_cable(
+    endpoints: &[AudioRenderEndpointInfo],
+) -> Option<AudioRenderEndpointInfo> {
+    if let Some(ep) = endpoints
+        .iter()
+        .filter(|e| e.is_secondary_cable && !e.in_use_by_other)
+        .min_by_key(|e| secondary_cable_priority(&e.name))
+    {
+        return Some(ep.clone());
+    }
+    if let Some(ep) = endpoints
+        .iter()
+        .filter(|e| e.is_secondary_cable)
+        .min_by_key(|e| secondary_cable_priority(&e.name))
+    {
+        return Some(ep.clone());
+    }
+    // Never auto-hijack primary CABLE Input while another app (e.g. TRUONGPHATDPI) uses it.
+    endpoints
+        .iter()
+        .find(|e| is_primary_standard_vb_cable(&e.name) && !e.in_use_by_other && e.name.to_ascii_lowercase().starts_with("cable input"))
+        .cloned()
+}
+
+unsafe fn mmdevice_get_id_string(dev: *mut c_void) -> Option<String> {
+    let d_vt = *(dev as *const *const *const c_void);
+    let get_id: extern "system" fn(*mut c_void, *mut *mut u16) -> i32 =
+        std::mem::transmute(*d_vt.add(5));
+    let mut raw: *mut u16 = null_mut();
+    if get_id(dev, &mut raw) >= 0 && !raw.is_null() {
+        let s = from_wide_ptr(raw);
+        CoTaskMemFree(raw as *mut c_void);
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    None
+}
+
+unsafe fn mmdevice_prop_string(store: *mut c_void, key: &PropertyKey) -> Option<String> {
+    let s_vt = *(store as *const *const *const c_void);
+    let get_val: extern "system" fn(*mut c_void, *const PropertyKey, *mut PropVariant) -> i32 =
+        std::mem::transmute(*s_vt.add(5));
+    let mut pv: PropVariant = zeroed();
+    let res = if get_val(store, key, &mut pv) >= 0 && pv.vt == 31 && pv.val1 != 0 {
+        let s = from_wide_ptr(pv.val1 as *const u16);
+        if s.is_empty() { None } else { Some(s) }
+    } else {
+        None
+    };
+    PropVariantClear(&mut pv);
+    res
+}
+
+unsafe fn mmdevice_has_other_active_session(dev: *mut c_void, self_pid: u32) -> bool {
+    let d_vt = *(dev as *const *const *const c_void);
+    let activate: extern "system" fn(
+        *mut c_void,
+        *const GUID,
+        u32,
+        *const c_void,
+        *mut *mut c_void,
+    ) -> i32 = std::mem::transmute(*d_vt.add(3));
+    let mut mgr: *mut c_void = null_mut();
+    if activate(dev, &IID_AUDIO_SESSION_MGR2, 0x17, null(), &mut mgr) < 0 || mgr.is_null() {
+        return false;
+    }
+    let m_vt = *(mgr as *const *const *const c_void);
+    let get_enum: extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+        std::mem::transmute(*m_vt.add(5));
+    let mut sess_enum: *mut c_void = null_mut();
+    let mut busy = false;
+    if get_enum(mgr, &mut sess_enum) >= 0 && !sess_enum.is_null() {
+        let se_vt = *(sess_enum as *const *const *const c_void);
+        let get_cnt: extern "system" fn(*mut c_void, *mut i32) -> i32 =
+            std::mem::transmute(*se_vt.add(3));
+        let get_sess: extern "system" fn(*mut c_void, i32, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*se_vt.add(4));
+        let mut count = 0i32;
+        if get_cnt(sess_enum, &mut count) >= 0 {
+            for idx in 0..count {
+                let mut ctl: *mut c_void = null_mut();
+                if get_sess(sess_enum, idx, &mut ctl) >= 0 && !ctl.is_null() {
+                    let ctl_vt = *(ctl as *const *const *const c_void);
+                    let qi: extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32 =
+                        std::mem::transmute(*ctl_vt.add(0));
+                    let mut ctl2: *mut c_void = null_mut();
+                    if qi(ctl, &IID_AUDIO_SESSION_CTL2, &mut ctl2) >= 0 && !ctl2.is_null() {
+                        let c2_vt = *(ctl2 as *const *const *const c_void);
+                        let get_state: extern "system" fn(*mut c_void, *mut i32) -> i32 =
+                            std::mem::transmute(*c2_vt.add(3));
+                        let get_pid: extern "system" fn(*mut c_void, *mut u32) -> i32 =
+                            std::mem::transmute(*c2_vt.add(14));
+                        let mut st = 0i32;
+                        let mut pid = 0u32;
+                        let _ = get_state(ctl2, &mut st);
+                        let _ = get_pid(ctl2, &mut pid);
+                        if st == 1 && pid != 0 && pid != self_pid {
+                            busy = true;
+                        }
+                        com_release(ctl2);
+                    }
+                    com_release(ctl);
+                    if busy {
+                        break;
+                    }
+                }
+            }
+        }
+        com_release(sess_enum);
+    }
+    com_release(mgr);
+    busy
+}
+
+pub fn list_audio_render_endpoints_detailed() -> Vec<AudioRenderEndpointInfo> {
     let mut endpoints = Vec::new();
+    let self_pid = std::process::id();
     unsafe {
         let co = CoInitializeEx(null(), 0x0); // COINIT_MULTITHREADED
         let need_uninit = co == 0 || co == 1;
 
-        let clsid_enum = GUID {
-            data1: 0xbcde0395,
-            data2: 0xe52f,
-            data3: 0x467c,
-            data4: [0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e],
-        };
-        let iid_enum = GUID {
-            data1: 0xa95664d2,
-            data2: 0x9614,
-            data3: 0x4f35,
-            data4: [0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6],
-        };
-        let pkey_friendly = PropertyKey {
-            fmtid: GUID {
-                data1: 0xa45c254e,
-                data2: 0xdf1c,
-                data3: 0x4efd,
-                data4: [0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0],
-            },
-            pid: 14,
-        };
-
         let mut enumerator: *mut c_void = null_mut();
-        if CoCreateInstance(&clsid_enum, null(), 0x17, &iid_enum, &mut enumerator) >= 0 && !enumerator.is_null() {
+        if CoCreateInstance(&MMDEV_CLSID_ENUM, null(), 0x17, &MMDEV_IID_ENUM, &mut enumerator) >= 0
+            && !enumerator.is_null()
+        {
             let e_vt = *(enumerator as *const *const *const c_void);
             let enum_endpoints: extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> i32 =
                 std::mem::transmute(*e_vt.add(3));
@@ -865,23 +1152,36 @@ pub fn list_audio_render_endpoints() -> Vec<String> {
                     for i in 0..count {
                         let mut dev: *mut c_void = null_mut();
                         if item_fn(collection, i, &mut dev) >= 0 && !dev.is_null() {
+                            let id = mmdevice_get_id_string(dev).unwrap_or_default();
                             let d_vt = *(dev as *const *const *const c_void);
                             let open_props: extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
                                 std::mem::transmute(*d_vt.add(4));
                             let mut store: *mut c_void = null_mut();
-                            if open_props(dev, 0, &mut store) >= 0 && !store.is_null() {
-                                let s_vt = *(store as *const *const *const c_void);
-                                let get_val: extern "system" fn(*mut c_void, *const PropertyKey, *mut PropVariant) -> i32 =
-                                    std::mem::transmute(*s_vt.add(5));
-                                let mut pv: PropVariant = zeroed();
-                                if get_val(store, &pkey_friendly, &mut pv) >= 0 && pv.vt == 31 && pv.val1 != 0 {
-                                    let name = from_wide_ptr(pv.val1 as *const u16);
-                                    if !name.is_empty() && !endpoints.contains(&name) {
-                                        endpoints.push(name);
-                                    }
-                                }
-                                PropVariantClear(&mut pv);
+                            let name = if open_props(dev, 0, &mut store) >= 0 && !store.is_null() {
+                                let n = mmdevice_prop_string(store, &PKEY_DEVICE_FRIENDLY_NAME);
                                 com_release(store);
+                                n.unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            let is_secondary_cable = is_secondary_virtual_cable_render(&name);
+                            let is_virtual_cable =
+                                is_secondary_cable || is_primary_standard_vb_cable(&name);
+                            let in_use_by_other = if is_virtual_cable {
+                                mmdevice_has_other_active_session(dev, self_pid)
+                            } else {
+                                false
+                            };
+                            let mic_pair_name = virtual_cable_mic_name(&name);
+                            if !name.is_empty() && !endpoints.iter().any(|e: &AudioRenderEndpointInfo| e.name == name) {
+                                endpoints.push(AudioRenderEndpointInfo {
+                                    id,
+                                    name,
+                                    is_virtual_cable,
+                                    is_secondary_cable,
+                                    in_use_by_other,
+                                    mic_pair_name,
+                                });
                             }
                             com_release(dev);
                         }
@@ -897,6 +1197,218 @@ pub fn list_audio_render_endpoints() -> Vec<String> {
         }
     }
     endpoints
+}
+
+pub fn list_audio_render_endpoints() -> Vec<String> {
+    list_audio_render_endpoints_detailed()
+        .into_iter()
+        .map(|e| e.name)
+        .collect()
+}
+
+pub fn list_audio_capture_endpoints_detailed() -> Vec<(String, String, String)> {
+    // Returns (id, device_desc, interface_friendly_name)
+    let mut out = Vec::new();
+    unsafe {
+        let co = CoInitializeEx(null(), 0x0);
+        let need_uninit = co == 0 || co == 1;
+        let mut enumerator: *mut c_void = null_mut();
+        if CoCreateInstance(&MMDEV_CLSID_ENUM, null(), 0x17, &MMDEV_IID_ENUM, &mut enumerator) >= 0
+            && !enumerator.is_null()
+        {
+            let e_vt = *(enumerator as *const *const *const c_void);
+            let enum_endpoints: extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> i32 =
+                std::mem::transmute(*e_vt.add(3));
+            let mut collection: *mut c_void = null_mut();
+            if enum_endpoints(enumerator, 1, 1, &mut collection) >= 0 && !collection.is_null() {
+                let c_vt = *(collection as *const *const *const c_void);
+                let get_count: extern "system" fn(*mut c_void, *mut u32) -> i32 =
+                    std::mem::transmute(*c_vt.add(3));
+                let item_fn: extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+                    std::mem::transmute(*c_vt.add(4));
+                let mut count = 0u32;
+                if get_count(collection, &mut count) >= 0 {
+                    for i in 0..count {
+                        let mut dev: *mut c_void = null_mut();
+                        if item_fn(collection, i, &mut dev) >= 0 && !dev.is_null() {
+                            let id = mmdevice_get_id_string(dev).unwrap_or_default();
+                            let d_vt = *(dev as *const *const *const c_void);
+                            let open_props: extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+                                std::mem::transmute(*d_vt.add(4));
+                            let mut store: *mut c_void = null_mut();
+                            let (desc, iface) = if open_props(dev, 0, &mut store) >= 0 && !store.is_null() {
+                                let d = mmdevice_prop_string(store, &PKEY_DEVICE_DESC).unwrap_or_default();
+                                let iface_name = mmdevice_prop_string(store, &PKEY_DEVICE_INTERFACE_FRIENDLY_NAME)
+                                    .unwrap_or_default();
+                                com_release(store);
+                                (d, iface_name)
+                            } else {
+                                (String::new(), String::new())
+                            };
+                            if !id.is_empty() {
+                                out.push((id, desc, iface));
+                            }
+                            com_release(dev);
+                        }
+                    }
+                }
+                com_release(collection);
+            }
+            com_release(enumerator);
+        }
+        if need_uninit {
+            CoUninitialize();
+        }
+    }
+    out
+}
+
+pub fn extract_mmdevice_guid(endpoint_id: &str) -> Option<String> {
+    let idx = endpoint_id.rfind(".{")?;
+    let tail = &endpoint_id[idx + 1..];
+    if tail.len() == 38 && tail.starts_with('{') && tail.ends_with('}') {
+        Some(tail.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+pub fn capture_matches_render_adapter(render_name: &str, capture_iface: &str) -> bool {
+    let Some((_, r_adapter)) = split_endpoint_adapter(render_name) else {
+        return false;
+    };
+    let r_low = strip_pnp_adapter_index(r_adapter).to_ascii_lowercase();
+    let c_low = strip_pnp_adapter_index(capture_iface).to_ascii_lowercase();
+    !r_low.is_empty() && r_low == c_low
+}
+
+/// Renames a Windows Core Audio Capture endpoint label (`PKEY_Device_DeviceDesc`)
+/// using standard Administrator `KEY_SET_VALUE` rights on its MMDevices `Properties` key.
+/// Never modifies ACLs or ownership.
+pub fn rename_audio_capture_endpoint_by_id(
+    capture_id: &str,
+    new_label: &str,
+) -> Result<bool, String> {
+    let trimmed = new_label.trim();
+    if trimmed.is_empty() {
+        return Err("Tên micro không được để trống.".to_owned());
+    }
+    let guid = extract_mmdevice_guid(capture_id)
+        .ok_or_else(|| format!("Không phân tích được GUID của thiết bị: {capture_id}"))?;
+    const HKEY_LOCAL_MACHINE: isize = -2147483646;
+    const KEY_QUERY_VALUE: u32 = 0x0001;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+
+    let subkey = format!(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture\{guid}\Properties"
+    );
+    let subkey_w = to_wide(&subkey);
+    let val_name_w = to_wide("{a45c254e-df1c-4efd-8020-67d146a850e0},2");
+    let data_w = to_wide(trimmed);
+
+    unsafe {
+        let mut h_key: isize = 0;
+        let open_rc = RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey_w.as_ptr(),
+            0,
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            &mut h_key,
+        );
+        if open_rc != 0 {
+            return Err(format!(
+                "Không mở được khóa thuộc tính âm thanh (rc={open_rc}). Chạy app bằng quyền Quản trị."
+            ));
+        }
+
+        let mut existing_buf = [0u8; 512];
+        let mut existing_len = existing_buf.len() as u32;
+        let mut existing_type = 0u32;
+        let already_matches = if RegQueryValueExW(
+            h_key,
+            val_name_w.as_ptr(),
+            null_mut(),
+            &mut existing_type,
+            existing_buf.as_mut_ptr(),
+            &mut existing_len,
+        ) == 0
+            && existing_type == REG_SZ
+            && existing_len >= 2
+        {
+            let u16_cnt = (existing_len as usize) / 2;
+            let mut ws = Vec::with_capacity(u16_cnt);
+            for c in existing_buf[..u16_cnt * 2].chunks_exact(2) {
+                ws.push(u16::from_le_bytes([c[0], c[1]]));
+            }
+            let cur = String::from_utf16_lossy(
+                ws.split(|&x| x == 0).next().unwrap_or(&[]),
+            );
+            cur == trimmed
+        } else {
+            false
+        };
+
+        if already_matches {
+            RegCloseKey(h_key);
+            return Ok(false);
+        }
+
+        let byte_len = (data_w.len() * 2) as u32;
+        let set_rc = RegSetValueExW(
+            h_key,
+            val_name_w.as_ptr(),
+            0,
+            REG_SZ,
+            data_w.as_ptr() as *const u8,
+            byte_len,
+        );
+        RegCloseKey(h_key);
+        if set_rc != 0 {
+            return Err(format!("Không ghi được tên micro mới (rc={set_rc})."));
+        }
+        Ok(true)
+    }
+}
+
+/// Finds the capture endpoint paired with a virtual-cable render endpoint and renames it.
+/// Never touches primary `VB-Audio Virtual Cable` (`TRUONGPHATDPI`).
+pub fn rename_paired_secondary_mic_for_render(
+    render_name: &str,
+    new_label: &str,
+) -> Result<bool, String> {
+    if !is_secondary_virtual_cable_render(render_name) {
+        return Err("Chỉ tự đổi tên cho cáp ảo thứ 2 riêng biệt (không chạm cáp chính).".to_owned());
+    }
+    let captures = list_audio_capture_endpoints_detailed();
+    let Some((cap_id, _desc, _iface)) = captures
+        .into_iter()
+        .find(|(_, _, iface)| capture_matches_render_adapter(render_name, iface))
+    else {
+        return Err(format!(
+            "Không tìm thấy đầu micro tương ứng với \"{render_name}\"."
+        ));
+    };
+    rename_audio_capture_endpoint_by_id(&cap_id, new_label)
+}
+
+pub fn open_external_https_url(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://") {
+        return Err("Chỉ cho phép mở đường dẫn HTTPS an toàn.".to_owned());
+    }
+    let verb = to_wide("open");
+    let target = to_wide(url);
+    unsafe {
+        let mut sei: ShellExecuteInfoW = zeroed();
+        sei.cbSize = size_of::<ShellExecuteInfoW>() as u32;
+        sei.lpVerb = verb.as_ptr();
+        sei.lpFile = target.as_ptr();
+        sei.nShow = 1; // SW_SHOWNORMAL
+        if ShellExecuteExW(&mut sei) == 0 {
+            return Err(format!("Không mở được trình duyệt cho {url}"));
+        }
+    }
+    Ok(())
 }
 
 pub fn pick_preferred_vb_cable(endpoints: &[String]) -> Option<String> {
@@ -2249,6 +2761,73 @@ mod tests {
         ));
         assert!(!prefs_indicate_exit_node_blocking_lan(
             br#"{"ExitNodeID":"","ExitNodeAllowLANAccess":false}"#
+        ));
+    }
+
+    #[test]
+    fn virtual_cable_priority_protects_busy_primary_and_matches_capture_pair() {
+        let primary_busy = AudioRenderEndpointInfo {
+            id: "{0.0.0.00000000}.{f7eeb8f1-cd2e-4fb0-ab43-e05376d8b583}".to_owned(),
+            name: "CABLE Input (VB-Audio Virtual Cable)".to_owned(),
+            is_virtual_cable: true,
+            is_secondary_cable: false,
+            in_use_by_other: true,
+            mic_pair_name: Some("CABLE Output (VB-Audio Virtual Cable)".to_owned()),
+        };
+        let primary_free = AudioRenderEndpointInfo {
+            in_use_by_other: false,
+            ..primary_busy.clone()
+        };
+        let hifi_free = AudioRenderEndpointInfo {
+            id: "{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}".to_owned(),
+            name: "Hi-Fi Cable Input (VB-Audio Hi-Fi Cable)".to_owned(),
+            is_virtual_cable: true,
+            is_secondary_cable: true,
+            in_use_by_other: false,
+            mic_pair_name: Some("Hi-Fi Cable Output (VB-Audio Hi-Fi Cable)".to_owned()),
+        };
+        let cable_a_free = AudioRenderEndpointInfo {
+            id: "{0.0.0.00000000}.{aaaaaaaa-2222-3333-4444-555555555555}".to_owned(),
+            name: "CABLE-A Input (2- VB-Audio Cable A)".to_owned(),
+            is_virtual_cable: true,
+            is_secondary_cable: true,
+            in_use_by_other: false,
+            mic_pair_name: Some("CABLE-A Output (2- VB-Audio Cable A)".to_owned()),
+        };
+
+        assert!(is_primary_standard_vb_cable(&primary_busy.name));
+        assert!(!is_secondary_virtual_cable_render(&primary_busy.name));
+        assert!(is_secondary_virtual_cable_render(&hifi_free.name));
+        assert!(is_secondary_virtual_cable_render(&cable_a_free.name));
+
+        // When only primary CABLE Input exists and TRUONGPHATDPI holds it, return None.
+        assert!(pick_preferred_dedicated_mic_cable(&[primary_busy.clone()]).is_none());
+        // Secondary cables win over even a free primary cable; CABLE-A wins over Hi-Fi.
+        assert_eq!(
+            pick_preferred_dedicated_mic_cable(&[primary_free.clone(), hifi_free.clone()])
+                .map(|e| e.name),
+            Some(hifi_free.name.clone())
+        );
+        assert_eq!(
+            pick_preferred_dedicated_mic_cable(&[primary_busy, hifi_free, cable_a_free.clone()])
+                .map(|e| e.name),
+            Some(cable_a_free.name.clone())
+        );
+        assert_eq!(
+            pick_preferred_dedicated_mic_cable(&[primary_free]).map(|e| e.name),
+            Some("CABLE Input (VB-Audio Virtual Cable)".to_owned())
+        );
+        assert_eq!(
+            extract_mmdevice_guid(r"SWD\MMDEVAPI\{0.0.1.00000000}.{BCAF92EB-7D48-4489-969B-5229D69B9777}"),
+            Some("{bcaf92eb-7d48-4489-969b-5229d69b9777}".to_owned())
+        );
+        assert!(capture_matches_render_adapter(
+            "CABLE-A Input (2- VB-Audio Cable A)",
+            "VB-Audio Cable A"
+        ));
+        assert!(!capture_matches_render_adapter(
+            "Hi-Fi Cable Input (VB-Audio Hi-Fi Cable)",
+            "VB-Audio Virtual Cable"
         ));
     }
 }

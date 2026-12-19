@@ -4,6 +4,7 @@ mod aac_mft;
 mod discovery;
 mod engine;
 mod fmp4;
+mod mic_bridge;
 mod recorder;
 mod telemetry;
 mod theme;
@@ -39,8 +40,10 @@ use theme::{
 use win_native::{
     check_firewall_ready, check_vcam_registered, detect_gpus_and_displays,
     ensure_tailscale_lan_access, get_windows_build_number, install_firewall_rules,
-    is_process_elevated, list_audio_render_endpoints, list_lan_interfaces, pick_folder_dialog,
-    pick_preferred_vb_cable, query_disk_space, register_vcam_dll, GpuDisplayReport,
+    is_process_elevated, list_audio_capture_endpoints_detailed,
+    list_audio_render_endpoints_detailed, list_lan_interfaces, open_external_https_url,
+    pick_folder_dialog, pick_preferred_dedicated_mic_cable, query_disk_space, register_vcam_dll,
+    rename_paired_secondary_mic_for_render, AudioRenderEndpointInfo, GpuDisplayReport,
     LanInterface, SingleInstanceGuard,
 };
 
@@ -68,8 +71,15 @@ fn default_video_codec() -> String {
     "H.264".to_owned()
 }
 
+const HIFI_CABLE_DOWNLOAD_URL: &str = "https://vb-audio.com/Cable/index.htm#DownloadASIOBridge";
+const MICRO_PC1_LABEL: &str = "Micro Máy 1";
+
 fn default_audio_device() -> String {
-    "vcam".to_owned()
+    "mic_auto".to_owned()
+}
+
+fn default_mic_gain_pct() -> u32 {
+    100
 }
 
 fn default_true() -> bool {
@@ -121,6 +131,12 @@ struct AppSettings {
     gpu_hardware_decode: bool,
     #[serde(default = "default_audio_device")]
     audio_device: String,
+    #[serde(default = "default_mic_gain_pct")]
+    mic_gain_pct: u32,
+    #[serde(default)]
+    mic_muted: bool,
+    #[serde(default)]
+    migrated_mic_mode: bool,
     #[serde(default)]
     manual_ip: String,
     #[serde(default)]
@@ -168,7 +184,9 @@ struct SystemSnapshot {
     hw: GpuDisplayReport,
     nics: Vec<LanInterface>,
     audio_endpoints: Vec<String>,
-    vb_cable: Option<String>,
+    audio_details: Vec<AudioRenderEndpointInfo>,
+    dedicated_mic_cable: Option<AudioRenderEndpointInfo>,
+    dedicated_mic_pair_label: Option<String>,
 }
 
 impl SystemSnapshot {
@@ -179,8 +197,24 @@ impl SystemSnapshot {
         let vcam_ready = check_vcam_registered();
         let hw = detect_gpus_and_displays();
         let nics = list_lan_interfaces();
-        let audio_endpoints = list_audio_render_endpoints();
-        let vb_cable = pick_preferred_vb_cable(&audio_endpoints);
+        let audio_details = list_audio_render_endpoints_detailed();
+        let audio_endpoints: Vec<String> = audio_details.iter().map(|e| e.name.clone()).collect();
+        let dedicated_mic_cable = pick_preferred_dedicated_mic_cable(&audio_details);
+        let dedicated_mic_pair_label = dedicated_mic_cable.as_ref().and_then(|render| {
+            let caps = list_audio_capture_endpoints_detailed();
+            caps.into_iter()
+                .find(|(_, _, iface)| {
+                    win_native::capture_matches_render_adapter(&render.name, iface)
+                })
+                .map(|(_, desc, iface)| {
+                    if iface.is_empty() {
+                        desc
+                    } else {
+                        format!("{desc} ({iface})")
+                    }
+                })
+                .or_else(|| render.mic_pair_name.clone())
+        });
         Self {
             win_build,
             elevated,
@@ -189,7 +223,9 @@ impl SystemSnapshot {
             hw,
             nics,
             audio_endpoints,
-            vb_cable,
+            audio_details,
+            dedicated_mic_cable,
+            dedicated_mic_pair_label,
         }
     }
 }
@@ -308,6 +344,16 @@ fn normalize_loaded_settings(cfg: &mut AppSettings) -> bool {
         cfg.migrated_60mbps_default = true;
         changed = true;
     }
+    if !cfg.migrated_mic_mode {
+        if cfg.audio_device == "vcam" || cfg.audio_device.is_empty() {
+            cfg.audio_device = default_audio_device();
+        }
+        cfg.mic_gain_pct = 100;
+        cfg.mic_muted = false;
+        cfg.migrated_mic_mode = true;
+        changed = true;
+    }
+    cfg.mic_gain_pct = cfg.mic_gain_pct.clamp(0, 300);
     if cfg.resolution != "1600x900" && cfg.resolution != "1920x1080" {
         cfg.resolution = default_resolution();
         changed = true;
@@ -342,6 +388,9 @@ fn load_or_default_settings(caps: &SystemSnapshot, mode_override: Option<TabMode
         video_codec: default_video_codec(),
         gpu_hardware_decode: false,
         audio_device: default_audio_device(),
+        mic_gain_pct: default_mic_gain_pct(),
+        mic_muted: false,
+        migrated_mic_mode: true,
         manual_ip: String::new(),
         last_sender_ip: String::new(),
         auto_start_sender: false,
@@ -386,13 +435,11 @@ fn load_or_default_settings(caps: &SystemSnapshot, mode_override: Option<TabMode
                 }
             }
             if cfg.audio_device != "vcam"
+                && cfg.audio_device != "mic_auto"
                 && cfg.audio_device != "default"
                 && (cfg.audio_device.is_empty() || !caps.audio_endpoints.contains(&cfg.audio_device))
             {
-                cfg.audio_device = caps
-                    .vb_cable
-                    .clone()
-                    .unwrap_or_else(default_audio_device);
+                cfg.audio_device = default_audio_device();
             }
             if caps.hw.displays.len() <= 1
                 || (!cfg.output_name.is_empty()
@@ -476,6 +523,7 @@ struct LanStreamApp {
     nas_server: Option<recorder::NasVaultServer>,
     shm_reader: Option<lanstream_shm::ShmVideoReader>,
     vcam_telemetry: lanstream_shm::VideoTelemetry,
+    mic_bridge: Option<mic_bridge::MicBridgeHandle>,
     logs: Vec<String>,
     banner_error: Option<String>,
     update_state: UpdateUiState,
@@ -555,6 +603,7 @@ impl LanStreamApp {
             nas_server: None,
             shm_reader: lanstream_shm::ShmVideoReader::open_default().ok(),
             vcam_telemetry: lanstream_shm::VideoTelemetry::default(),
+            mic_bridge: None,
             logs: Vec::new(),
             banner_error: None,
             update_state: UpdateUiState::Idle,
@@ -609,6 +658,24 @@ impl LanStreamApp {
             }
             if !app.caps.vcam_ready && app.caps.elevated {
                 app.spawn_register_vcam(true);
+            }
+            app.sync_mic_bridge();
+            if app.caps.elevated {
+                if let Some(ref sec) = app.caps.dedicated_mic_cable {
+                    if sec.is_secondary_cable {
+                        match rename_paired_secondary_mic_for_render(&sec.name, MICRO_PC1_LABEL) {
+                            Ok(true) => {
+                                app.push_log(format!(
+                                    "Đã tự đặt tên đầu thu \"{}\" thành \"{MICRO_PC1_LABEL}\".",
+                                    sec.name
+                                ));
+                                app.caps = SystemSnapshot::collect();
+                            }
+                            Ok(false) => {}
+                            Err(e) => app.push_log(format!("Bỏ qua tự đổi tên micro: {e}")),
+                        }
+                    }
+                }
             }
             {
                 let tx_ts = app.tx.clone();
@@ -831,6 +898,53 @@ impl LanStreamApp {
             .find(|h| format!("{}:{}", h.ip, h.stream_port) == self.selected_host_key)
             .cloned()
             .or_else(|| self.discovered_hosts.first().cloned())
+    }
+
+    fn resolved_mic_bridge_target(&self) -> Option<(String, String, bool)> {
+        // Returns (render_endpoint_id, display_mic_label, is_secondary_cable)
+        match self.settings.audio_device.as_str() {
+            "vcam" | "default" | "" => None,
+            "mic_auto" => {
+                let ep = self.caps.dedicated_mic_cable.as_ref()?;
+                let lbl = self
+                    .caps
+                    .dedicated_mic_pair_label
+                    .clone()
+                    .or_else(|| ep.mic_pair_name.clone())
+                    .unwrap_or_else(|| ep.name.clone());
+                Some((ep.id.clone(), lbl, ep.is_secondary_cable))
+            }
+            explicit => {
+                let ep = self
+                    .caps
+                    .audio_details
+                    .iter()
+                    .find(|e| e.name == explicit)?;
+                let lbl = ep
+                    .mic_pair_name
+                    .clone()
+                    .unwrap_or_else(|| ep.name.clone());
+                Some((ep.id.clone(), lbl, ep.is_secondary_cable))
+            }
+        }
+    }
+
+    fn sync_mic_bridge(&mut self) {
+        if self.smoke_mode || self.screenshot.is_some() {
+            return;
+        }
+        let target_id = self.resolved_mic_bridge_target().map(|(id, _, _)| id);
+        if let Some(ref br) = self.mic_bridge {
+            br.set_target_id(target_id);
+            br.set_gain_pct(self.settings.mic_gain_pct);
+            br.set_muted(self.settings.mic_muted);
+        } else if target_id.is_some() {
+            self.mic_bridge = Some(mic_bridge::MicBridgeHandle::spawn(
+                target_id,
+                self.settings.mic_gain_pct,
+                self.settings.mic_muted,
+            ));
+        }
     }
 
     fn spawn_refresh_caps(&mut self) {
@@ -1466,6 +1580,7 @@ impl LanStreamApp {
                 }
                 UiEvent::CapabilitiesRefreshed(caps) => {
                     self.caps = caps;
+                    self.sync_mic_bridge();
                     self.push_log(
                         "Đã cập nhật lại GPU, màn hình, mạng LAN và thiết bị âm thanh."
                             .to_owned(),
@@ -2486,17 +2601,30 @@ impl LanStreamApp {
                             });
 
                         c[1].label(RichText::new("Đầu ra Âm thanh").color(FG_DIM).size(11.5));
-                        let aud_lbl = if self.settings.audio_device == "vcam" {
+                        let aud_lbl = if self.settings.audio_device == "mic_auto" {
+                            "Micro Máy 1 (Cáp ảo rảnh)".to_owned()
+                        } else if self.settings.audio_device == "vcam" {
                             "Capture Card Ảo (Tắt loa Máy 2)".to_owned()
                         } else if self.settings.audio_device == "default" {
                             "Loa mặc định Windows".to_owned()
                         } else {
                             self.settings.audio_device.clone()
                         };
+                        let mut audio_changed = false;
                         ComboBox::from_id_salt("rec_audio")
                             .width(c[1].available_width())
                             .selected_text(truncate_text(&aud_lbl, 26))
                             .show_ui(&mut c[1], |ui| {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.settings.audio_device,
+                                        "mic_auto".to_owned(),
+                                        "Micro Máy 1 (Cáp ảo rảnh)",
+                                    )
+                                    .changed()
+                                {
+                                    audio_changed = true;
+                                }
                                 if ui
                                     .selectable_value(
                                         &mut self.settings.audio_device,
@@ -2505,18 +2633,27 @@ impl LanStreamApp {
                                     )
                                     .changed()
                                 {
-                                    save_settings(&self.settings);
+                                    audio_changed = true;
                                 }
-                                for ep in &self.caps.audio_endpoints {
+                                for ep in &self.caps.audio_details {
+                                    let tag = if ep.is_secondary_cable && !ep.in_use_by_other {
+                                        format!("{} [Cáp ảo rảnh]", ep.name)
+                                    } else if ep.is_virtual_cable && ep.in_use_by_other {
+                                        format!("{} [Đang bận]", ep.name)
+                                    } else if ep.is_virtual_cable {
+                                        format!("{} [Cáp ảo]", ep.name)
+                                    } else {
+                                        ep.name.clone()
+                                    };
                                     if ui
                                         .selectable_value(
                                             &mut self.settings.audio_device,
-                                            ep.clone(),
-                                            ep,
+                                            ep.name.clone(),
+                                            tag,
                                         )
                                         .changed()
                                     {
-                                        save_settings(&self.settings);
+                                        audio_changed = true;
                                     }
                                 }
                                 if ui
@@ -2527,9 +2664,13 @@ impl LanStreamApp {
                                     )
                                     .changed()
                                 {
-                                    save_settings(&self.settings);
+                                    audio_changed = true;
                                 }
                             });
+                        if audio_changed {
+                            save_settings(&self.settings);
+                            self.sync_mic_bridge();
+                        }
                     });
 
                     ui.add_space(6.0);
@@ -2647,17 +2788,179 @@ impl LanStreamApp {
                     ("Chờ tín hiệu (1600x900 @ 60 NV12)".to_owned(), FG_MUTE)
                 };
 
+                let mic_target = self.resolved_mic_bridge_target();
+                let (aud_row_txt, aud_row_led) = match self.settings.audio_device.as_str() {
+                    "vcam" => ("LANStream Capture Card (Tự khớp)".to_owned(), None),
+                    "default" => ("Loa mặc định Windows".to_owned(), None),
+                    _ => match &mic_target {
+                        Some((_, lbl, _)) => (truncate_text(lbl, 34), Some(OK)),
+                        None => ("Chưa có cáp ảo thứ 2 rảnh".to_owned(), Some(AMBER)),
+                    },
+                };
+
                 let rows = vec![
                     ("Driver Capture Card", drv_txt, Some(drv_led)),
                     ("Thiết bị Hình", "LANStream Capture Card".to_owned(), None),
-                    (
-                        "Thiết bị Tiếng",
-                        "LANStream Capture Card (Tự khớp)".to_owned(),
-                        None,
-                    ),
+                    ("Thiết bị Tiếng", aud_row_txt, aud_row_led),
                     ("Tín hiệu Capture", sig_txt, Some(sig_led)),
                 ];
                 draw_kv_table(ui, "Mục", "Giá trị", &rows, None);
+
+                if self.settings.audio_device != "vcam" && self.settings.audio_device != "default" {
+                    ui.add_space(6.0);
+                    well_frame().show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        let peak_pm = self
+                            .mic_bridge
+                            .as_ref()
+                            .map(|b| b.peak_permille())
+                            .unwrap_or(0);
+                        let active_out = self
+                            .mic_bridge
+                            .as_ref()
+                            .is_some_and(|b| b.is_output_active());
+                        let peak_db = mic_bridge::peak_permille_to_db(peak_pm);
+                        let led_col = if self.settings.mic_muted {
+                            AMBER
+                        } else if active_out {
+                            OK
+                        } else if mic_target.is_some() {
+                            FG_MUTE
+                        } else {
+                            AMBER
+                        };
+                        ui.horizontal(|ui| {
+                            draw_led(ui, led_col);
+                            ui.label(
+                                RichText::new("Micro Máy 1")
+                                    .color(FG)
+                                    .strong()
+                                    .size(11.5),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let mute_lbl = if self.settings.mic_muted {
+                                    "Mở tiếng"
+                                } else {
+                                    "Tắt tiếng"
+                                };
+                                if compact_button(ui, mute_lbl, self.settings.mic_muted, true)
+                                    .clicked()
+                                {
+                                    self.settings.mic_muted = !self.settings.mic_muted;
+                                    save_settings(&self.settings);
+                                    self.sync_mic_bridge();
+                                }
+                                let db_txt = if peak_pm == 0 || self.settings.mic_muted {
+                                    "-- dB".to_owned()
+                                } else {
+                                    format!("{peak_db:.0} dB")
+                                };
+                                ui.label(
+                                    RichText::new(db_txt)
+                                        .color(FG_DIM)
+                                        .monospace()
+                                        .size(10.5),
+                                );
+                            });
+                        });
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Âm lượng").color(FG_DIM).size(11.0));
+                            let mut gain_val = self.settings.mic_gain_pct;
+                            let slider = egui::Slider::new(&mut gain_val, 0..=300)
+                                .suffix("%")
+                                .show_value(true);
+                            if ui.add_sized([ui.available_width().min(190.0), 18.0], slider).changed()
+                            {
+                                self.settings.mic_gain_pct = gain_val;
+                                save_settings(&self.settings);
+                                self.sync_mic_bridge();
+                            }
+                        });
+
+                        ui.add_space(3.0);
+                        let (bar_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 6.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect_filled(bar_rect, Rounding::same(1.0), DECK);
+                        ui.painter().rect_stroke(
+                            bar_rect,
+                            Rounding::same(1.0),
+                            Stroke::new(1.0_f32, HAIR),
+                        );
+                        if peak_pm > 0 && !self.settings.mic_muted {
+                            let frac = ((peak_pm as f32) / 1000.0).clamp(0.0, 1.0);
+                            let fill_w = (bar_rect.width() - 2.0).max(0.0) * frac;
+                            let fill_col = if peak_pm > 920 {
+                                RED
+                            } else if peak_pm > 750 {
+                                AMBER
+                            } else {
+                                ACCENT
+                            };
+                            let fill_rect = egui::Rect::from_min_size(
+                                bar_rect.min + Vec2::new(1.0, 1.0),
+                                Vec2::new(fill_w, (bar_rect.height() - 2.0).max(0.0)),
+                            );
+                            ui.painter()
+                                .rect_filled(fill_rect, Rounding::same(0.0), fill_col);
+                        }
+
+                        if let Some((_, ref lbl, is_secondary)) = mic_target {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if is_secondary && !lbl.starts_with(MICRO_PC1_LABEL) {
+                                    if compact_button(ui, "Đổi tên Micro Máy 1", false, true)
+                                        .clicked()
+                                    {
+                                        if let Some(ref ep) = self.caps.dedicated_mic_cable {
+                                            match rename_paired_secondary_mic_for_render(
+                                                &ep.name,
+                                                MICRO_PC1_LABEL,
+                                            ) {
+                                                Ok(_) => {
+                                                    self.push_log(
+                                                        "Đã đổi tên micro cáp ảo thứ 2 thành \"Micro Máy 1\"."
+                                                            .to_owned(),
+                                                    );
+                                                    self.spawn_refresh_caps();
+                                                }
+                                                Err(e) => self.banner_error = Some(e),
+                                            }
+                                        }
+                                    }
+                                }
+                                if compact_button(ui, "Quét lại", false, true).clicked() {
+                                    self.spawn_refresh_caps();
+                                }
+                            });
+                        } else {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "Chưa thấy cáp ảo thứ 2 rảnh (CABLE Input đang có ứng dụng khác dùng). Cài VB-Audio Hi-Fi Cable miễn phí để tách riêng Micro Máy 1.",
+                                )
+                                .color(AMBER)
+                                .size(10.5),
+                            );
+                            ui.add_space(3.0);
+                            ui.horizontal(|ui| {
+                                if compact_button(ui, "Tải Hi-Fi Cable", false, true).clicked() {
+                                    if let Err(e) =
+                                        open_external_https_url(HIFI_CABLE_DOWNLOAD_URL)
+                                    {
+                                        self.banner_error = Some(e);
+                                    }
+                                }
+                                if compact_button(ui, "Quét lại", false, true).clicked() {
+                                    self.spawn_refresh_caps();
+                                }
+                            });
+                        }
+                    });
+                }
 
                 if let Some(ref issue) = self.host_issue {
                     ui.add_space(6.0);
@@ -3493,14 +3796,24 @@ mod tests {
         assert_eq!(cfg_1080.fps, 60);
         assert_eq!(cfg_1080.bitrate_mbps, 60);
 
-        let opted_custom = r#"{"mode":"receiver","resolution":"1920x1080","fps":30,"bitrate_mbps":45,"migrated_900p60_default":true,"migrated_70mbps_default":true,"migrated_60mbps_default":true}"#;
+        let opted_custom = r#"{"mode":"receiver","resolution":"1920x1080","fps":30,"bitrate_mbps":45,"audio_device":"vcam","mic_gain_pct":180,"migrated_900p60_default":true,"migrated_70mbps_default":true,"migrated_60mbps_default":true,"migrated_mic_mode":true}"#;
         let mut cfg_keep: AppSettings = serde_json::from_str(opted_custom).unwrap();
         assert!(normalize_loaded_settings(&mut cfg_keep));
         assert_eq!(cfg_keep.resolution, "1920x1080");
         assert_eq!(cfg_keep.fps, 60);
         assert_eq!(cfg_keep.bitrate_mbps, 45);
+        assert_eq!(cfg_keep.audio_device, "vcam");
+        assert_eq!(cfg_keep.mic_gain_pct, 180);
 
-        let already_ok = r#"{"mode":"receiver","resolution":"1600x900","fps":60,"bitrate_mbps":60,"migrated_900p60_default":true,"migrated_70mbps_default":true,"migrated_60mbps_default":true}"#;
+        let unmigrated_mic = r#"{"mode":"receiver","resolution":"1600x900","fps":60,"bitrate_mbps":60,"audio_device":"vcam","migrated_900p60_default":true,"migrated_70mbps_default":true,"migrated_60mbps_default":true}"#;
+        let mut cfg_mic: AppSettings = serde_json::from_str(unmigrated_mic).unwrap();
+        assert!(!cfg_mic.migrated_mic_mode);
+        assert!(normalize_loaded_settings(&mut cfg_mic));
+        assert_eq!(cfg_mic.audio_device, "mic_auto");
+        assert_eq!(cfg_mic.mic_gain_pct, 100);
+        assert!(cfg_mic.migrated_mic_mode);
+
+        let already_ok = r#"{"mode":"receiver","resolution":"1600x900","fps":60,"bitrate_mbps":60,"audio_device":"mic_auto","mic_gain_pct":100,"migrated_900p60_default":true,"migrated_70mbps_default":true,"migrated_60mbps_default":true,"migrated_mic_mode":true}"#;
         let mut cfg_clean: AppSettings = serde_json::from_str(already_ok).unwrap();
         assert!(!normalize_loaded_settings(&mut cfg_clean));
     }

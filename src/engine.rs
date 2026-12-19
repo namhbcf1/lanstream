@@ -1426,14 +1426,13 @@ impl ReceiverSession {
                     cmd.env_remove("QT_QUICK_BACKEND");
                 }
                 cmd.env_remove("SDL_RENDER_DRIVER");
-                if active_audio == "vcam" {
-                    cmd.env("LANSTREAM_MUTE_LOCAL_SPEAKERS", "1");
+                if active_audio == "Loa mặc định Windows" || active_audio == "default" {
+                    cmd.env("LANSTREAM_MUTE_LOCAL_SPEAKERS", "0");
                     cmd.env_remove("SDL_AUDIO_DEVICE_NAME");
-                } else if active_audio != "Loa mặc định Windows" {
-                    cmd.env("LANSTREAM_MUTE_LOCAL_SPEAKERS", "0");
-                    cmd.env("SDL_AUDIO_DEVICE_NAME", &active_audio);
                 } else {
-                    cmd.env("LANSTREAM_MUTE_LOCAL_SPEAKERS", "0");
+                    // Virtual capture card and dedicated WASAPI mic bridge modes both tap
+                    // Shared Memory, so Moonlight stays muted locally to prevent double audio.
+                    cmd.env("LANSTREAM_MUTE_LOCAL_SPEAKERS", "1");
                     cmd.env_remove("SDL_AUDIO_DEVICE_NAME");
                 }
 
@@ -1481,6 +1480,8 @@ impl ReceiverSession {
 
                         let aud_label = if active_audio == "vcam" {
                             "LANStream Capture Card"
+                        } else if active_audio == "mic_auto" {
+                            "Micro Máy 1"
                         } else {
                             active_audio.as_str()
                         };
@@ -1629,6 +1630,9 @@ fn resolve_audio_selection(
 ) -> String {
     if requested == "vcam" {
         return "vcam".to_owned();
+    }
+    if requested == "mic_auto" {
+        return "mic_auto".to_owned();
     }
     if requested.is_empty() || requested == "default" {
         return "Loa mặc định Windows".to_owned();
