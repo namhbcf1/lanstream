@@ -442,11 +442,30 @@ fn run_bridge_thread(shared: Arc<SharedState>) {
     let mut sink: Option<WasapiRenderSink> = None;
     let mut opened_gen = 0u64;
     let mut retry_after_ms = 0u64;
+    let mut last_mute_hb_ms = 0u64;
+    let mut pin_mute_active = false;
     let mut smoothed_peak = 0.0f32;
 
     while !shared.stop.load(Ordering::Acquire) {
         let cur_gen = shared.target_gen.load(Ordering::Acquire);
         let target = shared.target_id.lock().ok().and_then(|g| g.clone());
+        if shm.is_none() {
+            shm = ShmAudioReader::open_default().ok();
+        }
+        let hb_now = lanstream_shm::now_tick_ms();
+        if let Some(ref r) = shm {
+            if target.is_some() {
+                if !pin_mute_active || hb_now.saturating_sub(last_mute_hb_ms) >= 250 {
+                    r.set_vcam_pin_muted(true);
+                    last_mute_hb_ms = hb_now;
+                    pin_mute_active = true;
+                }
+            } else if pin_mute_active {
+                r.set_vcam_pin_muted(false);
+                pin_mute_active = false;
+                last_mute_hb_ms = 0;
+            }
+        }
 
         if target.is_none() {
             if sink.take().is_some() {
@@ -559,6 +578,9 @@ fn run_bridge_thread(shared: Arc<SharedState>) {
     }
 
     drop(sink);
+    if let Some(ref r) = shm {
+        r.set_vcam_pin_muted(false);
+    }
     shared.active_output.store(false, Ordering::Relaxed);
     shared.peak_permille.store(0, Ordering::Relaxed);
     if need_uninit {

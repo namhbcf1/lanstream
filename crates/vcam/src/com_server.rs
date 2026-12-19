@@ -1075,7 +1075,19 @@ unsafe fn run_audio_push_loop(
         }
         in_buf_with_hist[0] = prev_frame[0];
         in_buf_with_hist[1] = prev_frame[1];
-        let (is_live, avail_after) = if let Some(ref r) = shm {
+        let pin_muted = shm.as_ref().is_some_and(|r| r.is_vcam_pin_muted());
+        let (is_live, avail_after) = if pin_muted {
+            // Audio is routed exclusively to the dedicated virtual microphone (`Micro Máy 1`),
+            // so keep Pin 1 connected at exact clock cadence while outputting pure 0 dB silence.
+            if audio_st.primed || audio_st.cursor != 0 {
+                audio_st = AudioSmoothState::default();
+            }
+            prev_frame = [0, 0];
+            in_buf_with_hist[0] = 0;
+            in_buf_with_hist[1] = 0;
+            in_buf_with_hist[2..2 + in_frames_new * 2].fill(0);
+            (false, 0)
+        } else if let Some(ref r) = shm {
             r.read_s16_stereo_smooth(&mut audio_st, &mut in_buf_with_hist[2..2 + in_frames_new * 2])
         } else {
             in_buf_with_hist[2..2 + in_frames_new * 2].fill(0);

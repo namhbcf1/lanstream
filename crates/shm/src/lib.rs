@@ -111,6 +111,8 @@ pub struct VideoShmHeader {
     pub reserved: [u64; 2],
 }
 
+pub const VCAM_MUTE_TIMEOUT_MS: u64 = 2_500;
+
 #[repr(C)]
 pub struct AudioShmHeader {
     pub magic: AtomicU32,
@@ -119,7 +121,11 @@ pub struct AudioShmHeader {
     pub heartbeat_ms: AtomicU64,
     pub sample_rate: AtomicU32,
     pub channels: AtomicU32,
-    pub reserved: [u64; 4],
+    /// Heartbeat tick (`GetTickCount64`) updated by `LANStream` while audio is routed to a
+    /// dedicated virtual microphone (`Micro Máy 1`) so DirectShow Capture Card Pin 1 outputs
+    /// pure silence and avoids duplicate speaker monitoring / echo.
+    pub vcam_mute_hb_ms: AtomicU64,
+    pub reserved: [u64; 3],
 }
 
 const _: () = assert!(size_of::<VideoShmHeader>() == HEADER_BYTES);
@@ -835,6 +841,19 @@ impl ShmAudioReader {
     #[inline]
     fn header(&self) -> &AudioShmHeader {
         unsafe { &*(self.map.base() as *const AudioShmHeader) }
+    }
+
+    /// Marks whether the DirectShow Capture Card audio pin (`Pin 1`) should output pure silence
+    /// because audio is being routed directly to a dedicated virtual microphone (`Micro Máy 1`).
+    /// Uses a heartbeat tick so an unexpected app exit cannot leave `Pin 1` permanently muted.
+    pub fn set_vcam_pin_muted(&self, muted: bool) {
+        let val = if muted { now_tick_ms().max(1) } else { 0 };
+        self.header().vcam_mute_hb_ms.store(val, Ordering::Release);
+    }
+
+    pub fn is_vcam_pin_muted(&self) -> bool {
+        let hb = self.header().vcam_mute_hb_ms.load(Ordering::Acquire);
+        hb != 0 && now_tick_ms().saturating_sub(hb) <= VCAM_MUTE_TIMEOUT_MS
     }
 
     fn copy_ring_frames(&self, start_cursor: u64, out_stereo_i16: &mut [i16], frames: usize) {
@@ -1775,5 +1794,31 @@ mod tests {
         assert!(reader.try_read_exact_s16_stereo(&mut cursor, &mut out));
         assert_eq!(out[0], 7);
         assert_eq!(cursor, (total_frames + AUDIO_RING_FRAMES - 4_096) as u64);
+    }
+
+    #[test]
+    fn vcam_pin_mute_heartbeat_toggles_without_clearing_audio_ring() {
+        let name = format!("Local\\LANStream_Test_AudMute_{}", std::process::id());
+        let writer = ShmAudioWriter::open_named(&name).unwrap();
+        let reader = ShmAudioReader::open_named(&name).unwrap();
+
+        assert!(!reader.is_vcam_pin_muted());
+        reader.set_vcam_pin_muted(true);
+        assert!(reader.is_vcam_pin_muted());
+
+        // Re-opening writer after mute flag is already set must preserve the mute heartbeat.
+        let writer2 = ShmAudioWriter::open_named(&name).unwrap();
+        let pcm = vec![1234i16; 960 * 2];
+        writer2.write_s16_stereo(&pcm);
+        assert!(reader.is_vcam_pin_muted());
+
+        let mut cur = 0u64;
+        let mut out = vec![0i16; 480 * 2];
+        assert!(reader.read_s16_stereo(&mut cur, &mut out));
+        assert_eq!(out[0], 1234);
+
+        reader.set_vcam_pin_muted(false);
+        assert!(!reader.is_vcam_pin_muted());
+        writer.mark_stopped();
     }
 }
