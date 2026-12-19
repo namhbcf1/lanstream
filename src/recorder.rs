@@ -2296,10 +2296,11 @@ mod tests {
         .unwrap();
         tx.send(WriterCmd::CloseSegment).unwrap();
 
+        let spool_path = spool_dir.join("LANStream_Spool_Failover.mp4");
         let mut spooled = false;
-        for _ in 0..30 {
+        for _ in 0..50 {
             let st = live_status.lock().unwrap().clone();
-            if st.using_spool_failover && spool_dir.join("LANStream_Spool_Failover.mp4").exists() {
+            if st.using_spool_failover && st.segments_saved >= 1 && spool_path.exists() {
                 spooled = true;
                 break;
             }
@@ -2307,7 +2308,7 @@ mod tests {
         }
         assert!(spooled, "Writer must fail over cleanly to local spool when NAS is offline");
 
-        let raw_spool = fs::read(spool_dir.join("LANStream_Spool_Failover.mp4")).unwrap();
+        let raw_spool = fs::read(&spool_path).unwrap();
         assert_eq!(raw_spool.len(), init.len() + frag.len());
         assert!(raw_spool.windows(4).any(|w| w == b"ftyp"));
         assert!(raw_spool.windows(4).any(|w| w == b"moov"));
