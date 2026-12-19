@@ -129,6 +129,8 @@ struct AppSettings {
     video_codec: String,
     #[serde(default)]
     gpu_hardware_decode: bool,
+    #[serde(default)]
+    migrated_sw_decode_igpu: bool,
     #[serde(default = "default_audio_device")]
     audio_device: String,
     #[serde(default = "default_mic_gain_pct")]
@@ -331,6 +333,22 @@ fn is_wifi_only_nics(nics: &[LanInterface]) -> bool {
     !nics.is_empty() && nics.iter().all(|n| n.kind == win_native::NicKind::Wifi)
 }
 
+fn is_intel_igpu_only(hw: &GpuDisplayReport) -> bool {
+    hw.has_intel && !hw.has_nvidia && !hw.has_amd
+}
+
+fn normalize_loaded_settings_for_gpu(cfg: &mut AppSettings, intel_igpu_only: bool) -> bool {
+    let mut changed = normalize_loaded_settings(cfg);
+    if intel_igpu_only && !cfg.migrated_sw_decode_igpu {
+        if cfg.gpu_hardware_decode {
+            cfg.gpu_hardware_decode = false;
+        }
+        cfg.migrated_sw_decode_igpu = true;
+        changed = true;
+    }
+    changed
+}
+
 fn normalize_loaded_settings(cfg: &mut AppSettings) -> bool {
     let mut changed = false;
     if !cfg.migrated_900p60_default {
@@ -387,6 +405,7 @@ fn load_or_default_settings(caps: &SystemSnapshot, mode_override: Option<TabMode
         bitrate_mbps: default_bitrate_mbps(),
         video_codec: default_video_codec(),
         gpu_hardware_decode: false,
+        migrated_sw_decode_igpu: true,
         audio_device: default_audio_device(),
         mic_gain_pct: default_mic_gain_pct(),
         mic_muted: false,
@@ -457,7 +476,7 @@ fn load_or_default_settings(caps: &SystemSnapshot, mode_override: Option<TabMode
     if let Some(m) = mode_override {
         cfg.mode = m;
     }
-    if normalize_loaded_settings(&mut cfg) {
+    if normalize_loaded_settings_for_gpu(&mut cfg, is_intel_igpu_only(&caps.hw)) {
         migrated = true;
     }
     (cfg, migrated)
@@ -2730,6 +2749,16 @@ impl LanStreamApp {
                                 }
                             });
                     });
+                    if self.settings.gpu_hardware_decode && is_intel_igpu_only(&self.caps.hw) {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Cảnh báo: Intel Iris Xe dùng D3D11VA chung với TikTok dễ gây lỗi 0x887A0005. Nên chọn CPU Đa luồng.",
+                            )
+                            .color(AMBER)
+                            .size(10.5),
+                        );
+                    }
                 });
 
                 ui.add_space(10.0);
@@ -3816,5 +3845,17 @@ mod tests {
         let already_ok = r#"{"mode":"receiver","resolution":"1600x900","fps":60,"bitrate_mbps":60,"audio_device":"mic_auto","mic_gain_pct":100,"migrated_900p60_default":true,"migrated_70mbps_default":true,"migrated_60mbps_default":true,"migrated_mic_mode":true}"#;
         let mut cfg_clean: AppSettings = serde_json::from_str(already_ok).unwrap();
         assert!(!normalize_loaded_settings(&mut cfg_clean));
+
+        let igpu_hw = r#"{"mode":"receiver","resolution":"1600x900","fps":60,"bitrate_mbps":60,"gpu_hardware_decode":true,"audio_device":"mic_auto","mic_gain_pct":100,"migrated_900p60_default":true,"migrated_70mbps_default":true,"migrated_60mbps_default":true,"migrated_mic_mode":true}"#;
+        let mut cfg_igpu: AppSettings = serde_json::from_str(igpu_hw).unwrap();
+        assert!(!cfg_igpu.migrated_sw_decode_igpu);
+        assert!(normalize_loaded_settings_for_gpu(&mut cfg_igpu, true));
+        assert!(!cfg_igpu.gpu_hardware_decode);
+        assert!(cfg_igpu.migrated_sw_decode_igpu);
+        assert!(!normalize_loaded_settings_for_gpu(&mut cfg_igpu, true));
+
+        let mut cfg_dgpu: AppSettings = serde_json::from_str(igpu_hw).unwrap();
+        assert!(!normalize_loaded_settings_for_gpu(&mut cfg_dgpu, false));
+        assert!(cfg_dgpu.gpu_hardware_decode);
     }
 }

@@ -14,6 +14,7 @@ pub const CLOUD_LOGS_URL: &str = "https://lanstream-logs.bangachieu2.workers.dev
 pub const CLOUD_INGEST_URL: &str = "https://lanstream-logs.bangachieu2.workers.dev/api/ingest";
 
 const TIKTOK_CRASH_MSG: &str = "TikTok LIVE Studio vừa bị treo MediaSDK_Server (0x887A0005 GPU Reset). Hãy bấm Reload trên khung cảnh TikTok.";
+const RENDERER_CRASH_GRACE_SECS: i64 = 15;
 const MAX_JSONL_INITIAL_TAIL: u64 = 32 * 1024;
 const MAX_JSONL_READ_CHUNK: usize = 128 * 1024;
 const MAX_TIKTOK_TAIL_BYTES: usize = 64 * 1024;
@@ -83,8 +84,14 @@ pub fn detect_external_host_issue_in_dir(logs_dir: &Path) -> Option<String> {
     }
     let cutoff = SystemTime::now().checked_sub(Duration::from_secs(12 * 3600))?;
 
-    if let Some(sdk_log) = find_newest_matching_log(logs_dir, "-server_sdkv2.txt", cutoff) {
-        if let Some(tail) = read_file_tail_lossy(&sdk_log, MAX_TIKTOK_TAIL_BYTES) {
+    let newest_sdk = find_newest_matching_log(logs_dir, "-server_sdkv2.txt", cutoff);
+    let mut sdk_start_epoch: Option<i64> = None;
+
+    if let Some(ref sdk_log) = newest_sdk {
+        if let Some(name) = sdk_log.file_name().and_then(|s| s.to_str()) {
+            sdk_start_epoch = parse_sdk_log_start_epoch(name);
+        }
+        if let Some(tail) = read_file_tail_lossy(sdk_log, MAX_TIKTOK_TAIL_BYTES) {
             if tail.contains("0x887A0005")
                 || tail.contains("DXGI_ERROR_DEVICE_REMOVED")
                 || tail.contains("CreateTexture2D failed")
@@ -97,12 +104,74 @@ pub fn detect_external_host_issue_in_dir(logs_dir: &Path) -> Option<String> {
 
     if let Some(renderer_log) = find_newest_matching_log(logs_dir, "LS-renderer.", cutoff) {
         if let Some(tail) = read_file_tail_lossy(&renderer_log, MAX_TIKTOK_TAIL_BYTES) {
-            if tail.contains("media sdk crash") {
+            if let Some(crash_epoch) = latest_renderer_crash_epoch(&tail) {
+                match sdk_start_epoch {
+                    Some(start_ep) if crash_epoch <= start_ep + RENDERER_CRASH_GRACE_SECS => {
+                        // Crash belongs to an older MediaSDK_Server session that already restarted
+                        // cleanly into `newest_sdk` with zero DXGI errors.
+                    }
+                    _ => return Some(TIKTOK_CRASH_MSG.to_owned()),
+                }
+            } else if sdk_start_epoch.is_none() && tail.contains("media sdk crash") {
                 return Some(TIKTOK_CRASH_MSG.to_owned());
             }
         }
     }
 
+    None
+}
+
+fn civil_to_epoch_secs(year: i64, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = month as i64;
+    let d = day as i64;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + (hour as i64) * 3_600 + (min as i64) * 60 + (sec as i64))
+}
+
+fn parse_stamp_19(s: &str, sep: u8, time_sep: u8) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 19 {
+        return None;
+    }
+    if b[4] != b'-' || b[7] != b'-' || b[10] != sep || b[13] != time_sep || b[16] != time_sep {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    let hour: u32 = s[11..13].parse().ok()?;
+    let min: u32 = s[14..16].parse().ok()?;
+    let sec: u32 = s[17..19].parse().ok()?;
+    civil_to_epoch_secs(year, month, day, hour, min, sec)
+}
+
+fn parse_sdk_log_start_epoch(file_name: &str) -> Option<i64> {
+    let idx = file_name.find("-server_sdkv2.txt")?;
+    if idx < 19 {
+        return None;
+    }
+    parse_stamp_19(&file_name[idx - 19..idx], b'_', b'_')
+}
+
+fn latest_renderer_crash_epoch(tail: &str) -> Option<i64> {
+    for line in tail.lines().rev() {
+        if !line.contains("media sdk crash") {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            if let Some(ep) = parse_stamp_19(rest, b'T', b':') {
+                return Some(ep);
+            }
+        }
+    }
     None
 }
 
@@ -555,6 +624,34 @@ mod tests {
         let detected = detect_external_host_issue_in_dir(&dir);
         assert!(detected.is_some());
         assert!(detected.unwrap().contains("0x887A0005"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ignores_stale_renderer_crash_after_healthy_mediasdk_restart() {
+        let dir = std::env::temp_dir().join(format!("lanstream_tt_stale_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let sdk_ok = dir.join("1.42.4-2026-12-19_22_41_14-server_sdkv2.txt");
+        std::fs::write(&sdk_ok, "[22:41:18] [info] recv cnts:1726, decode cnts:1726\n").unwrap();
+
+        let renderer = dir.join("LS-renderer.2026-12-19.log");
+        std::fs::write(
+            &renderer,
+            "[2026-12-19T22:41:20.294] [INFO] renderer - [castmate] ,media sdk crash\n",
+        )
+        .unwrap();
+        assert_eq!(detect_external_host_issue_in_dir(&dir), None);
+
+        std::fs::write(
+            &renderer,
+            "[2026-12-19T22:41:20.294] [INFO] renderer - [castmate] ,media sdk crash\n\
+             [2026-12-19T22:45:01.000] [INFO] renderer - [castmate] ,media sdk crash\n",
+        )
+        .unwrap();
+        assert!(detect_external_host_issue_in_dir(&dir).is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
