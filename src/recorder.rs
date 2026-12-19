@@ -26,6 +26,7 @@ const WRITER_BUF_BYTES: usize = 1024 * 1024;
 const FMP4_TARGET_FRAG_DUR_90K: u64 = 90_000;
 const FMP4_KEYFRAME_EARLY_DUR_90K: u64 = 45_000;
 const FMP4_MAX_FRAG_FRAMES: usize = 64;
+const MAX_SILENCE_PAD_FRAMES_PER_TICK: usize = 16;
 const NAS_TCP_CHUNK_BYTES: usize = 32 * 1024;
 const NAS_TCP_FLUSH_BYTES: usize = 64 * 1024;
 const NAS_TCP_PACE_BYTES: usize = 512 * 1024;
@@ -1605,6 +1606,57 @@ fn compute_duration_90k(prev_us: u64, cur_us: u64) -> u32 {
     delta_90k.clamp(300, 9_000) as u32
 }
 
+fn compute_silence_pad_frames(video_ms: u64, audio_ms: u64, since_live_audio_ms: u64) -> usize {
+    let drift_ms = video_ms.saturating_sub(audio_ms);
+    let need_pad = (since_live_audio_ms >= 120 && drift_ms > 80) || drift_ms > 200;
+    if !need_pad {
+        return 0;
+    }
+    let deficit_frames = drift_ms.saturating_sub(25).saturating_mul(48) / (AAC_FRAME_SAMPLES as u64);
+    (deficit_frames as usize).clamp(1, MAX_SILENCE_PAD_FRAMES_PER_TICK)
+}
+
+fn drain_audio_and_pad_sync(
+    seg: &mut ActiveSegmentState,
+    aud_reader: &Option<ShmAudioReader>,
+    aac: &mut Option<AacEncoder>,
+    pcm_chunk: &mut [i16; AAC_FRAME_SAMPLES * 2],
+) {
+    if let (Some(ref ar), Some(ref mut enc)) = (aud_reader, aac.as_mut()) {
+        let mut pulled_any = false;
+        while ar.try_read_exact_s16_stereo(&mut seg.audio_cursor, pcm_chunk) {
+            pulled_any = true;
+            let prev_len = seg.frag_audio.len();
+            let _ = enc.push_pcm_i16(pcm_chunk, &mut seg.frag_audio);
+            let added = seg.frag_audio.len().saturating_sub(prev_len) as u64;
+            seg.total_audio_48k += added * (AAC_FRAME_SAMPLES as u64);
+        }
+        if pulled_any {
+            seg.last_live_audio_rx = Instant::now();
+        }
+    }
+
+    let video_ms = seg.total_video_90k / 90;
+    let audio_ms = seg.total_audio_48k / 48;
+    let since_live_ms = seg.last_live_audio_rx.elapsed().as_millis() as u64;
+    let pad_count = compute_silence_pad_frames(video_ms, audio_ms, since_live_ms);
+    if pad_count > 0 {
+        if let Some(ref mut enc) = aac {
+            let silence = [0i16; AAC_FRAME_SAMPLES * 2];
+            for _ in 0..pad_count {
+                let prev_len = seg.frag_audio.len();
+                let _ = enc.push_pcm_i16(&silence, &mut seg.frag_audio);
+                let added = seg.frag_audio.len().saturating_sub(prev_len) as u64;
+                if added == 0 {
+                    seg.total_audio_48k += AAC_FRAME_SAMPLES as u64;
+                    break;
+                }
+                seg.total_audio_48k += added * (AAC_FRAME_SAMPLES as u64);
+            }
+        }
+    }
+}
+
 fn flush_active_fragment(
     seg: &mut ActiveSegmentState,
     tx: &mpsc::SyncSender<WriterCmd>,
@@ -1894,42 +1946,8 @@ fn run_mux_thread(
                     });
                     batch_video_frames += 1;
 
-                    // Drain live 48kHz audio into AAC encoder.
-                    if let (Some(ref ar), Some(ref mut enc)) = (&aud_reader, &mut aac) {
-                        let mut pulled_any = false;
-                        while ar.try_read_exact_s16_stereo(&mut seg.audio_cursor, &mut pcm_chunk) {
-                            pulled_any = true;
-                            let prev_len = seg.frag_audio.len();
-                            let _ = enc.push_pcm_i16(&pcm_chunk, &mut seg.frag_audio);
-                            let added = seg.frag_audio.len().saturating_sub(prev_len) as u64;
-                            seg.total_audio_48k += added * (AAC_FRAME_SAMPLES as u64);
-                        }
-                        if pulled_any {
-                            seg.last_live_audio_rx = Instant::now();
-                        }
-                    }
-
-                    // Silence keep-alive if Máy 1 audio stream is silent/absent so A/V tracks stay locked.
-                    if seg.last_live_audio_rx.elapsed() >= Duration::from_millis(120) {
-                        if let Some(ref mut enc) = aac {
-                            let video_ms = seg.total_video_90k / 90;
-                            let audio_ms = seg.total_audio_48k / 48;
-                            if video_ms > audio_ms + 80 {
-                                let silence = [0i16; AAC_FRAME_SAMPLES * 2];
-                                while (seg.total_audio_48k / 48) + 25 < video_ms {
-                                    let prev_len = seg.frag_audio.len();
-                                    let _ = enc.push_pcm_i16(&silence, &mut seg.frag_audio);
-                                    let added =
-                                        seg.frag_audio.len().saturating_sub(prev_len) as u64;
-                                    if added == 0 {
-                                        seg.total_audio_48k += AAC_FRAME_SAMPLES as u64;
-                                        break;
-                                    }
-                                    seg.total_audio_48k += added * (AAC_FRAME_SAMPLES as u64);
-                                }
-                            }
-                        }
-                    }
+                    // Drain live 48kHz audio into AAC encoder and bound A/V drift even during sparse audio.
+                    drain_audio_and_pad_sync(seg, &aud_reader, &mut aac, &mut pcm_chunk);
 
                     if seg.frag_dur_90k >= FMP4_TARGET_FRAG_DUR_90K
                         || (seg.frag_dur_90k >= FMP4_KEYFRAME_EARLY_DUR_90K && au.is_keyframe)
@@ -2109,6 +2127,11 @@ fn run_mux_thread(
         }
 
         if !got_packet {
+            if stream_active {
+                if let Some(ref mut seg) = active_seg {
+                    drain_audio_and_pad_sync(seg, &aud_reader, &mut aac, &mut pcm_chunk);
+                }
+            }
             thread::sleep(Duration::from_millis(if stream_active { 16 } else { 40 }));
         }
     }
@@ -2583,5 +2606,24 @@ mod tests {
 
         let _ = server_handle.join();
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn silence_pad_bounds_drift_on_sparse_audio_and_caps_burst_size() {
+        // Healthy A/V lock requires zero silence padding.
+        assert_eq!(compute_silence_pad_frames(1_000, 960, 0), 0);
+        assert_eq!(compute_silence_pad_frames(1_000, 960, 300), 0);
+
+        // Complete silence > 120ms with > 80ms lag pads exact deficit frames.
+        assert_eq!(compute_silence_pad_frames(1_000, 850, 200), 5);
+
+        // Sparse audio (never silent for 120ms) still triggers padding once drift > 200ms!
+        assert_eq!(compute_silence_pad_frames(2_000, 1_740, 40), 11);
+
+        // Massive historical drift (e.g. 36s) is capped per tick so mux thread never stalls.
+        assert_eq!(
+            compute_silence_pad_frames(772_242, 736_299, 150),
+            MAX_SILENCE_PAD_FRAMES_PER_TICK
+        );
     }
 }

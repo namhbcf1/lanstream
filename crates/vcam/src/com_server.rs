@@ -26,6 +26,8 @@ const REG_PINFLAG_B_OUTPUT: u32 = 0x08;
 const REG_PINFLAG_B_RENDERER: u32 = 0x02;
 const THREAD_PRIORITY_HIGHEST: i32 = 2;
 const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+const TIMER_WAIT_ACCESS: u32 = 0x0010_0002; // SYNCHRONIZE | TIMER_MODIFY_STATE
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -35,11 +37,92 @@ extern "system" {
     fn Sleep(dwMilliseconds: u32);
     fn GetCurrentThread() -> *mut c_void;
     fn SetThreadPriority(hThread: *mut c_void, nPriority: i32) -> i32;
+    fn CreateWaitableTimerExW(
+        lpTimerAttributes: *const c_void,
+        lpTimerName: *const u16,
+        dwFlags: u32,
+        dwDesiredAccess: u32,
+    ) -> *mut c_void;
+    fn SetWaitableTimer(
+        hTimer: *mut c_void,
+        lpDueTime: *const i64,
+        lPeriod: i32,
+        pfnCompletionRoutine: *const c_void,
+        lpArgToCompletionRoutine: *const c_void,
+        fResume: i32,
+    ) -> i32;
+    fn WaitForSingleObject(hHandle: *mut c_void, dwMilliseconds: u32) -> u32;
+    fn CloseHandle(hObject: *mut c_void) -> i32;
 }
 
 #[link(name = "winmm")]
 extern "system" {
     fn timeBeginPeriod(uPeriod: u32) -> u32;
+    fn timeEndPeriod(uPeriod: u32) -> u32;
+}
+
+struct TimePeriodGuard(u32);
+
+impl TimePeriodGuard {
+    fn new(ms: u32) -> Self {
+        unsafe {
+            timeBeginPeriod(ms);
+        }
+        Self(ms)
+    }
+}
+
+impl Drop for TimePeriodGuard {
+    fn drop(&mut self) {
+        unsafe {
+            timeEndPeriod(self.0);
+        }
+    }
+}
+
+struct HighResTimer(*mut c_void);
+
+impl HighResTimer {
+    fn new() -> Option<Self> {
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                null(),
+                null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_WAIT_ACCESS,
+            )
+        };
+        if handle.is_null() {
+            None
+        } else {
+            Some(Self(handle))
+        }
+    }
+
+    fn wait_100ns(&self, wait_100ns: i64) -> bool {
+        if wait_100ns <= 0 {
+            return true;
+        }
+        let due = -wait_100ns;
+        unsafe {
+            if SetWaitableTimer(self.0, &due, 0, null(), null(), 0) == 0 {
+                return false;
+            }
+            let max_ms = ((wait_100ns / 10_000) + 5).clamp(1, 50) as u32;
+            WaitForSingleObject(self.0, max_ms) == 0
+        }
+    }
+}
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CloseHandle(self.0);
+            }
+            self.0 = null_mut();
+        }
+    }
 }
 
 #[link(name = "advapi32")]
@@ -150,7 +233,8 @@ impl AudioOutFormat {
     }
 }
 
-const AUDIO_CAP_PRESETS: [(u32, u16); 4] = [(44_100, 2), (48_000, 2), (44_100, 1), (48_000, 1)];
+// Prefer 48 kHz stereo to match Sunshine/Moonlight SHM 1:1 (zero resampling overhead), keeping 44.1 kHz fallbacks.
+const AUDIO_CAP_PRESETS: [(u32, u16); 4] = [(48_000, 2), (44_100, 2), (48_000, 1), (44_100, 1)];
 
 fn copy_wide_fixed(s: &str, dst: &mut [u16]) {
     dst.fill(0);
@@ -619,7 +703,37 @@ unsafe fn sample_set_actual_data_length(sample: *mut c_void, len: i32) -> i32 {
     f(sample, len)
 }
 
+fn audio_chunk_due_qpc(
+    anchor_qpc: &mut i64,
+    now_qpc: i64,
+    chunk_idx: i64,
+    chunk_frames: i128,
+    freq: i64,
+    sample_rate: i128,
+    prime_ahead_chunks: i64,
+) -> i64 {
+    let paced_idx = (chunk_idx - prime_ahead_chunks).max(0);
+    let rel_qpc = (((paced_idx as i128) * chunk_frames * (freq as i128)) / sample_rate) as i64;
+    let due_qpc = anchor_qpc.saturating_add(rel_qpc);
+    let chunk_dur_qpc = ((chunk_frames * (freq as i128)) / sample_rate).max(1) as i64;
+    // If the host stalled for > 3 chunks (~64ms), re-anchor pacing instead of bursting late packets.
+    if now_qpc.saturating_sub(due_qpc) > chunk_dur_qpc.saturating_mul(3) {
+        *anchor_qpc = now_qpc.saturating_sub(rel_qpc);
+        return now_qpc;
+    }
+    due_qpc
+}
+
 fn pace_until_qpc(target_qpc: i64, freq: i64, stop_flag: &AtomicBool) -> bool {
+    pace_until_qpc_with_timer(target_qpc, freq, stop_flag, None)
+}
+
+fn pace_until_qpc_with_timer(
+    target_qpc: i64,
+    freq: i64,
+    stop_flag: &AtomicBool,
+    timer: Option<&HighResTimer>,
+) -> bool {
     loop {
         if stop_flag.load(Ordering::Acquire) {
             return false;
@@ -628,6 +742,15 @@ fn pace_until_qpc(target_qpc: i64, freq: i64, stop_flag: &AtomicBool) -> bool {
         let rem = target_qpc - now;
         if rem <= 0 {
             return true;
+        }
+        if let Some(t) = timer {
+            let rem_100ns = ((rem as i128) * 10_000_000i128) / (freq as i128);
+            if rem_100ns >= 15_000 {
+                let wait_100ns = (rem_100ns - 5_000).min(150_000) as i64;
+                if t.wait_100ns(wait_100ns) {
+                    continue;
+                }
+            }
         }
         let rem_ms = (rem * 1000) / freq;
         if rem_ms >= 2 {
@@ -715,7 +838,7 @@ unsafe fn run_video_push_loop(
     fmt: VideoOutFormat,
     start_qpc: i64,
 ) {
-    timeBeginPeriod(1);
+    let _timer_guard = TimePeriodGuard::new(1);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     let shm = ShmVideoReader::open_default().ok();
     let frame_ev = FrameReadyEvent::open_or_create_default().ok();
@@ -898,9 +1021,10 @@ unsafe fn run_audio_push_loop(
     mem_in: *mut c_void,
     afmt: AudioOutFormat,
     chunk_frames: usize,
-    start_qpc: i64,
+    _start_qpc: i64,
 ) {
-    timeBeginPeriod(1);
+    let _timer_guard = TimePeriodGuard::new(1);
+    let hr_timer = HighResTimer::new();
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     let shm = ShmAudioReader::open_default().ok();
     let mut audio_st = AudioSmoothState::default();
@@ -912,6 +1036,10 @@ unsafe fn run_audio_push_loop(
     let byte_len = chunk_frames * afmt.byte_align();
     let freq = qpc_freq();
     let sr = afmt.sample_rate as i128;
+    // Anchor on push-thread start and prime 1 chunk ahead so downstream 10ms mixers (e.g. TikTok)
+    // always have live audio queued ahead of the deadline instead of trailing by ~31ms.
+    let mut anchor_qpc = qpc_now();
+    const PRIME_AHEAD_CHUNKS: i64 = 1;
     let mut chunk_idx: i64 = 0;
     let mut logged_first = false;
     let mut logged_push_err = false;
@@ -919,8 +1047,17 @@ unsafe fn run_audio_push_loop(
     while !stop_flag.load(Ordering::Acquire) {
         let total_frames_start = (chunk_idx as i128) * (chunk_frames as i128);
         let total_frames_end = total_frames_start + (chunk_frames as i128);
-        let due_qpc = start_qpc + ((total_frames_start * (freq as i128)) / sr) as i64;
-        if !pace_until_qpc(due_qpc, freq, &stop_flag) {
+        let now_before = qpc_now();
+        let due_qpc = audio_chunk_due_qpc(
+            &mut anchor_qpc,
+            now_before,
+            chunk_idx,
+            chunk_frames as i128,
+            freq,
+            sr,
+            PRIME_AHEAD_CHUNKS,
+        );
+        if !pace_until_qpc_with_timer(due_qpc, freq, &stop_flag, hr_timer.as_ref()) {
             break;
         }
 
@@ -3129,7 +3266,7 @@ mod tests {
                 wfx.wBitsPerSample,
             );
             assert_eq!(fmt_tag, WAVE_FORMAT_PCM);
-            assert_eq!(hz, 44_100);
+            assert_eq!(hz, 48_000);
             assert_eq!(ch, 2);
             assert_eq!(bps, 16);
         }
@@ -3222,5 +3359,39 @@ mod tests {
             assert_eq!(com_release(filter as *mut c_void), 0);
         }
         assert_eq!(active_lock_count(), locks_before);
+    }
+
+    #[test]
+    fn audio_pacing_primes_one_chunk_ahead_and_resyncs_after_stall() {
+        let freq = 10_000_000i64;
+        let sr = 48_000i128;
+        let chunk = 1_024i128;
+        let chunk_qpc = ((chunk * freq as i128) / sr) as i64;
+        let mut anchor = 1_000_000i64;
+
+        // First two chunks (idx 0 and idx 1) are due immediately to prime downstream mixer buffers.
+        assert_eq!(
+            audio_chunk_due_qpc(&mut anchor, 1_000_000, 0, chunk, freq, sr, 1),
+            1_000_000
+        );
+        assert_eq!(
+            audio_chunk_due_qpc(&mut anchor, 1_000_500, 1, chunk, freq, sr, 1),
+            1_000_000
+        );
+        // Chunk 2 is paced exactly 1 chunk after anchor.
+        assert_eq!(
+            audio_chunk_due_qpc(&mut anchor, 1_001_000, 2, chunk, freq, sr, 1),
+            1_000_000 + chunk_qpc
+        );
+
+        // Simulated 250ms stall (> 3 chunks) re-anchors pacing instead of bursting late samples.
+        let stalled_now = 1_000_000 + chunk_qpc * 12;
+        let due_after_stall = audio_chunk_due_qpc(&mut anchor, stalled_now, 3, chunk, freq, sr, 1);
+        assert_eq!(due_after_stall, stalled_now);
+        let rel_delta = (((3 * chunk * freq as i128) / sr) - ((2 * chunk * freq as i128) / sr)) as i64;
+        assert_eq!(
+            audio_chunk_due_qpc(&mut anchor, stalled_now + 1000, 4, chunk, freq, sr, 1),
+            stalled_now + rel_delta
+        );
     }
 }

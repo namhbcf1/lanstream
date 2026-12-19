@@ -453,15 +453,28 @@ impl SenderSession {
             let log_cb = Arc::clone(&on_log);
             thread::spawn(move || {
                 let reader = BufReader::new(stdout);
+                let mut audio_logs = 0usize;
                 for line in reader.lines().map_while(Result::ok) {
                     let low = line.to_ascii_lowercase();
-                    if (low.contains("error:") || low.contains("fatal:"))
+                    let is_err = (low.contains("error:") || low.contains("fatal:"))
                         && !low.contains("nvapi")
                         && !low.contains("av1_qsv")
                         && !low.contains("encoding format is not supported")
-                        && !low.contains("nv_enc_err_device_not_exist")
-                    {
+                        && !low.contains("nv_enc_err_device_not_exist");
+                    let is_audio_info = low.contains("audio")
+                        && (low.contains("capturing audio")
+                            || low.contains("audio capture format")
+                            || low.contains("audio sink")
+                            || low.contains("couldn't")
+                            || low.contains("will not have audio")
+                            || low.contains("discontinuity")
+                            || low.contains("overflow")
+                            || low.contains("warning:"));
+                    if is_err {
                         log_cb(format!("[Engine] {line}"));
+                    } else if is_audio_info && audio_logs < 12 {
+                        audio_logs += 1;
+                        log_cb(format!("[EngineAudio] {line}"));
                     }
                 }
             });

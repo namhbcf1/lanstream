@@ -139,6 +139,8 @@ static LOGGED_FIRST_VIDEO: AtomicBool = AtomicBool::new(false);
 static LOGGED_HW_XFER_FAIL: AtomicBool = AtomicBool::new(false);
 static LOGGED_UNSUPPORTED_FMT: AtomicBool = AtomicBool::new(false);
 static LOGGED_AUDIO_OPEN: AtomicBool = AtomicBool::new(false);
+static LOGGED_FIRST_AUDIO_CHUNK: AtomicBool = AtomicBool::new(false);
+static LOGGED_FIRST_AUDIO_SIGNAL: AtomicBool = AtomicBool::new(false);
 static LOGGED_FIRST_PACKET: AtomicBool = AtomicBool::new(false);
 static LOGGED_UDP_RCVBUF_UPGRADED: AtomicBool = AtomicBool::new(false);
 
@@ -1497,20 +1499,92 @@ unsafe extern "C" fn hook_SDL_OpenAudioDevice(
     dev_id
 }
 
+fn measure_pcm_peak_i16_scale(is_float: bool, data: &[u8]) -> u16 {
+    if is_float {
+        let mut peak = 0u16;
+        for chunk in data.chunks_exact(4) {
+            let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let mag = (f.clamp(-1.0, 1.0).abs() * 32767.0).round() as u16;
+            if mag > peak {
+                peak = mag;
+            }
+        }
+        peak
+    } else {
+        let mut peak = 0u16;
+        for chunk in data.chunks_exact(2) {
+            let s = i16::from_le_bytes([chunk[0], chunk[1]]);
+            let mag = s.unsigned_abs();
+            if mag > peak {
+                peak = mag;
+            }
+        }
+        peak
+    }
+}
+
 unsafe extern "C" fn hook_SDL_QueueAudio(dev: u32, data: *const c_void, len: u32) -> i32 {
     let mut mute_local = MUTE_LOCAL_SPEAKERS.load(Ordering::Relaxed);
     if !data.is_null() && len > 0 {
         let bytes = std::slice::from_raw_parts(data as *const u8, len as usize);
+        let need_first_chunk = !LOGGED_FIRST_AUDIO_CHUNK.load(Ordering::Relaxed);
+        let need_first_signal = !LOGGED_FIRST_AUDIO_SIGNAL.load(Ordering::Relaxed);
+        let mut diag_chunk: Option<(i32, u8, u16, u16, bool)> = None;
+        let mut diag_signal: Option<(i32, u8, u16, u16)> = None;
+
         with_audio_state(|st| {
             if st.dev_id == 0 || st.dev_id == dev {
                 let is_float = st.format == SDL_AUDIO_F32LSB || (st.format & 0x0100) != 0;
+                if st.writer.is_none() {
+                    st.writer = ShmAudioWriter::open_default().ok();
+                }
+                let shm_ok = st.writer.is_some();
                 if let Some(ref writer) = st.writer {
                     writer.write_pcm_converted(st.freq, st.channels, is_float, bytes, &mut st.pcm_scratch);
+                }
+                if need_first_chunk || need_first_signal {
+                    let peak = measure_pcm_peak_i16_scale(is_float, bytes);
+                    if need_first_chunk && !LOGGED_FIRST_AUDIO_CHUNK.swap(true, Ordering::AcqRel) {
+                        diag_chunk = Some((st.freq, st.channels, st.format, peak, shm_ok));
+                    }
+                    if peak > 0
+                        && need_first_signal
+                        && !LOGGED_FIRST_AUDIO_SIGNAL.swap(true, Ordering::AcqRel)
+                    {
+                        diag_signal = Some((st.freq, st.channels, st.format, peak));
+                    }
                 }
             } else {
                 mute_local = false;
             }
         });
+
+        if let Some((freq, channels, format, peak, shm_ok)) = diag_chunk {
+            lanstream_shm::append_diag_event(
+                "lanstream_tap",
+                "INFO",
+                "TapFirstAudioChunk",
+                &format!(
+                    "Moonlight first audio chunk: dev={dev} len={len} peak={peak} ({freq} Hz {channels} ch fmt=0x{format:x} shm_ok={shm_ok} mute_local={mute_local})"
+                ),
+                &format!(
+                    "{{\"dev\":{dev},\"len\":{len},\"peak\":{peak},\"freq\":{freq},\"channels\":{channels},\"format\":{format},\"shm_ok\":{shm_ok},\"mute_local\":{mute_local}}}"
+                ),
+            );
+        }
+        if let Some((freq, channels, format, peak)) = diag_signal {
+            lanstream_shm::append_diag_event(
+                "lanstream_tap",
+                "INFO",
+                "TapFirstAudioSignal",
+                &format!(
+                    "Moonlight first non-zero audio signal: peak={peak} len={len} ({freq} Hz {channels} ch fmt=0x{format:x})"
+                ),
+                &format!(
+                    "{{\"peak\":{peak},\"len\":{len},\"freq\":{freq},\"channels\":{channels},\"format\":{format}}}"
+                ),
+            );
+        }
     }
 
     let orig = ORIG_SDL_QUEUE_AUDIO.load(Ordering::Acquire);
@@ -1753,5 +1827,22 @@ mod tests {
             );
             hook_SDL_RenderPresent(null_mut());
         }
+    }
+
+    #[test]
+    fn measures_pcm_peak_for_float_and_s16_buffers() {
+        let f_bytes: Vec<u8> = [0.0f32, -0.5f32, 0.25f32, f32::NAN]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        assert_eq!(measure_pcm_peak_i16_scale(true, &f_bytes), 16_384);
+
+        let i_bytes: Vec<u8> = [0i16, -24_000i16, 12_345i16]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        assert_eq!(measure_pcm_peak_i16_scale(false, &i_bytes), 24_000);
+        assert_eq!(measure_pcm_peak_i16_scale(true, &[]), 0);
+        assert_eq!(measure_pcm_peak_i16_scale(false, &[0, 0, 0, 0]), 0);
     }
 }

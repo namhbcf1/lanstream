@@ -1018,7 +1018,9 @@ impl ShmAudioReader {
         }
 
         fence(Ordering::Acquire);
-        if *read_cursor == 0 || *read_cursor > write_pos || write_pos.saturating_sub(*read_cursor) > 4800 {
+        // Allow up to ~1.19s backlog (keeping 8192-frame wrap safety margin) so recorder stalls never drop live audio.
+        let max_lag = (AUDIO_RING_FRAMES - 8_192) as u64;
+        if *read_cursor == 0 || *read_cursor > write_pos || write_pos.saturating_sub(*read_cursor) > max_lag {
             *read_cursor = write_pos.saturating_sub(frames_needed as u64);
         }
         let avail = (write_pos - *read_cursor) as usize;
@@ -1742,5 +1744,36 @@ mod tests {
         tx.signal();
         assert!(rx.wait_ms(100), "signal must wake consumer immediately");
         assert!(!rx.wait_ms(0), "auto-reset event must reset after wake");
+    }
+
+    #[test]
+    fn try_read_exact_preserves_300ms_backlog_and_resyncs_past_ring_limit() {
+        let name = format!("Local\\LANStream_Test_AudExact_{}", std::process::id());
+        let writer = ShmAudioWriter::open_named(&name).unwrap();
+        let reader = ShmAudioReader::open_named(&name).unwrap();
+
+        let total_frames = 14_400usize; // 300ms @ 48kHz (> old 4800-frame drop cliff)
+        let mut buf = Vec::with_capacity(total_frames * 2);
+        for i in 0..total_frames {
+            let v = (i % 20_000) as i16 + 1;
+            buf.push(v);
+            buf.push(-v);
+        }
+        writer.write_s16_stereo(&buf);
+
+        let mut cursor = 1u64;
+        let mut out = vec![0i16; 1_024 * 2];
+        assert!(reader.try_read_exact_s16_stereo(&mut cursor, &mut out));
+        // Cursor starts at 1, not jumped forward to total_frames - 1024.
+        assert_eq!(cursor, 1 + 1_024);
+        assert_eq!(out[0], 2);
+        assert_eq!(out[1], -2);
+
+        // Advance well past the ring safety cap -> must resync cleanly to tail.
+        let overflow = vec![7i16; (AUDIO_RING_FRAMES - 4_096) * 2];
+        writer.write_s16_stereo(&overflow);
+        assert!(reader.try_read_exact_s16_stereo(&mut cursor, &mut out));
+        assert_eq!(out[0], 7);
+        assert_eq!(cursor, (total_frames + AUDIO_RING_FRAMES - 4_096) as u64);
     }
 }
