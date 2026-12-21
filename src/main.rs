@@ -10,6 +10,7 @@ mod telemetry;
 mod theme;
 mod transport;
 mod updater;
+mod virtual_mic;
 mod win_native;
 
 use discovery::{
@@ -40,11 +41,9 @@ use theme::{
 use win_native::{
     check_firewall_ready, check_vcam_registered, detect_gpus_and_displays,
     ensure_tailscale_lan_access, get_windows_build_number, install_firewall_rules,
-    is_process_elevated, list_audio_capture_endpoints_detailed,
-    list_audio_render_endpoints_detailed, list_lan_interfaces, open_external_https_url,
+    is_process_elevated, list_audio_render_endpoints_detailed, list_lan_interfaces,
     pick_folder_dialog, pick_preferred_dedicated_mic_cable, query_disk_space, register_vcam_dll,
-    rename_paired_secondary_mic_for_render, AudioRenderEndpointInfo, GpuDisplayReport,
-    LanInterface, SingleInstanceGuard,
+    AudioRenderEndpointInfo, GpuDisplayReport, LanInterface, SingleInstanceGuard,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,8 +70,9 @@ fn default_video_codec() -> String {
     "H.264".to_owned()
 }
 
-const HIFI_CABLE_DOWNLOAD_URL: &str = "https://vb-audio.com/Cable/index.htm#DownloadASIOBridge";
-const MICRO_PC1_LABEL: &str = "VB-MicMay1";
+fn default_mic_display_name() -> String {
+    "Micro May 1 (LANStream)".to_owned()
+}
 
 fn default_audio_device() -> String {
     "mic_auto".to_owned()
@@ -137,6 +137,10 @@ struct AppSettings {
     mic_gain_pct: u32,
     #[serde(default)]
     mic_muted: bool,
+    /// Name applied to Machine 2's capture endpoint so TikTok/OBS list Machine 1's audio
+    /// as a real microphone instead of `CABLE Output (VB-Audio Virtual Cable)`.
+    #[serde(default = "default_mic_display_name")]
+    mic_display_name: String,
     #[serde(default)]
     migrated_mic_mode: bool,
     #[serde(default)]
@@ -189,10 +193,28 @@ struct SystemSnapshot {
     audio_details: Vec<AudioRenderEndpointInfo>,
     dedicated_mic_cable: Option<AudioRenderEndpointInfo>,
     dedicated_mic_pair_label: Option<String>,
+    /// Whether the virtual microphone driver is usable, needs a reboot, or is missing.
+    virtual_mic: virtual_mic::VirtualMicState,
+}
+
+/// Windows shows `PKEY_Device_FriendlyName` to applications. When it is empty the shell
+/// composes `"<DeviceDesc> (<adapter>)"` instead, which is what we fall back to here.
+fn capture_endpoint_display_name(cap: &win_native::AudioCaptureEndpointInfo) -> String {
+    let friendly = cap.friendly_name.trim();
+    if !friendly.is_empty() {
+        return friendly.to_owned();
+    }
+    win_native::compose_endpoint_label(&cap.desc, &cap.interface)
 }
 
 impl SystemSnapshot {
     fn collect() -> Self {
+        Self::collect_with_preferred_mic_label("")
+    }
+
+    /// `preferred_mic_label` is the name the user gave Machine 2's microphone. It keeps the
+    /// same virtual cable selected even after Windows re-enumerates or the adapter index shifts.
+    fn collect_with_preferred_mic_label(preferred_mic_label: &str) -> Self {
         let win_build = get_windows_build_number();
         let elevated = is_process_elevated();
         let firewall_ready = check_firewall_ready();
@@ -200,30 +222,31 @@ impl SystemSnapshot {
         let hw = detect_gpus_and_displays();
         let nics = list_lan_interfaces();
         let mut audio_details = list_audio_render_endpoints_detailed();
-        let captures = list_audio_capture_endpoints_detailed();
-        for ep in audio_details.iter_mut().filter(|ep| ep.is_secondary_cable) {
-            if let Some((_, desc, iface)) = captures.iter().find(|(_, desc, iface)| {
-                !desc.is_empty() && win_native::capture_matches_render_adapter(&ep.name, iface)
+        let captures = win_native::list_audio_capture_endpoints_info();
+        // Report the exact label Windows hands to apps (TikTok/OBS), so the UI shows the
+        // real microphone name instead of a guessed "<desc> (<adapter>)" composition.
+        for ep in audio_details.iter_mut().filter(|ep| ep.is_virtual_cable) {
+            if let Some(cap) = captures.iter().find(|cap| {
+                !cap.desc.is_empty()
+                    && win_native::capture_matches_render_adapter(&ep.name, &cap.interface)
             }) {
-                ep.mic_pair_name = Some(format!("{desc} ({iface})"));
+                ep.mic_pair_name = Some(capture_endpoint_display_name(cap));
             }
         }
         let audio_endpoints: Vec<String> = audio_details.iter().map(|e| e.name.clone()).collect();
-        let dedicated_mic_cable = pick_preferred_dedicated_mic_cable(&audio_details);
+        let dedicated_mic_cable =
+            pick_preferred_dedicated_mic_cable(&audio_details, preferred_mic_label);
         let dedicated_mic_pair_label = dedicated_mic_cable.as_ref().and_then(|render| {
-            captures.into_iter()
-                .find(|(_, _, iface)| {
-                    win_native::capture_matches_render_adapter(&render.name, iface)
+            captures
+                .iter()
+                .find(|cap| {
+                    win_native::capture_matches_render_adapter(&render.name, &cap.interface)
                 })
-                .map(|(_, desc, iface)| {
-                    if iface.is_empty() {
-                        desc
-                    } else {
-                        format!("{desc} ({iface})")
-                    }
-                })
+                .map(capture_endpoint_display_name)
                 .or_else(|| render.mic_pair_name.clone())
         });
+        let virtual_mic =
+            virtual_mic::detect_state_with_endpoints(audio_details.iter().map(|e| e.name.as_str()));
         Self {
             win_build,
             elevated,
@@ -235,6 +258,7 @@ impl SystemSnapshot {
             audio_details,
             dedicated_mic_cable,
             dedicated_mic_pair_label,
+            virtual_mic,
         }
     }
 }
@@ -285,6 +309,8 @@ enum UiEvent {
     TelemetryFlushed(Result<usize, String>),
     HostIssueUpdated(Option<String>),
     RecorderStopped(Option<String>),
+    VirtualMicInstallerReady(PathBuf),
+    VirtualMicInstallFailed(String),
 }
 
 struct CliArgs {
@@ -293,6 +319,12 @@ struct CliArgs {
     status_file: Option<PathBuf>,
     screenshot_dir: Option<PathBuf>,
     mode_override: Option<TabMode>,
+    /// Elevated one-shot action: apply this microphone label then exit.
+    set_mic_name: Option<String>,
+    /// Elevated one-shot action: restore the driver-composed microphone label then exit.
+    restore_mic_name: bool,
+    /// Render endpoint the elevated one-shot actions apply to.
+    mic_render_endpoint: Option<String>,
 }
 
 fn parse_cli() -> CliArgs {
@@ -302,6 +334,9 @@ fn parse_cli() -> CliArgs {
         status_file: None,
         screenshot_dir: None,
         mode_override: None,
+        set_mic_name: None,
+        restore_mic_name: false,
+        mic_render_endpoint: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -309,6 +344,12 @@ fn parse_cli() -> CliArgs {
             args.smoke_test = true;
         } else if arg == "--send-diag-test" {
             args.send_diag_test = true;
+        } else if let Some(v) = arg.strip_prefix("--set-mic-name=") {
+            args.set_mic_name = Some(v.to_owned());
+        } else if arg == "--restore-mic-name" {
+            args.restore_mic_name = true;
+        } else if let Some(v) = arg.strip_prefix("--mic-render=") {
+            args.mic_render_endpoint = Some(v.to_owned());
         } else if let Some(v) = arg.strip_prefix("--status-file=") {
             args.status_file = Some(PathBuf::from(v));
         } else if let Some(v) = arg.strip_prefix("--screenshot-test=") {
@@ -379,6 +420,10 @@ fn normalize_loaded_settings(cfg: &mut AppSettings) -> bool {
         changed = true;
     }
     cfg.mic_gain_pct = cfg.mic_gain_pct.clamp(0, 300);
+    if cfg.mic_display_name.trim().is_empty() {
+        cfg.mic_display_name = default_mic_display_name();
+        changed = true;
+    }
     if cfg.resolution != "1600x900" && cfg.resolution != "1920x1080" {
         cfg.resolution = default_resolution();
         changed = true;
@@ -416,6 +461,7 @@ fn load_or_default_settings(caps: &SystemSnapshot, mode_override: Option<TabMode
         audio_device: default_audio_device(),
         mic_gain_pct: default_mic_gain_pct(),
         mic_muted: false,
+        mic_display_name: default_mic_display_name(),
         migrated_mic_mode: true,
         manual_ip: String::new(),
         last_sender_ip: String::new(),
@@ -593,8 +639,16 @@ impl LanStreamApp {
         apply_graphite_visuals(&cc.egui_ctx);
 
         let vendor = resolve_vendor_paths();
-        let caps = SystemSnapshot::collect();
+        let mut caps = SystemSnapshot::collect();
         let (settings, settings_migrated) = load_or_default_settings(&caps, cli.mode_override);
+        // Re-scan only when the remembered microphone name could change cable selection, so
+        // startup does not pay for a second full device enumeration.
+        let wanted_label = settings.mic_display_name.trim();
+        if !wanted_label.is_empty()
+            && caps.dedicated_mic_pair_label.as_deref() != Some(wanted_label)
+        {
+            caps = SystemSnapshot::collect_with_preferred_mic_label(wanted_label);
+        }
         if settings_migrated && !cli.smoke_test && cli.screenshot_dir.is_none() {
             save_settings(&settings);
         }
@@ -686,22 +740,10 @@ impl LanStreamApp {
                 app.spawn_register_vcam(true);
             }
             app.sync_mic_bridge();
-            if app.caps.elevated && app.settings.audio_device == "mic_auto" {
-                if let Some(ref sec) = app.caps.dedicated_mic_cable {
-                    if sec.is_secondary_cable && !sec.in_use_by_other {
-                        match rename_paired_secondary_mic_for_render(&sec.name, MICRO_PC1_LABEL) {
-                            Ok(true) => {
-                                app.push_log(format!(
-                                    "Đã tự đặt tên đầu thu \"{}\" thành \"{MICRO_PC1_LABEL}\".",
-                                    sec.name
-                                ));
-                                app.caps = SystemSnapshot::collect();
-                            }
-                            Ok(false) => {}
-                            Err(e) => app.push_log(format!("Bỏ qua tự đổi tên micro: {e}")),
-                        }
-                    }
-                }
+            // Only auto-apply on launch when already elevated; otherwise the user triggers
+            // the one-time UAC prompt from the "Áp dụng" button.
+            if app.caps.elevated {
+                app.ensure_mic_name_applied(true);
             }
             {
                 let tx_ts = app.tx.clone();
@@ -928,31 +970,170 @@ impl LanStreamApp {
 
     fn resolved_mic_bridge_target(&self) -> Option<(String, String, bool)> {
         // Returns (render_endpoint_id, display_mic_label, is_secondary_cable)
+        let ep = self.mic_render_endpoint()?;
+        let lbl = if self.settings.audio_device == "mic_auto" {
+            self.caps
+                .dedicated_mic_pair_label
+                .clone()
+                .or_else(|| ep.mic_pair_name.clone())
+                .unwrap_or_else(|| ep.name.clone())
+        } else {
+            ep.mic_pair_name
+                .clone()
+                .unwrap_or_else(|| ep.name.clone())
+        };
+        Some((ep.id.clone(), lbl, ep.is_secondary_cable))
+    }
+
+    /// Render endpoint that carries Machine 1's audio into Machine 2's microphone list.
+    /// `mic_auto` prefers the dedicated secondary cable, then falls back to the primary
+    /// VB-Audio cable so single-cable machines can still expose a named microphone.
+    fn mic_render_endpoint(&self) -> Option<AudioRenderEndpointInfo> {
         match self.settings.audio_device.as_str() {
             "vcam" | "default" | "" => None,
-            "mic_auto" => {
-                let ep = self.caps.dedicated_mic_cable.as_ref()?;
-                let lbl = self
-                    .caps
-                    .dedicated_mic_pair_label
-                    .clone()
-                    .or_else(|| ep.mic_pair_name.clone())
-                    .unwrap_or_else(|| ep.name.clone());
-                Some((ep.id.clone(), lbl, ep.is_secondary_cable))
+            "mic_auto" => self
+                .caps
+                .dedicated_mic_cable
+                .clone()
+                .or_else(|| {
+                    self.caps
+                        .audio_details
+                        .iter()
+                        .find(|e| !e.in_use_by_other && win_native::is_primary_standard_vb_cable(&e.name))
+                        .cloned()
+                }),
+            explicit => self
+                .caps
+                .audio_details
+                .iter()
+                .find(|e| e.name == explicit)
+                .cloned(),
+        }
+    }
+
+    /// Applies the configured microphone name to the Windows capture endpoint so TikTok
+    /// LIVE Studio / OBS list Machine 1's audio under a real microphone name.
+    /// Returns whether the endpoint label actually changed.
+    fn ensure_mic_name_applied(&mut self, silent: bool) -> bool {
+        if self.smoke_mode || self.screenshot.is_some() {
+            return false;
+        }
+        let wanted = self.settings.mic_display_name.trim().to_owned();
+        if wanted.is_empty() {
+            return false;
+        }
+        let Some(ep) = self.mic_render_endpoint() else {
+            return false;
+        };
+        let Some(current) = ep.mic_pair_name.clone() else {
+            return false;
+        };
+        if current.trim() == wanted {
+            return false;
+        }
+        match self.apply_mic_label(&ep.name, Some(&wanted)) {
+            Ok(true) => {
+                self.push_log(format!(
+                    "Đã đặt tên micro Máy 2 thành \"{wanted}\" (TikTok LIVE Studio sẽ thấy tên này)."
+                ));
+                self.caps = SystemSnapshot::collect_with_preferred_mic_label(&wanted);
+                true
             }
-            explicit => {
-                let ep = self
-                    .caps
-                    .audio_details
-                    .iter()
-                    .find(|e| e.name == explicit)?;
-                let lbl = ep
-                    .mic_pair_name
-                    .clone()
-                    .unwrap_or_else(|| ep.name.clone());
-                Some((ep.id.clone(), lbl, ep.is_secondary_cable))
+            Ok(false) => false,
+            Err(e) => {
+                if !silent {
+                    self.banner_error = Some(e);
+                } else {
+                    self.push_log(format!("Chưa đổi được tên micro: {e}"));
+                }
+                false
             }
         }
+    }
+
+    /// Drops the custom label so Windows shows the driver's original name again.
+    fn restore_mic_name(&mut self) {
+        let Some(ep) = self.mic_render_endpoint() else {
+            self.banner_error = Some("Chưa chọn cáp ảo để khôi phục tên micro.".to_owned());
+            return;
+        };
+        match self.apply_mic_label(&ep.name, None) {
+            Ok(_) => {
+                self.push_log(format!(
+                    "Đã khôi phục tên gốc cho micro của \"{}\".",
+                    ep.name
+                ));
+                self.caps = SystemSnapshot::collect();
+            }
+            Err(e) => self.banner_error = Some(e),
+        }
+    }
+
+    /// Runs the rename/restore directly when elevated, otherwise re-launches this app with
+    /// `runas` so the property store commit happens with Administrator rights.
+    fn apply_mic_label(&self, render_name: &str, new_label: Option<&str>) -> Result<bool, String> {
+        if self.caps.elevated {
+            return match new_label {
+                Some(name) => win_native::rename_paired_mic_for_render(render_name, name),
+                None => win_native::restore_paired_mic_for_render(render_name),
+            };
+        }
+        let mut args = vec![format!("--mic-render={render_name}")];
+        match new_label {
+            Some(name) => args.push(format!("--set-mic-name={name}")),
+            None => args.push("--restore-mic-name".to_owned()),
+        }
+        let code = win_native::run_self_elevated(&args)?;
+        match code {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => Err("Windows từ chối đổi tên micro (kiểm tra quyền Quản trị).".to_owned()),
+        }
+    }
+
+    /// Download + launch the official VB-Audio installer so Machine 2 gets a real
+    /// microphone endpoint that TikTok LIVE Studio can select. Downloading happens on a
+    /// worker thread; the elevated launch is done on the UI thread (UAC prompt needs the
+    /// interactive desktop).
+    fn install_virtual_mic(&mut self) {
+        let tx = self.tx.clone();
+        self.push_log(
+            "Đang chuẩn bị mic ảo: tải gói chính thức của VB-Audio (không đóng gói lại)."
+                .to_owned(),
+        );
+        thread::spawn(move || {
+            let progress = {
+                let tx = tx.clone();
+                move |msg: String| {
+                    let _ = tx.send(UiEvent::Log(msg));
+                }
+            };
+            match virtual_mic::prepare_installer(&progress) {
+                Ok(setup) => {
+                    let _ = tx.send(UiEvent::VirtualMicInstallerReady(setup));
+                }
+                Err(e) => {
+                    let _ = tx.send(UiEvent::VirtualMicInstallFailed(e));
+                }
+            }
+        });
+    }
+
+    /// Launches the prepared vendor installer elevated, then reports what to do next.
+    fn launch_virtual_mic_installer(&mut self, setup: &Path) {
+        match win_native::run_file_elevated(&setup.display().to_string(), "") {
+            Ok(()) => {
+                self.push_log(format!(
+                    "Đã mở bộ cài mic ảo VB-Audio: {}. Bấm Install, khởi động lại máy, rồi quay lại đây bấm Quét lại.",
+                    setup.display()
+                ));
+            }
+            Err(e) => {
+                self.record_error_telemetry("VirtualMicLaunchFailed", &e);
+                self.banner_error = Some(e);
+            }
+        }
+        self.caps.virtual_mic = virtual_mic::detect_state();
     }
 
     fn sync_mic_bridge(&mut self) {
@@ -975,8 +1156,9 @@ impl LanStreamApp {
 
     fn spawn_refresh_caps(&mut self) {
         let tx = self.tx.clone();
+        let preferred_label = self.settings.mic_display_name.clone();
         thread::spawn(move || {
-            let caps = SystemSnapshot::collect();
+            let caps = SystemSnapshot::collect_with_preferred_mic_label(&preferred_label);
             let _ = tx.send(UiEvent::CapabilitiesRefreshed(caps));
         });
     }
@@ -1812,6 +1994,14 @@ impl LanStreamApp {
                         self.push_log(msg.clone());
                         self.last_record_summary = Some(msg);
                     }
+                }
+                UiEvent::VirtualMicInstallerReady(setup) => {
+                    self.launch_virtual_mic_installer(&setup);
+                }
+                UiEvent::VirtualMicInstallFailed(e) => {
+                    self.record_error_telemetry("VirtualMicInstallFailed", &e);
+                    self.banner_error = Some(e);
+                    self.caps.virtual_mic = virtual_mic::detect_state();
                 }
             }
         }
@@ -2868,10 +3058,16 @@ impl LanStreamApp {
                         ui.horizontal(|ui| {
                             draw_led(ui, led_col);
                             ui.label(
-                                RichText::new("VB-MicMay1")
-                                    .color(FG)
-                                    .strong()
-                                    .size(11.5),
+                                RichText::new(truncate_text(
+                                    mic_target
+                                        .as_ref()
+                                        .map(|(_, lbl, _)| lbl.as_str())
+                                        .unwrap_or("Micro Máy 1"),
+                                    30,
+                                ))
+                                .color(FG)
+                                .strong()
+                                .size(11.5),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let mute_lbl = if self.settings.mic_muted {
@@ -2944,56 +3140,88 @@ impl LanStreamApp {
                                 .rect_filled(fill_rect, Rounding::same(0.0), fill_col);
                         }
 
-                        if let Some((_, ref lbl, is_secondary)) = mic_target {
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                if is_secondary && !lbl.starts_with(MICRO_PC1_LABEL) {
-                                    if compact_button(ui, "Đổi tên VB-MicMay1", false, true)
-                                        .clicked()
-                                    {
-                                        if let Some(ref ep) = self.caps.dedicated_mic_cable {
-                                            match rename_paired_secondary_mic_for_render(
-                                                &ep.name,
-                                                MICRO_PC1_LABEL,
-                                            ) {
-                                                Ok(_) => {
-                                                    self.push_log(
-                                                        "Đã đổi tên micro cáp ảo thứ 2 thành \"VB-MicMay1\"."
-                                                            .to_owned(),
-                                                    );
-                                                    self.spawn_refresh_caps();
-                                                }
-                                                Err(e) => self.banner_error = Some(e),
-                                            }
-                                        }
-                                    }
-                                }
-                                if compact_button(ui, "Quét lại", false, true).clicked() {
-                                    self.spawn_refresh_caps();
-                                }
-                            });
-                        } else {
-                            ui.add_space(4.0);
+                        if let Some((_, ref lbl, _)) = mic_target {
+                            ui.add_space(5.0);
                             ui.label(
-                                RichText::new(
-                                    "Chưa thấy cáp ảo thứ 2 rảnh (CABLE Input đang có ứng dụng khác dùng). Cài VB-Audio Hi-Fi Cable miễn phí để tách riêng VB-MicMay1.",
-                                )
-                                .color(AMBER)
-                                .size(10.5),
+                                RichText::new(format!("Tên TikTok thấy: {lbl}"))
+                                    .color(FG_DIM)
+                                    .size(10.5),
                             );
                             ui.add_space(3.0);
                             ui.horizontal(|ui| {
-                                if compact_button(ui, "Tải Hi-Fi Cable", false, true).clicked() {
-                                    if let Err(e) =
-                                        open_external_https_url(HIFI_CABLE_DOWNLOAD_URL)
-                                    {
-                                        self.banner_error = Some(e);
-                                    }
+                                ui.label(RichText::new("Tên micro").color(FG_DIM).size(11.0));
+                                let resp = ui.add(
+                                    TextEdit::singleline(&mut self.settings.mic_display_name)
+                                        .hint_text(default_mic_display_name())
+                                        .desired_width((ui.available_width() - 150.0).max(140.0)),
+                                );
+                                if resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(Key::Enter))
+                                {
+                                    save_settings(&self.settings);
+                                    self.ensure_mic_name_applied(false);
+                                }
+                                if compact_button(ui, "Áp dụng", true, true).clicked() {
+                                    save_settings(&self.settings);
+                                    self.ensure_mic_name_applied(false);
+                                }
+                            });
+                            ui.add_space(3.0);
+                            ui.horizontal(|ui| {
+                                if compact_button(ui, "Khôi phục tên gốc", false, true).clicked() {
+                                    self.restore_mic_name();
                                 }
                                 if compact_button(ui, "Quét lại", false, true).clicked() {
                                     self.spawn_refresh_caps();
                                 }
                             });
+                            if !self.caps.elevated {
+                                ui.add_space(3.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Đổi tên micro cần quyền Quản trị: Windows sẽ hỏi UAC một lần.",
+                                    )
+                                    .color(FG_MUTE)
+                                    .size(10.5),
+                                );
+                            }
+                        } else {
+                            ui.add_space(4.0);
+                            let (msg, col) = match self.caps.virtual_mic {
+                                virtual_mic::VirtualMicState::Missing => (
+                                    "Máy 2 chưa có mic ảo. Bấm Cài mic ảo để app tự tải và cài driver chính thức của VB-Audio (cần quyền Admin và một lần khởi động lại).",
+                                    AMBER,
+                                ),
+                                virtual_mic::VirtualMicState::DriverInstalledRebootPending => (
+                                    "Đã cài driver mic ảo nhưng Windows chưa tạo thiết bị. Hãy khởi động lại máy rồi bấm Quét lại.",
+                                    AMBER,
+                                ),
+                                virtual_mic::VirtualMicState::Ready => (
+                                    "Đã có driver mic ảo nhưng đang bận. Đóng ứng dụng khác đang dùng cáp ảo rồi bấm Quét lại.",
+                                    AMBER,
+                                ),
+                            };
+                            ui.label(RichText::new(msg).color(col).size(10.5));
+                            ui.add_space(3.0);
+                            ui.horizontal(|ui| {
+                                if self.caps.virtual_mic
+                                    == virtual_mic::VirtualMicState::Missing
+                                    && primary_button(ui, "Cài mic ảo", true).clicked()
+                                {
+                                    self.install_virtual_mic();
+                                }
+                                if compact_button(ui, "Quét lại", false, true).clicked() {
+                                    self.spawn_refresh_caps();
+                                }
+                            });
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(
+                                    "Driver VB-CABLE của VB-Audio (donationware). LANStream chỉ tải gói gốc từ vb-audio.com và chạy bộ cài của tác giả.",
+                                )
+                                .color(FG_MUTE)
+                                .size(9.5),
+                            );
                         }
                     });
                 }
@@ -3732,8 +3960,31 @@ fn format_duration_hms(secs: u64) -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
+/// Elevation helper used by the UI: re-runs this executable as Administrator with a
+/// one-shot `--set-mic-name=` / `--restore-mic-name` action so the microphone label can be
+/// committed to the HKLM MMDevices property store (the same path Windows Settings uses).
+fn run_elevated_mic_action(cli: &CliArgs) -> i32 {
+    let Some(render) = cli.mic_render_endpoint.as_deref() else {
+        return 2;
+    };
+    let result = if let Some(name) = cli.set_mic_name.as_deref() {
+        win_native::rename_paired_mic_for_render(render, name)
+    } else {
+        win_native::restore_paired_mic_for_render(render)
+    };
+    match result {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(_) => 3,
+    }
+}
+
 fn main() {
     let cli = parse_cli();
+    if cli.set_mic_name.is_some() || cli.restore_mic_name {
+        let code = run_elevated_mic_action(&cli);
+        std::process::exit(code);
+    }
     if cli.send_diag_test {
         let caps = SystemSnapshot::collect();
         let vcam_tel = lanstream_shm::peek_default_video_telemetry();

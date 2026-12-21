@@ -259,6 +259,7 @@ extern "system" {
         lpData: *const u8,
         cbData: u32,
     ) -> i32;
+    fn RegDeleteValueW(hKey: isize, lpValueName: *const u16) -> i32;
     fn RegCloseKey(hKey: isize) -> i32;
 }
 
@@ -1013,14 +1014,22 @@ fn secondary_cable_priority(name: &str) -> u8 {
 
 pub fn pick_preferred_dedicated_mic_cable(
     endpoints: &[AudioRenderEndpointInfo],
+    preferred_label: &str,
 ) -> Option<AudioRenderEndpointInfo> {
-    // Keep the previously named cable paired across rescans and restarts.
-    if let Some(ep) = endpoints.iter().find(|ep| {
-        ep.is_secondary_cable && ep.mic_pair_name.as_deref()
-            .and_then(split_endpoint_adapter)
-            .is_some_and(|(desc, _)| desc == crate::MICRO_PC1_LABEL)
-    }) {
-        return Some(ep.clone());
+    // Keep the previously renamed cable paired across rescans and restarts. Matches any
+    // virtual cable (primary VB-Audio included) because machines with a single cable still
+    // rename that one to present Machine 1's audio as their microphone.
+    let wanted = preferred_label.trim();
+    if !wanted.is_empty() {
+        if let Some(ep) = endpoints.iter().find(|ep| {
+            ep.is_virtual_cable
+                && ep
+                    .mic_pair_name
+                    .as_deref()
+                    .is_some_and(|name| name.trim() == wanted)
+        }) {
+            return Some(ep.clone());
+        }
     }
     if let Some(ep) = endpoints
         .iter()
@@ -1214,8 +1223,17 @@ pub fn list_audio_render_endpoints() -> Vec<String> {
         .collect()
 }
 
-pub fn list_audio_capture_endpoints_detailed() -> Vec<(String, String, String)> {
-    // Returns (id, device_desc, interface_friendly_name)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioCaptureEndpointInfo {
+    pub id: String,
+    pub desc: String,
+    pub interface: String,
+    /// Full label Windows shows to applications (`PKEY_Device_FriendlyName`).
+    /// Equals `"<desc> (<interface>)"` unless the user overrode it.
+    pub friendly_name: String,
+}
+
+pub fn list_audio_capture_endpoints_info() -> Vec<AudioCaptureEndpointInfo> {
     let mut out = Vec::new();
     unsafe {
         let co = CoInitializeEx(null(), 0x0);
@@ -1244,17 +1262,28 @@ pub fn list_audio_capture_endpoints_detailed() -> Vec<(String, String, String)> 
                             let open_props: extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
                                 std::mem::transmute(*d_vt.add(4));
                             let mut store: *mut c_void = null_mut();
-                            let (desc, iface) = if open_props(dev, 0, &mut store) >= 0 && !store.is_null() {
-                                let d = mmdevice_prop_string(store, &PKEY_DEVICE_DESC).unwrap_or_default();
-                                let iface_name = mmdevice_prop_string(store, &PKEY_DEVICE_INTERFACE_FRIENDLY_NAME)
-                                    .unwrap_or_default();
-                                com_release(store);
-                                (d, iface_name)
-                            } else {
-                                (String::new(), String::new())
-                            };
+                            let (desc, iface, friendly) =
+                                if open_props(dev, 0, &mut store) >= 0 && !store.is_null() {
+                                    let d = mmdevice_prop_string(store, &PKEY_DEVICE_DESC)
+                                        .unwrap_or_default();
+                                    let iface_name =
+                                        mmdevice_prop_string(store, &PKEY_DEVICE_INTERFACE_FRIENDLY_NAME)
+                                            .unwrap_or_default();
+                                    let friendly =
+                                        mmdevice_prop_string(store, &PKEY_DEVICE_FRIENDLY_NAME)
+                                            .unwrap_or_default();
+                                    com_release(store);
+                                    (d, iface_name, friendly)
+                                } else {
+                                    (String::new(), String::new(), String::new())
+                                };
                             if !id.is_empty() {
-                                out.push((id, desc, iface));
+                                out.push(AudioCaptureEndpointInfo {
+                                    id,
+                                    desc,
+                                    interface: iface,
+                                    friendly_name: friendly,
+                                });
                             }
                             com_release(dev);
                         }
@@ -1269,6 +1298,14 @@ pub fn list_audio_capture_endpoints_detailed() -> Vec<(String, String, String)> 
         }
     }
     out
+}
+
+pub fn list_audio_capture_endpoints_detailed() -> Vec<(String, String, String)> {
+    // Returns (id, device_desc, interface_friendly_name)
+    list_audio_capture_endpoints_info()
+        .into_iter()
+        .map(|e| (e.id, e.desc, e.interface))
+        .collect()
 }
 
 pub fn extract_mmdevice_guid(endpoint_id: &str) -> Option<String> {
@@ -1290,9 +1327,17 @@ pub fn capture_matches_render_adapter(render_name: &str, capture_iface: &str) ->
     !r_low.is_empty() && r_low == c_low
 }
 
-/// Renames a Windows Core Audio Capture endpoint label (`PKEY_Device_DeviceDesc`)
-/// using standard Administrator `KEY_SET_VALUE` rights on its MMDevices `Properties` key.
-/// Never modifies ACLs or ownership.
+/// Overrides a Windows Core Audio Capture endpoint display label through the
+/// `PKEY_Device_FriendlyName` property (`{a45c254e-...},14`).
+///
+/// Writing `PKEY_Device_DeviceDesc` (pid 2) is not enough: Windows still composes
+/// the visible name as `"<desc> (<adapter>)"`, so a renamed virtual cable keeps
+/// showing up as `"CABLE Output (VB-Audio Virtual Cable)"` and TikTok/OBS cannot
+/// tell it apart from the raw VB cable. `FriendlyName` replaces the whole string.
+///
+/// Prefers `IPropertyStore::SetValue + Commit` (the same path as the Windows sound
+/// settings dialog, applies without a reboot) and falls back to a direct
+/// `KEY_SET_VALUE` write on the MMDevices `Properties` key. Never touches ACLs.
 pub fn rename_audio_capture_endpoint_by_id(
     capture_id: &str,
     new_label: &str,
@@ -1301,6 +1346,111 @@ pub fn rename_audio_capture_endpoint_by_id(
     if trimmed.is_empty() {
         return Err("Tên micro không được để trống.".to_owned());
     }
+    match rename_capture_endpoint_via_property_store(capture_id, trimmed) {
+        Ok(changed) => Ok(changed),
+        Err(store_err) => rename_audio_capture_endpoint_via_registry(capture_id, trimmed)
+            .map_err(|reg_err| format!("{reg_err} (PropertyStore: {store_err})")),
+    }
+}
+
+/// Canonical Core Audio rename: open the endpoint with `STGM_READWRITE`, set
+/// `PKEY_Device_FriendlyName`, commit. Requires Administrator on stock Windows.
+fn rename_capture_endpoint_via_property_store(
+    capture_id: &str,
+    new_label: &str,
+) -> Result<bool, String> {
+    let co = unsafe { CoInitializeEx(null(), 0x0) };
+    let need_uninit = co == 0 || co == 1;
+    let result = unsafe { rename_capture_endpoint_property_store_impl(capture_id, new_label) };
+    if need_uninit {
+        unsafe { CoUninitialize() };
+    }
+    result
+}
+
+unsafe fn rename_capture_endpoint_property_store_impl(
+    capture_id: &str,
+    new_label: &str,
+) -> Result<bool, String> {
+    const STGM_READWRITE: u32 = 0x0000_0002;
+    const VT_LPWSTR: u16 = 31;
+    const PKEY_FRIENDLY_NAME: PropertyKey = PKEY_DEVICE_FRIENDLY_NAME;
+    let id_w = to_wide(capture_id);
+
+    let mut enumerator: *mut c_void = null_mut();
+    if CoCreateInstance(&MMDEV_CLSID_ENUM, null(), 0x17, &MMDEV_IID_ENUM, &mut enumerator) < 0
+        || enumerator.is_null()
+    {
+        return Err("Không tạo được MMDeviceEnumerator.".to_owned());
+    }
+    let e_vt = *(enumerator as *const *const *const c_void);
+    let get_device: extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> i32 =
+        std::mem::transmute(*e_vt.add(5));
+    let mut dev: *mut c_void = null_mut();
+    let hr_dev = get_device(enumerator, id_w.as_ptr(), &mut dev);
+    com_release(enumerator);
+    if hr_dev < 0 || dev.is_null() {
+        return Err(format!("Không mở được thiết bị thu (hr=0x{:08X}).", hr_dev as u32));
+    }
+    let d_vt = *(dev as *const *const *const c_void);
+    let open_props: extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+        std::mem::transmute(*d_vt.add(4));
+    let mut store: *mut c_void = null_mut();
+    let hr_store = open_props(dev, STGM_READWRITE, &mut store);
+    if hr_store < 0 || store.is_null() {
+        com_release(dev);
+        return Err(format!(
+            "Không mở được PropertyStore ghi (hr=0x{:08X}).",
+            hr_store as u32
+        ));
+    }
+    let s_vt = *(store as *const *const *const c_void);
+    let get_value: extern "system" fn(*mut c_void, *const PropertyKey, *mut PropVariant) -> i32 =
+        std::mem::transmute(*s_vt.add(5));
+    let set_value: extern "system" fn(*mut c_void, *const PropertyKey, *const PropVariant) -> i32 =
+        std::mem::transmute(*s_vt.add(6));
+    let commit: extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(*s_vt.add(7));
+
+    let mut current: PropVariant = zeroed();
+    let hr_cur = get_value(store, &PKEY_FRIENDLY_NAME, &mut current);
+    let already = hr_cur >= 0
+        && current.vt == VT_LPWSTR
+        && current.val1 != 0
+        && from_wide_ptr(current.val1 as *const u16) == new_label;
+    if hr_cur >= 0 {
+        PropVariantClear(&mut current);
+    }
+    if already {
+        com_release(store);
+        com_release(dev);
+        return Ok(false);
+    }
+
+    let mut name_w: Vec<u16> = new_label.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut pv: PropVariant = zeroed();
+    pv.vt = VT_LPWSTR;
+    pv.val1 = name_w.as_mut_ptr() as usize;
+    let hr_set = set_value(store, &PKEY_FRIENDLY_NAME, &pv);
+    if hr_set < 0 {
+        com_release(store);
+        com_release(dev);
+        return Err(format!("SetValue thất bại (hr=0x{:08X}).", hr_set as u32));
+    }
+    let hr_commit = commit(store);
+    com_release(store);
+    com_release(dev);
+    if hr_commit < 0 {
+        return Err(format!("Commit thất bại (hr=0x{:08X}).", hr_commit as u32));
+    }
+    Ok(true)
+}
+
+const FRIENDLY_NAME_REG_VALUE: &str = "{a45c254e-df1c-4efd-8020-67d146a850e0},14";
+
+fn rename_audio_capture_endpoint_via_registry(
+    capture_id: &str,
+    trimmed: &str,
+) -> Result<bool, String> {
     let guid = extract_mmdevice_guid(capture_id)
         .ok_or_else(|| format!("Không phân tích được GUID của thiết bị: {capture_id}"))?;
     const HKEY_LOCAL_MACHINE: isize = -2147483646;
@@ -1312,7 +1462,7 @@ pub fn rename_audio_capture_endpoint_by_id(
         r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture\{guid}\Properties"
     );
     let subkey_w = to_wide(&subkey);
-    let val_name_w = to_wide("{a45c254e-df1c-4efd-8020-67d146a850e0},2");
+    let val_name_w = to_wide(FRIENDLY_NAME_REG_VALUE);
     let data_w = to_wide(trimmed);
 
     unsafe {
@@ -1379,25 +1529,157 @@ pub fn rename_audio_capture_endpoint_by_id(
     }
 }
 
+/// Windows renders an endpoint as `"<DeviceDesc> (<adapter>)"` when no explicit
+/// `PKEY_Device_FriendlyName` override exists. Kept as a pure helper so the restore path and
+/// the UI agree, and so it can be unit tested without a real device.
+pub fn compose_endpoint_label(desc: &str, interface: &str) -> String {
+    let desc = desc.trim();
+    let interface = interface.trim();
+    if desc.is_empty() {
+        return interface.to_owned();
+    }
+    if interface.is_empty() {
+        return desc.to_owned();
+    }
+    format!("{desc} ({interface})")
+}
+
+/// Restores the Windows-composed label (`"<desc> (<adapter>)"`) by writing it back through
+/// the same property store, so the change applies immediately without a reboot.
+pub fn restore_audio_capture_endpoint_name(capture_id: &str) -> Result<bool, String> {
+    let Some(cap) = list_audio_capture_endpoints_info()
+        .into_iter()
+        .find(|c| c.id == capture_id)
+    else {
+        return Err("Không tìm thấy micro cần khôi phục tên.".to_owned());
+    };
+    let composed = compose_endpoint_label(&cap.desc, &cap.interface);
+    if composed.trim().is_empty() {
+        return Err("Không xác định được tên gốc của micro.".to_owned());
+    }
+    rename_audio_capture_endpoint_by_id(capture_id, &composed)
+}
+
+/// Resolves the capture endpoint id that carries audio for `render_name`.
+pub fn find_capture_endpoint_id_for_render(render_name: &str) -> Result<String, String> {
+    let captures = list_audio_capture_endpoints_detailed();
+    captures
+        .into_iter()
+        .find(|(_, _, iface)| capture_matches_render_adapter(render_name, iface))
+        .map(|(id, _, _)| id)
+        .ok_or_else(|| format!("Không tìm thấy đầu micro tương ứng với \"{render_name}\"."))
+}
+
 /// Finds the capture endpoint paired with a virtual-cable render endpoint and renames it.
-/// Never touches primary `VB-Audio Virtual Cable` (`TRUONGPHATDPI`).
-pub fn rename_paired_secondary_mic_for_render(
+///
+/// Supports both the dedicated secondary cable and the primary `VB-Audio Virtual Cable`.
+/// Renaming the primary capture endpoint is what lets Machine 2 present Machine 1's audio
+/// as its own microphone (e.g. `Micro May 1`) to TikTok LIVE Studio / OBS, instead of the
+/// generic `CABLE Output (VB-Audio Virtual Cable)` label that looks like the raw VB device.
+pub fn rename_paired_mic_for_render(
     render_name: &str,
     new_label: &str,
 ) -> Result<bool, String> {
-    if !is_secondary_virtual_cable_render(render_name) {
-        return Err("Chỉ tự đổi tên cho cáp ảo thứ 2 riêng biệt (không chạm cáp chính).".to_owned());
+    if !is_secondary_virtual_cable_render(render_name) && !is_primary_standard_vb_cable(render_name)
+    {
+        return Err("Chỉ đổi tên cho micro cáp ảo (VB-Audio Virtual / Hi-Fi / Cable A-D).".to_owned());
     }
-    let captures = list_audio_capture_endpoints_detailed();
-    let Some((cap_id, _desc, _iface)) = captures
-        .into_iter()
-        .find(|(_, _, iface)| capture_matches_render_adapter(render_name, iface))
-    else {
-        return Err(format!(
-            "Không tìm thấy đầu micro tương ứng với \"{render_name}\"."
-        ));
-    };
+    let cap_id = find_capture_endpoint_id_for_render(render_name)?;
     rename_audio_capture_endpoint_by_id(&cap_id, new_label)
+}
+
+/// Restores the Windows-composed name of the capture endpoint paired with `render_name`.
+pub fn restore_paired_mic_for_render(render_name: &str) -> Result<bool, String> {
+    let cap_id = find_capture_endpoint_id_for_render(render_name)?;
+    restore_audio_capture_endpoint_name(&cap_id)
+}
+
+/// Whether an HKLM subkey exists (used to detect an installed-but-not-yet-live driver).
+pub fn hklm_key_exists(subkey: &str) -> bool {
+    const HKEY_LOCAL_MACHINE: isize = -2147483646;
+    const KEY_READ: u32 = 0x20019;
+    let subkey_w = to_wide(subkey);
+    unsafe {
+        let mut h_key: isize = 0;
+        let rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey_w.as_ptr(), 0, KEY_READ, &mut h_key);
+        if rc == 0 {
+            RegCloseKey(h_key);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Opens a file with `ShellExecuteExW(..., "runas", ...)`, i.e. asks Windows for an elevated
+/// launch while the app itself stays unelevated.
+pub fn run_file_elevated(file: &str, params: &str) -> Result<(), String> {
+    let verb = to_wide("runas");
+    let file_w = to_wide(file);
+    let params_w = to_wide(params);
+    unsafe {
+        let mut sei: ShellExecuteInfoW = zeroed();
+        sei.cbSize = size_of::<ShellExecuteInfoW>() as u32;
+        sei.fMask = 0x0000_0040; // SEE_MASK_NOCLOSEPROCESS
+        sei.lpVerb = verb.as_ptr();
+        sei.lpFile = file_w.as_ptr();
+        sei.lpParameters = if params.is_empty() {
+            null()
+        } else {
+            params_w.as_ptr()
+        };
+        sei.nShow = 1; // SW_SHOWNORMAL: the vendor installer needs to be visible
+        if ShellExecuteExW(&mut sei) == 0 {
+            return Err("Đã hủy cấp quyền Quản trị (UAC).".to_owned());
+        }
+        if !sei.hProcess.is_null() {
+            CloseHandle(sei.hProcess);
+        }
+    }
+    Ok(())
+}
+
+/// Relaunches this executable through `ShellExecuteExW(..., "runas", ...)` so the requested
+/// elevated action can run, waiting for it to finish. Returns the child's exit code.
+pub fn run_self_elevated(args: &[String]) -> Result<u32, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Không lấy được đường dẫn LANStream.exe: {e}"))?;
+    let exe_w = to_wide(&exe.display().to_string());
+    let verb = to_wide("runas");
+    let params = args
+        .iter()
+        .map(|a| quote_command_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let params_w = to_wide(&params);
+    unsafe {
+        let mut sei: ShellExecuteInfoW = zeroed();
+        sei.cbSize = size_of::<ShellExecuteInfoW>() as u32;
+        sei.fMask = 0x0000_0040; // SEE_MASK_NOCLOSEPROCESS
+        sei.lpVerb = verb.as_ptr();
+        sei.lpFile = exe_w.as_ptr();
+        sei.lpParameters = params_w.as_ptr();
+        sei.nShow = 0; // SW_HIDE
+        if ShellExecuteExW(&mut sei) == 0 || sei.hProcess.is_null() {
+            return Err("Đã hủy cấp quyền Quản trị (UAC).".to_owned());
+        }
+        let waited = WaitForSingleObject(sei.hProcess, 30_000);
+        let mut exit_code = 1u32;
+        let _ = GetExitCodeProcess(sei.hProcess, &mut exit_code);
+        CloseHandle(sei.hProcess);
+        if waited != 0 {
+            return Err("Thao tác cần quyền Quản trị quá thời gian chờ.".to_owned());
+        }
+        Ok(exit_code)
+    }
+}
+
+fn quote_command_arg(arg: &str) -> String {
+    if arg.is_empty() || arg.contains(' ') || arg.contains('"') {
+        format!("\"{}\"", arg.replace('"', ""))
+    } else {
+        arg.to_owned()
+    }
 }
 
 pub fn open_external_https_url(url: &str) -> Result<(), String> {
@@ -2809,27 +3091,30 @@ mod tests {
         assert!(is_secondary_virtual_cable_render(&cable_a_free.name));
 
         // When only primary CABLE Input exists and TRUONGPHATDPI holds it, return None.
-        assert!(pick_preferred_dedicated_mic_cable(&[primary_busy.clone()]).is_none());
+        assert!(pick_preferred_dedicated_mic_cable(&[primary_busy.clone()], "").is_none());
         let mut named = hifi_free.clone();
-        named.mic_pair_name = Some("VB-MicMay1 (VB-Audio Hi-Fi Cable)".to_owned());
+        named.mic_pair_name = Some("VB-MicMay1".to_owned());
         assert_eq!(
-            pick_preferred_dedicated_mic_cable(&[cable_a_free.clone(), named.clone()])
+            pick_preferred_dedicated_mic_cable(&[cable_a_free.clone(), named.clone()], "VB-MicMay1")
                 .map(|ep| ep.id),
             Some(named.id)
         );
         // Secondary cables win over even a free primary cable; CABLE-A wins over Hi-Fi.
         assert_eq!(
-            pick_preferred_dedicated_mic_cable(&[primary_free.clone(), hifi_free.clone()])
+            pick_preferred_dedicated_mic_cable(&[primary_free.clone(), hifi_free.clone()], "")
                 .map(|e| e.name),
             Some(hifi_free.name.clone())
         );
         assert_eq!(
-            pick_preferred_dedicated_mic_cable(&[primary_busy, hifi_free, cable_a_free.clone()])
-                .map(|e| e.name),
+            pick_preferred_dedicated_mic_cable(
+                &[primary_busy, hifi_free, cable_a_free.clone()],
+                ""
+            )
+            .map(|e| e.name),
             Some(cable_a_free.name.clone())
         );
         assert_eq!(
-            pick_preferred_dedicated_mic_cable(&[primary_free]).map(|e| e.name),
+            pick_preferred_dedicated_mic_cable(&[primary_free], "").map(|e| e.name),
             Some("CABLE Input (VB-Audio Virtual Cable)".to_owned())
         );
         assert_eq!(
@@ -2844,5 +3129,23 @@ mod tests {
             "Hi-Fi Cable Input (VB-Audio Hi-Fi Cable)",
             "VB-Audio Virtual Cable"
         ));
+    }
+
+    #[test]
+    fn compose_endpoint_label_matches_windows_naming() {
+        assert_eq!(
+            compose_endpoint_label("CABLE Output", "VB-Audio Virtual Cable"),
+            "CABLE Output (VB-Audio Virtual Cable)"
+        );
+        assert_eq!(compose_endpoint_label("CABLE Output", ""), "CABLE Output");
+        assert_eq!(
+            compose_endpoint_label("", "VB-Audio Virtual Cable"),
+            "VB-Audio Virtual Cable"
+        );
+        assert_eq!(compose_endpoint_label("  ", "  "), "");
+        assert_eq!(
+            compose_endpoint_label(" Microphone ", " UGREEN USB MIC "),
+            "Microphone (UGREEN USB MIC)"
+        );
     }
 }

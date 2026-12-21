@@ -98,6 +98,26 @@ Set-Location "C:\Users\Administrator\Desktop\lanstream"
   - **Khong bao gio** xoa Pin 1 (`Audio` `PIN_CATEGORY_CAPTURE`) tren `CLSID_LANSTREAM_VIDEO` vi OBS / TikTok LIVE Studio can pin nay de chon `Audio capture -> LANStream Capture Card`.
   - **Khong bao gio** `taskkill` cac tien trinh cua TikTok (`TikTok LIVE Studio.exe`, `MediaSDK_Server.exe`, `dshow_server.exe`) trong app hay installer `installer.nsi`. `installer.nsi` da co co che xoay ten `.old`..`.old4` cho `lanstream_vcam64.dll` de cai nong ma khong mat luong Live.
 
+### He thong con 3b: Micro ao "Micro May 1" (`src/virtual_mic.rs`, `src/mic_bridge.rs`, `src/win_native.rs`)
+
+- **Muc tieu:** May 2 nhan tieng May 1 va hien voi TikTok LIVE Studio / OBS nhu mot micro that mang ten nguoi dung dat (vd `Mic May 1`), khong con lan voi `CABLE Output (VB-Audio Virtual Cable)`.
+- **Vi sao phai dung driver:** Windows Core Audio chi liet ke capture endpoint do driver kernel-mode co chu ky Microsoft tao ra. App user-mode **khong the** tu dang ky mot micro moi; DirectShow filter `CLSID_LANSTREAM_AUDIO` chi OBS thay, TikTok liet ke qua `AudioDeviceEnumeratorWin` nen khong thay. Vi vay phai cai VB-Cable (donationware).
+- **Tai/cai trong app (`src/virtual_mic.rs`):**
+  - `VB_CABLE_PACK_URLS` chi `https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip` (fallback Pack43); `is_trusted_pack_url` chi cho host `download.vb-audio.com` / `vb-audio.com` (chan `vb-audio.com.evil.example`).
+  - Tai bang `win_native::winhttp_download_to_file` -> kiem `PK\x03\x04` -> giai nen bang `tar.exe -xf` (fallback `powershell Expand-Archive`) -> kiem `VBCABLE_Setup_x64.exe` + `vbMmeCable64_win10.inf` + `vbaudio_cable64_win10.sys` + header `MZ` -> `win_native::run_file_elevated` (UAC) mo dung bo cai cua VB-Audio.
+  - **Tuyet doi khong** dong goi lai/patch/sua driver: license VB-Audio cho phep phat tan goi "AS IS" va cai im lang, nhung **khong** cho nhung vao quy trinh cai dat cua phan mem khac khi chua co thoa thuan. App chi tai ban goc va chay setup cua tac gia, co ghi cong VB-Audio trong UI.
+  - Trang thai: `VirtualMicState::{Ready, DriverInstalledRebootPending, Missing}`; `Missing` -> hien nut **Cai mic ao**; key `HKLM\SOFTWARE\VB-Audio` co nhung chua co endpoint -> can reboot.
+- **Doi ten endpoint (`src/win_native.rs`):**
+  - `rename_audio_capture_endpoint_by_id` ghi **`PKEY_Device_FriendlyName`** (`{a45c254e-df1c-4efd-8020-67d146a850e0},14`), uu tien `IPropertyStore::SetValue + Commit` (giong Windows Settings, co hieu luc ngay), fallback ghi truc tiep registry.
+  - **Khong** ghi `PKEY_Device_DeviceDesc` (pid 2): Windows van ghep `"<desc> (<adapter>)"` nen ten bi lan voi VB.
+  - `rename_paired_mic_for_render` ho tro **ca cap chinh lan cap phu** (may chi co 1 cap van doi ten duoc).
+  - Chua elevated -> `run_self_elevated(["--mic-render=...", "--set-mic-name=..."])` xin UAC mot lan; `--restore-mic-name` tra ve ten goc.
+  - `compose_endpoint_label(desc, iface)` dung chung cho UI va duong khoi phuc.
+- **Bridge am thanh (`src/mic_bridge.rs`):** WASAPI render vao cap ao, gain `0..300%` soft-limit, peak meter; dong thoi `set_vcam_pin_muted` de Pin 1 cua Capture Card khong phat trung.
+- **Cho cam sua sai:**
+  - Khong doi ten micro sang ten lam mat kha nang nhan dien (vd chua `VB-Audio`) neu con phu thuoc `capture_matches_render_adapter` — ham nay match theo **interface** (`{b3f8fa53-...},6`), khong theo ten hien thi, nen doi FriendlyName an toan.
+  - Khong auto-rename khi dang chay `--smoke-test` / `--screenshot-test`.
+
 ### He thong con 4: Ghi Hinh FHD Khong Gioi Han & Kho Luu Tru NAS (`src/recorder.rs`, `src/fmp4.rs`, `src/aac_mft.rs`, `nas-linux/`)
 
 - **Ghi hinh `0%` nen lai (`Recorder`):**
