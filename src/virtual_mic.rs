@@ -1,46 +1,58 @@
 #![allow(non_snake_case)]
 
-//! One-click setup of the virtual microphone ("Micro Máy 1") Machine 2 presents to
+//! One-click setup of the virtual microphone ("Mic Máy 1") Machine 2 presents to
 //! TikTok LIVE Studio / OBS.
 //!
 //! Why a driver is required
 //! ------------------------
 //! Windows Core Audio only surfaces *capture endpoints* created by kernel-mode audio
 //! drivers signed by Microsoft. A user-mode app cannot add an entry to the Microphone list
-//! of WASAPI/Core Audio consumers (TikTok enumerates via `AudioDeviceEnumeratorWin`, OBS
-//! via Core Audio too), and our in-proc DirectShow filter is invisible to them.
+//! of WASAPI/Core Audio consumers (TikTok enumerates via `AudioDeviceEnumeratorWin`, OBS via
+//! Core Audio), and our in-proc DirectShow filter is invisible to them.
 //!
-//! So the only practical path is the VB-Audio Virtual Cable driver, which Windows already
-//! treats as a real playback + capture pair. This module makes that a single click:
-//! download the *unmodified official* package from vb-audio.com over HTTPS, sanity-check
-//! it, unpack it locally, and run the vendor's own `VBCABLE_Setup_x64.exe` elevated.
-//! We never repack, patch or embed the driver (that would violate VB-Audio's redistribution
-//! terms); we only fetch and launch what VB-Audio publishes.
+//! Why Hi-Fi Cable instead of plain VB-CABLE
+//! -----------------------------------------
+//! TikTok LIVE Studio's RTC engine ships a hard-coded `silent_devices` blacklist that
+//! contains `CABLE Input (VB-Audio Virtual Cable)` and `CABLE Output (VB-Audio Virtual
+//! Cable)`. Any endpoint whose name matches is disabled in its audio mixer no matter which
+//! application holds it. Plain VB-CABLE only ever creates that one kit, and the driver
+//! refuses a second instance (`SetupDiCreateDeviceInfo` -> 0xE0000205), so there is no way
+//! to expose a *selectable* microphone through it.
 //!
-//! After the driver is installed the app renames the capture endpoint to the user's chosen
-//! name (`rename_paired_mic_for_render`) so TikTok lists it as e.g. `Mic May 1` instead of
-//! the generic `CABLE Output (VB-Audio Virtual Cable)`.
+//! VB-Audio **Hi-Fi Cable** is a separate free product whose endpoints are named
+//! `Hi-Fi Cable Input/Output (VB-Audio Hi-Fi Cable)`, which the blacklist does not match.
+//! Installing it gives LANStream a private cable for Machine 1's audio while TikTok sees a
+//! normal, selectable microphone.
+//!
+//! What this module does
+//! ---------------------
+//! Downloads the *unmodified official* package from vb-audio.com over HTTPS, sanity-checks
+//! it, unpacks it locally, and runs the vendor's own elevated setup. We never repack, patch
+//! or embed the driver (that would violate VB-Audio's redistribution terms).
 
-use crate::win_native;
+use crate::win_native::{self, AudioRenderEndpointInfo};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Official VB-CABLE driver packs, newest first. Kept as a list so a retired pack can fall
-/// through to the previous one instead of failing the install.
-pub const VB_CABLE_PACK_URLS: [&str; 2] = [
-    "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip",
-    "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack43.zip",
-];
+/// Official VB-Audio packages, newest first.
+pub const HIFI_CABLE_PACK_URL: &str =
+    "https://download.vb-audio.com/Download_CABLE/HiFiCableAsioBridgeSetup_v1007.zip";
+pub const VB_CABLE_PACK_URL: &str =
+    "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip";
 
-/// SHA-256 of the Pack 46 archive at the time this code was written. Used as a *bonus*
-/// integrity check: a mismatch is logged but not fatal, because VB-Audio ships new packs
-/// under the same URL and a hard pin would silently break the installer forever.
+/// SHA-256 of the archives at the time this code was written. Used as a *bonus* integrity
+/// check: a mismatch is logged but not fatal, because VB-Audio ships new packs under the same
+/// URL and a hard pin would silently break the installer forever.
+pub const HIFI_CABLE_PACK_SHA256_KNOWN: &str =
+    "3ecf204bfd8579d36bb918f9856eb1eaddd49c75146f5e8a8f59dcb8375ae89a";
 pub const VB_CABLE_PACK_SHA256_KNOWN: &str =
     "bc44e8974191a5a2427d6c979e2dab08dbb09925f3f435dfa2f0ba3e45b6eb90";
 
-const SETUP_EXE_NAME: &str = "VBCABLE_Setup_x64.exe";
+/// Files that must be present in a genuine Hi-Fi Cable package.
+const HIFI_SETUP_EXE: &str = "HiFiCableAsioBridgeSetup.exe";
 /// Files that must be present in a genuine VB-CABLE driver pack.
-const REQUIRED_PACK_FILES: [&str; 3] = [
+const VB_SETUP_EXE: &str = "VBCABLE_Setup_x64.exe";
+const VB_REQUIRED_FILES: [&str; 3] = [
     "VBCABLE_Setup_x64.exe",
     "vbMmeCable64_win10.inf",
     "vbaudio_cable64_win10.sys",
@@ -48,12 +60,16 @@ const REQUIRED_PACK_FILES: [&str; 3] = [
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VirtualMicState {
-    /// A VB-Audio cable exists and its capture side can be used as the microphone.
+    /// A dedicated (secondary) virtual cable exists: its capture side can be selected in
+    /// TikTok LIVE Studio under the user's chosen name.
     Ready,
-    /// Driver files are on disk (registry key present) but no endpoint is live yet, which
-    /// normally means Windows needs a reboot to finish installing the audio device.
+    /// Only the primary "VB-Audio Virtual Cable" kit exists. TikTok's RTC engine blacks it
+    /// out, so a dedicated cable (Hi-Fi Cable) still has to be installed.
+    OnlyPrimaryCable,
+    /// Driver files are registered but Windows has not created the endpoints yet, which
+    /// normally means a reboot is pending.
     DriverInstalledRebootPending,
-    /// No virtual cable driver at all: offer the one-click installer.
+    /// No virtual cable driver at all.
     Missing,
 }
 
@@ -61,20 +77,29 @@ pub fn is_vb_audio_endpoint_name(name: &str) -> bool {
     name.to_ascii_lowercase().contains("vb-audio")
 }
 
+/// Endpoints whose names TikTok's built-in `silent_devices` list disables.
+pub fn is_tiktok_blacklisted_endpoint(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    low == "cable input (vb-audio virtual cable)"
+        || low == "cable output (vb-audio virtual cable)"
+}
+
 /// Detects the virtual microphone driver without prompting for anything.
 pub fn detect_state() -> VirtualMicState {
     let endpoints = win_native::list_audio_render_endpoints_detailed();
-    detect_state_with_endpoints(endpoints.iter().map(|e| e.name.as_str()))
+    detect_state_for_endpoints(&endpoints)
 }
 
-/// Same as [`detect_state`] but reuses an endpoint list already scanned by the caller, so
-/// the UI refresh does not enumerate Core Audio twice.
-pub fn detect_state_with_endpoints<'a>(names: impl Iterator<Item = &'a str>) -> VirtualMicState {
-    if names.into_iter().any(is_vb_audio_endpoint_name) {
+/// Same as [`detect_state`] but reuses an endpoint scan the caller already performed, so a
+/// UI refresh does not enumerate Core Audio twice.
+pub fn detect_state_for_endpoints(endpoints: &[AudioRenderEndpointInfo]) -> VirtualMicState {
+    if endpoints.iter().any(|e| e.is_secondary_cable) {
         return VirtualMicState::Ready;
     }
-    // The VB-Audio installer records its presence under HKLM\SOFTWARE\VB-Audio even before
-    // the audio endpoint shows up, so a key without an endpoint means "reboot pending".
+    if endpoints.iter().any(|e| is_vb_audio_endpoint_name(&e.name)) {
+        // Plain VB-CABLE is installed but TikTok will not let the user select it.
+        return VirtualMicState::OnlyPrimaryCable;
+    }
     if win_native::hklm_key_exists(r"SOFTWARE\VB-Audio")
         || win_native::hklm_key_exists(r"SOFTWARE\WOW6432Node\VB-Audio")
     {
@@ -117,8 +142,7 @@ fn is_valid_pack_file(path: &Path) -> bool {
 
 /// Extracts with the built-in `bsdtar` (Windows 10 1803+), falling back to PowerShell.
 fn extract_zip(zip: &Path, dest: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(dest)
-        .map_err(|e| format!("Không tạo được thư mục giải nén: {e}"))?;
+    std::fs::create_dir_all(dest).map_err(|e| format!("Không tạo được thư mục giải nén: {e}"))?;
     let tar_ok = Command::new("tar.exe")
         .args([
             "-xf",
@@ -129,7 +153,7 @@ fn extract_zip(zip: &Path, dest: &Path) -> Result<(), String> {
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
-    if tar_ok && dest.join(SETUP_EXE_NAME).exists() {
+    if tar_ok && dest.join(HIFI_SETUP_EXE).exists() {
         return Ok(());
     }
     let script = format!(
@@ -142,87 +166,111 @@ fn extract_zip(zip: &Path, dest: &Path) -> Result<(), String> {
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
-    if ps_ok && dest.join(SETUP_EXE_NAME).exists() {
+    if ps_ok && dest.join(HIFI_SETUP_EXE).exists() {
         Ok(())
     } else {
         Err("Không giải nén được gói cài mic ảo của VB-Audio.".to_owned())
     }
 }
 
-/// Downloads and unpacks the official VB-CABLE pack, returning the path of the vendor's
-/// setup executable. Reuses an already-downloaded copy so retries are instant.
+/// Downloads and verifies one VB-Audio archive into `dest_zip`.
+fn download_pack(url: &str, dest_zip: &Path, known_sha: &str, on_progress: &dyn Fn(String)) -> Result<(), String> {
+    if !is_trusted_pack_url(url) {
+        return Err(format!("Từ chối tải từ nguồn không tin cậy: {url}"));
+    }
+    on_progress(format!("Đang tải gói chính thức của VB-Audio: {url}"));
+    let _ = std::fs::remove_file(dest_zip);
+    let no_progress = |_done: u64, _total: Option<u64>| {};
+    win_native::winhttp_download_to_file(url, dest_zip, 180_000, &no_progress)
+        .map_err(|e| format!("Tải gói mic ảo thất bại: {e}"))?;
+
+    let bytes = std::fs::read(dest_zip).unwrap_or_default();
+    if !looks_like_zip(bytes.get(..8).unwrap_or(&bytes)) {
+        let _ = std::fs::remove_file(dest_zip);
+        return Err("Gói tải về không phải tệp ZIP hợp lệ.".to_owned());
+    }
+    if let Ok(actual) = crate::updater::sha256_file_hex(dest_zip) {
+        if !actual.eq_ignore_ascii_case(known_sha) {
+            on_progress(format!(
+                "Ghi chú: gói VB-Audio mới hơn bản đã biết (SHA-256 {}) — vẫn tiếp tục vì tải từ vb-audio.com.",
+                &actual[..16.min(actual.len())]
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Downloads and unpacks the official Hi-Fi Cable package, returning the vendor setup path.
+///
+/// Hi-Fi Cable is preferred over plain VB-CABLE because TikTok LIVE Studio's RTC engine
+/// blacklists `CABLE Input/Output (VB-Audio Virtual Cable)`: a microphone backed by plain
+/// VB-CABLE can never be selected there, while `Hi-Fi Cable Output` can.
 pub fn prepare_installer(on_progress: &dyn Fn(String)) -> Result<PathBuf, String> {
     let dir = pack_dir();
-    let setup = dir.join(SETUP_EXE_NAME);
+    let setup = dir.join(HIFI_SETUP_EXE);
     if is_valid_pack_file(&setup) {
         return Ok(setup);
     }
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("Không tạo được thư mục tạm: {e}"))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Không tạo được thư mục tạm: {e}"))?;
 
-    let mut last_err = String::from("Chưa tải được gói cài VB-Audio.");
-    for (idx, url) in VB_CABLE_PACK_URLS.iter().enumerate() {
-        if !is_trusted_pack_url(url) {
-            continue;
-        }
-        on_progress(format!(
-            "Đang tải mic ảo VB-Audio ({}/{}): {}",
-            idx + 1,
-            VB_CABLE_PACK_URLS.len(),
-            url
-        ));
-        let zip = dir.join(format!("vb-cable-pack-{}.zip", idx + 1));
+    let zip = dir.join("hifi-cable-pack.zip");
+    download_pack(
+        HIFI_CABLE_PACK_URL,
+        &zip,
+        HIFI_CABLE_PACK_SHA256_KNOWN,
+        on_progress,
+    )?;
+    on_progress("Đang giải nén gói cài mic ảo Hi-Fi Cable...".to_owned());
+    if let Err(e) = extract_zip(&zip, &dir) {
         let _ = std::fs::remove_file(&zip);
-        let no_progress = |_done: u64, _total: Option<u64>| {};
-        match win_native::winhttp_download_to_file(url, &zip, 60_000, &no_progress) {
-            Ok(_) => {}
-            Err(e) => {
-                last_err = format!("Tải gói mic ảo thất bại: {e}");
-                continue;
-            }
-        }
-        let magic = std::fs::read(&zip).unwrap_or_default();
-        if !looks_like_zip(magic.get(..8).unwrap_or(&magic)) {
-            last_err = "Gói tải về không phải tệp ZIP hợp lệ.".to_owned();
-            let _ = std::fs::remove_file(&zip);
-            continue;
-        }
-        // Soft integrity check: VB-Audio republishes new packs on the same URL, so a mismatch
-        // is reported but must not block a legitimate newer package.
-        if let Ok(actual) = crate::updater::sha256_file_hex(&zip) {
-            if !actual.eq_ignore_ascii_case(VB_CABLE_PACK_SHA256_KNOWN) {
-                on_progress(format!(
-                    "Ghi chú: gói VB-Audio mới hơn bản đã biết (SHA-256 {}) — vẫn tiếp tục vì tải từ vb-audio.com.",
-                    &actual[..16.min(actual.len())]
-                ));
-            }
-        }
-        on_progress("Đang giải nén gói cài mic ảo...".to_owned());
-        if let Err(e) = extract_zip(&zip, &dir) {
-            last_err = e;
-            let _ = std::fs::remove_file(&zip);
-            continue;
-        }
-        let _ = std::fs::remove_file(&zip);
-        let missing: Vec<&str> = REQUIRED_PACK_FILES
-            .iter()
-            .copied()
-            .filter(|name| !dir.join(name).exists())
-            .collect();
-        if !missing.is_empty() {
-            last_err = format!(
-                "Gói VB-Audio thiếu tệp mong đợi ({}).",
-                missing.join(", ")
-            );
-            continue;
-        }
-        if !is_valid_pack_file(&setup) {
-            last_err = "Bộ cài VB-Audio tải về bị hỏng (thiếu header MZ).".to_owned();
-            continue;
-        }
+        return Err(e);
+    }
+    let _ = std::fs::remove_file(&zip);
+    if !is_valid_pack_file(&setup) {
+        return Err("Bộ cài Hi-Fi Cable tải về bị hỏng (thiếu header MZ).".to_owned());
+    }
+    Ok(setup)
+}
+
+/// Downloads plain VB-CABLE (kept for machines that only need a hardware-agnostic cable,
+/// e.g. routing audio between LANStream components). Not offered in the UI, because TikTok
+/// LIVE Studio blacklists its endpoint name.
+#[allow(dead_code)]
+pub fn prepare_vb_cable_installer(on_progress: &dyn Fn(String)) -> Result<PathBuf, String> {
+    let dir = pack_dir();
+    let setup = dir.join(VB_SETUP_EXE);
+    if is_valid_pack_file(&setup) {
         return Ok(setup);
     }
-    Err(last_err)
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Không tạo được thư mục tạm: {e}"))?;
+    let zip = dir.join("vb-cable-pack.zip");
+    download_pack(
+        VB_CABLE_PACK_URL,
+        &zip,
+        VB_CABLE_PACK_SHA256_KNOWN,
+        on_progress,
+    )?;
+    on_progress("Đang giải nén gói cài VB-CABLE...".to_owned());
+    if let Err(e) = extract_zip(&zip, &dir) {
+        let _ = std::fs::remove_file(&zip);
+        return Err(e);
+    }
+    let _ = std::fs::remove_file(&zip);
+    let missing: Vec<&str> = VB_REQUIRED_FILES
+        .iter()
+        .copied()
+        .filter(|name| !dir.join(name).exists())
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "Gói VB-CABLE thiếu tệp mong đợi ({}).",
+            missing.join(", ")
+        ));
+    }
+    if !is_valid_pack_file(&setup) {
+        return Err("Bộ cài VB-CABLE tải về bị hỏng (thiếu header MZ).".to_owned());
+    }
+    Ok(setup)
 }
 
 /// Runs the vendor installer elevated. VB-Audio's setup is interactive by design (it prints
@@ -233,27 +281,25 @@ pub fn launch_installer_elevated(setup: &Path) -> Result<(), String> {
         .map_err(|e| format!("Không mở được bộ cài mic ảo: {e}"))
 }
 
-/// Full one-click flow: prepare the vendor installer then launch it elevated.
-pub fn install_virtual_mic(on_progress: &dyn Fn(String)) -> Result<PathBuf, String> {
-    let setup = prepare_installer(on_progress)?;
-    on_progress(
-        "Đang mở bộ cài VB-Audio. Trong cửa sổ đó bấm Install, sau đó khởi động lại máy."
-            .to_owned(),
-    );
-    launch_installer_elevated(&setup)?;
-    Ok(setup)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn ep(name: &str, secondary: bool) -> AudioRenderEndpointInfo {
+        AudioRenderEndpointInfo {
+            id: format!("id-{name}"),
+            name: name.to_owned(),
+            is_virtual_cable: true,
+            is_secondary_cable: secondary,
+            in_use_by_other: false,
+            mic_pair_name: None,
+        }
+    }
+
     #[test]
     fn only_official_vb_audio_https_urls_are_trusted() {
-        assert!(is_trusted_pack_url(VB_CABLE_PACK_URLS[0]));
-        assert!(is_trusted_pack_url(
-            "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack43.zip"
-        ));
+        assert!(is_trusted_pack_url(HIFI_CABLE_PACK_URL));
+        assert!(is_trusted_pack_url(VB_CABLE_PACK_URL));
         assert!(!is_trusted_pack_url(
             "http://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip"
         ));
@@ -276,6 +322,48 @@ mod tests {
     }
 
     #[test]
+    fn tiktok_blacklist_matches_only_the_primary_vb_cable() {
+        assert!(is_tiktok_blacklisted_endpoint(
+            "CABLE Output (VB-Audio Virtual Cable)"
+        ));
+        assert!(is_tiktok_blacklisted_endpoint(
+            "cable input (vb-audio virtual cable)"
+        ));
+        // Hi-Fi Cable is the whole point: TikTok accepts it.
+        assert!(!is_tiktok_blacklisted_endpoint(
+            "Hi-Fi Cable Output (VB-Audio Hi-Fi Cable)"
+        ));
+        // A renamed endpoint is no longer the blacklisted string either.
+        assert!(!is_tiktok_blacklisted_endpoint(
+            "Mic May 1 (VB-Audio Virtual Cable)"
+        ));
+    }
+
+    #[test]
+    fn state_prefers_a_dedicated_cable() {
+        // Nothing installed at all: offer the installer.
+        let none = detect_state_for_endpoints(&[]);
+        assert!(matches!(
+            none,
+            VirtualMicState::Missing | VirtualMicState::DriverInstalledRebootPending
+        ));
+
+        // Only plain VB-CABLE: TikTok would blacklist it, so it is not "Ready".
+        let primary_only = detect_state_for_endpoints(&[ep(
+            "CABLE Input (VB-Audio Virtual Cable)",
+            false,
+        )]);
+        assert_eq!(primary_only, VirtualMicState::OnlyPrimaryCable);
+
+        // Hi-Fi Cable present: selectable microphone.
+        let hifi = detect_state_for_endpoints(&[
+            ep("CABLE Input (VB-Audio Virtual Cable)", false),
+            ep("Hi-Fi Cable Input (VB-Audio Hi-Fi Cable)", true),
+        ]);
+        assert_eq!(hifi, VirtualMicState::Ready);
+    }
+
+    #[test]
     fn validates_zip_and_exe_magic_bytes() {
         assert!(looks_like_zip(b"PK\x03\x04rest"));
         assert!(looks_like_zip(b"PK\x05\x06rest"));
@@ -287,11 +375,11 @@ mod tests {
     }
 
     #[test]
-    fn known_pack_hash_is_well_formed_sha256() {
-        assert_eq!(VB_CABLE_PACK_SHA256_KNOWN.len(), 64);
-        assert!(VB_CABLE_PACK_SHA256_KNOWN
-            .chars()
-            .all(|c| c.is_ascii_hexdigit()));
-        assert!(REQUIRED_PACK_FILES.contains(&SETUP_EXE_NAME));
+    fn known_pack_hashes_are_well_formed_sha256() {
+        for hex in [HIFI_CABLE_PACK_SHA256_KNOWN, VB_CABLE_PACK_SHA256_KNOWN] {
+            assert_eq!(hex.len(), 64);
+            assert!(hex.chars().all(|c| c.is_ascii_hexdigit()));
+        }
+        assert!(VB_REQUIRED_FILES.contains(&VB_SETUP_EXE));
     }
 }

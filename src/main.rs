@@ -245,8 +245,9 @@ impl SystemSnapshot {
                 .map(capture_endpoint_display_name)
                 .or_else(|| render.mic_pair_name.clone())
         });
-        let virtual_mic =
-            virtual_mic::detect_state_with_endpoints(audio_details.iter().map(|e| e.name.as_str()));
+        // Machine 1's audio must reach a cable TikTok accepts. `OnlyPrimaryCable` means it
+        // will not, so the user is offered the Hi-Fi Cable installer instead.
+        let virtual_mic = virtual_mic::detect_state_for_endpoints(&audio_details);
         Self {
             win_build,
             elevated,
@@ -1104,14 +1105,15 @@ impl LanStreamApp {
         }
     }
 
-    /// Download + launch the official VB-Audio installer so Machine 2 gets a real
-    /// microphone endpoint that TikTok LIVE Studio can select. Downloading happens on a
-    /// worker thread; the elevated launch is done on the UI thread (UAC prompt needs the
-    /// interactive desktop).
+    /// Download + launch the official VB-Audio **Hi-Fi Cable** installer so Machine 2 gets a
+    /// microphone endpoint TikTok LIVE Studio can actually select. (TikTok's RTC engine
+    /// blacklists plain `CABLE Input/Output (VB-Audio Virtual Cable)`.) Downloading happens on
+    /// a worker thread; the elevated launch is done on the UI thread, because the UAC prompt
+    /// needs the interactive desktop.
     fn install_virtual_mic(&mut self) {
         let tx = self.tx.clone();
         self.push_log(
-            "Đang chuẩn bị mic ảo: tải gói chính thức của VB-Audio (không đóng gói lại)."
+            "Đang chuẩn bị mic ảo: tải gói Hi-Fi Cable chính thức của VB-Audio (không đóng gói lại)."
                 .to_owned(),
         );
         thread::spawn(move || {
@@ -1137,7 +1139,7 @@ impl LanStreamApp {
         match win_native::run_file_elevated(&setup.display().to_string(), "") {
             Ok(()) => {
                 self.push_log(format!(
-                    "Đã mở bộ cài mic ảo VB-Audio: {}. Bấm Install, khởi động lại máy, rồi quay lại đây bấm Quét lại.",
+                    "Đã mở bộ cài Hi-Fi Cable: {}. Bấm Install rồi khởi động lại máy, sau đó quay lại đây bấm Quét lại.",
                     setup.display()
                 ));
             }
@@ -3202,7 +3204,11 @@ impl LanStreamApp {
                             ui.add_space(4.0);
                             let (msg, col) = match self.caps.virtual_mic {
                                 virtual_mic::VirtualMicState::Missing => (
-                                    "Máy 2 chưa có mic ảo. Bấm Cài mic ảo để app tự tải và cài driver chính thức của VB-Audio (cần quyền Admin và một lần khởi động lại).",
+                                    "Máy 2 chưa có cáp ảo. Bấm Cài mic ảo để app tự tải và cài Hi-Fi Cable chính thức của VB-Audio (cần quyền Admin và một lần khởi động lại).",
+                                    AMBER,
+                                ),
+                                virtual_mic::VirtualMicState::OnlyPrimaryCable => (
+                                    "Máy 2 chỉ có cáp VB-CABLE gốc, mà TikTok chặn sẵn tên này nên không chọn được. Bấm Cài mic ảo để thêm Hi-Fi Cable — TikTok chọn được tên này.",
                                     AMBER,
                                 ),
                                 virtual_mic::VirtualMicState::DriverInstalledRebootPending => (
@@ -3210,7 +3216,7 @@ impl LanStreamApp {
                                     AMBER,
                                 ),
                                 virtual_mic::VirtualMicState::Ready => (
-                                    "Đã có driver mic ảo nhưng đang bận. Đóng ứng dụng khác đang dùng cáp ảo rồi bấm Quét lại.",
+                                    "Đã có cáp ảo riêng nhưng đang bận. Đóng ứng dụng khác đang dùng cáp ảo rồi bấm Quét lại.",
                                     AMBER,
                                 ),
                             };
@@ -3218,7 +3224,7 @@ impl LanStreamApp {
                             ui.add_space(3.0);
                             ui.horizontal(|ui| {
                                 if self.caps.virtual_mic
-                                    == virtual_mic::VirtualMicState::Missing
+                                    != virtual_mic::VirtualMicState::Ready
                                     && primary_button(ui, "Cài mic ảo", true).clicked()
                                 {
                                     self.install_virtual_mic();
@@ -3230,7 +3236,7 @@ impl LanStreamApp {
                             ui.add_space(2.0);
                             ui.label(
                                 RichText::new(
-                                    "Driver VB-CABLE của VB-Audio (donationware). LANStream chỉ tải gói gốc từ vb-audio.com và chạy bộ cài của tác giả.",
+                                    "Dùng VB-Audio Hi-Fi Cable (donationware) vì TikTok LIVE Studio chặn sẵn tên \"CABLE Output (VB-Audio Virtual Cable)\". LANStream chỉ tải gói gốc từ vb-audio.com và chạy bộ cài của tác giả.",
                                 )
                                 .color(FG_MUTE)
                                 .size(9.5),

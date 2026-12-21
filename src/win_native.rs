@@ -1016,18 +1016,22 @@ pub fn pick_preferred_dedicated_mic_cable(
     endpoints: &[AudioRenderEndpointInfo],
     preferred_label: &str,
 ) -> Option<AudioRenderEndpointInfo> {
-    // Keep the previously renamed cable paired across rescans and restarts. Matches any
-    // virtual cable (primary VB-Audio included) because machines with a single cable still
-    // rename that one to present Machine 1's audio as their microphone.
+    // Keep the previously renamed cable paired across rescans and restarts. Prefer a
+    // dedicated cable: on machines that have both, the primary VB-CABLE must stay available
+    // for whatever LANStream itself routes, while the secondary cable is the one TikTok uses.
     let wanted = preferred_label.trim();
     if !wanted.is_empty() {
-        if let Some(ep) = endpoints.iter().find(|ep| {
+        let matches = |ep: &AudioRenderEndpointInfo| {
             ep.is_virtual_cable
                 && ep
                     .mic_pair_name
                     .as_deref()
                     .is_some_and(|name| name.trim() == wanted)
-        }) {
+        };
+        if let Some(ep) = endpoints.iter().find(|e| e.is_secondary_cable && matches(e)) {
+            return Some(ep.clone());
+        }
+        if let Some(ep) = endpoints.iter().find(matches) {
             return Some(ep.clone());
         }
     }
