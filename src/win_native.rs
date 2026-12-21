@@ -1327,17 +1327,18 @@ pub fn capture_matches_render_adapter(render_name: &str, capture_iface: &str) ->
     !r_low.is_empty() && r_low == c_low
 }
 
-/// Overrides a Windows Core Audio Capture endpoint display label through the
-/// `PKEY_Device_FriendlyName` property (`{a45c254e-...},14`).
+/// Overrides the visible name of a Windows Core Audio Capture endpoint.
 ///
-/// Writing `PKEY_Device_DeviceDesc` (pid 2) is not enough: Windows still composes
-/// the visible name as `"<desc> (<adapter>)"`, so a renamed virtual cable keeps
-/// showing up as `"CABLE Output (VB-Audio Virtual Cable)"` and TikTok/OBS cannot
-/// tell it apart from the raw VB cable. `FriendlyName` replaces the whole string.
+/// Verified behaviour on Windows 10 19045 (probed live, with and without elevation):
+/// - `PKEY_Device_FriendlyName` (pid 14) is *recomputed* by the audio service from
+///   `PKEY_Device_DeviceDesc` + `PKEY_DeviceInterface_FriendlyName`; writing it directly
+///   is silently ignored (`IPropertyStore::SetValue` even returns E_ACCESSDENIED).
+/// - `PKEY_Device_DeviceDesc` (pid 2) is the part applications see, and writing it through
+///   the MMDevices registry key takes effect immediately, without a reboot or service restart.
+///   Windows then renders the name as `"<desc> (<adapter>)"`.
 ///
-/// Prefers `IPropertyStore::SetValue + Commit` (the same path as the Windows sound
-/// settings dialog, applies without a reboot) and falls back to a direct
-/// `KEY_SET_VALUE` write on the MMDevices `Properties` key. Never touches ACLs.
+/// So the rename writes the user's label into pid 2 and keeps pid 14 consistent.
+/// Requires Administrator (the key is ACL'd to Audiosrv/AudioEndpointBuilder/Administrators).
 pub fn rename_audio_capture_endpoint_by_id(
     capture_id: &str,
     new_label: &str,
@@ -1346,11 +1347,86 @@ pub fn rename_audio_capture_endpoint_by_id(
     if trimmed.is_empty() {
         return Err("Tên micro không được để trống.".to_owned());
     }
-    match rename_capture_endpoint_via_property_store(capture_id, trimmed) {
-        Ok(changed) => Ok(changed),
-        Err(store_err) => rename_audio_capture_endpoint_via_registry(capture_id, trimmed)
-            .map_err(|reg_err| format!("{reg_err} (PropertyStore: {store_err})")),
+    let Some(cap) = list_audio_capture_endpoints_info()
+        .into_iter()
+        .find(|c| c.id == capture_id)
+    else {
+        return Err("Không tìm thấy micro cần đổi tên.".to_owned());
+    };
+    let composed = compose_endpoint_label(trimmed, &cap.interface);
+    if cap.desc.trim() == trimmed && cap.friendly_name == composed {
+        return Ok(false);
     }
+    write_capture_endpoint_names(capture_id, trimmed, &composed)?;
+    Ok(true)
+}
+
+/// Writes both name properties of a capture endpoint.
+///
+/// `desc` drives what applications display; `friendly` is what the audio service would
+/// derive anyway, written explicitly so the registry never holds a stale composition.
+fn write_capture_endpoint_names(
+    capture_id: &str,
+    desc: &str,
+    friendly: &str,
+) -> Result<(), String> {
+    const HKEY_LOCAL_MACHINE: isize = -2147483646;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+
+    let guid = extract_mmdevice_guid(capture_id)
+        .ok_or_else(|| format!("Không phân tích được GUID của thiết bị: {capture_id}"))?;
+    let subkey = format!(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture\{guid}\Properties"
+    );
+    let subkey_w = to_wide(&subkey);
+    unsafe {
+        let mut h_key: isize = 0;
+        let open_rc = RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey_w.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut h_key,
+        );
+        if open_rc != 0 {
+            // Not elevated (or a build with a stricter ACL): try the canonical Core Audio
+            // path, and report the admin requirement if that cannot take either.
+            return match rename_capture_endpoint_via_property_store(capture_id, friendly) {
+                Ok(_) => Ok(()),
+                Err(_) => Err(
+                    "Không đổi được tên micro. Hãy chạy LANStream bằng quyền Quản trị."
+                        .to_owned(),
+                ),
+            };
+        }
+        let write = |value_name: &str, value: &str| -> Result<(), String> {
+            let name_w = to_wide(value_name);
+            let data_w = to_wide(value);
+            let rc = RegSetValueExW(
+                h_key,
+                name_w.as_ptr(),
+                0,
+                REG_SZ,
+                data_w.as_ptr() as *const u8,
+                (data_w.len() * 2) as u32,
+            );
+            if rc != 0 {
+                Err(format!(
+                    "Không ghi được tên micro (rc={rc}). Chạy app bằng quyền Quản trị."
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        let desc_res = write(DESC_REG_VALUE, desc);
+        let friendly_res = write(FRIENDLY_NAME_REG_VALUE, friendly);
+        RegCloseKey(h_key);
+        // The composed FriendlyName is only cosmetic: never fail the rename because of it.
+        desc_res?;
+        let _ = friendly_res;
+    }
+    Ok(())
 }
 
 /// Canonical Core Audio rename: open the endpoint with `STGM_READWRITE`, set
@@ -1445,93 +1521,11 @@ unsafe fn rename_capture_endpoint_property_store_impl(
     Ok(true)
 }
 
+const DESC_REG_VALUE: &str = "{a45c254e-df1c-4efd-8020-67d146a850e0},2";
 const FRIENDLY_NAME_REG_VALUE: &str = "{a45c254e-df1c-4efd-8020-67d146a850e0},14";
 
-fn rename_audio_capture_endpoint_via_registry(
-    capture_id: &str,
-    trimmed: &str,
-) -> Result<bool, String> {
-    let guid = extract_mmdevice_guid(capture_id)
-        .ok_or_else(|| format!("Không phân tích được GUID của thiết bị: {capture_id}"))?;
-    const HKEY_LOCAL_MACHINE: isize = -2147483646;
-    const KEY_QUERY_VALUE: u32 = 0x0001;
-    const KEY_SET_VALUE: u32 = 0x0002;
-    const REG_SZ: u32 = 1;
-
-    let subkey = format!(
-        r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture\{guid}\Properties"
-    );
-    let subkey_w = to_wide(&subkey);
-    let val_name_w = to_wide(FRIENDLY_NAME_REG_VALUE);
-    let data_w = to_wide(trimmed);
-
-    unsafe {
-        let mut h_key: isize = 0;
-        let open_rc = RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            subkey_w.as_ptr(),
-            0,
-            KEY_QUERY_VALUE | KEY_SET_VALUE,
-            &mut h_key,
-        );
-        if open_rc != 0 {
-            return Err(format!(
-                "Không mở được khóa thuộc tính âm thanh (rc={open_rc}). Chạy app bằng quyền Quản trị."
-            ));
-        }
-
-        let mut existing_buf = [0u8; 512];
-        let mut existing_len = existing_buf.len() as u32;
-        let mut existing_type = 0u32;
-        let already_matches = if RegQueryValueExW(
-            h_key,
-            val_name_w.as_ptr(),
-            null_mut(),
-            &mut existing_type,
-            existing_buf.as_mut_ptr(),
-            &mut existing_len,
-        ) == 0
-            && existing_type == REG_SZ
-            && existing_len >= 2
-        {
-            let u16_cnt = (existing_len as usize) / 2;
-            let mut ws = Vec::with_capacity(u16_cnt);
-            for c in existing_buf[..u16_cnt * 2].chunks_exact(2) {
-                ws.push(u16::from_le_bytes([c[0], c[1]]));
-            }
-            let cur = String::from_utf16_lossy(
-                ws.split(|&x| x == 0).next().unwrap_or(&[]),
-            );
-            cur == trimmed
-        } else {
-            false
-        };
-
-        if already_matches {
-            RegCloseKey(h_key);
-            return Ok(false);
-        }
-
-        let byte_len = (data_w.len() * 2) as u32;
-        let set_rc = RegSetValueExW(
-            h_key,
-            val_name_w.as_ptr(),
-            0,
-            REG_SZ,
-            data_w.as_ptr() as *const u8,
-            byte_len,
-        );
-        RegCloseKey(h_key);
-        if set_rc != 0 {
-            return Err(format!("Không ghi được tên micro mới (rc={set_rc})."));
-        }
-        Ok(true)
-    }
-}
-
-/// Windows renders an endpoint as `"<DeviceDesc> (<adapter>)"` when no explicit
-/// `PKEY_Device_FriendlyName` override exists. Kept as a pure helper so the restore path and
-/// the UI agree, and so it can be unit tested without a real device.
+/// Windows renders an endpoint as `"<DeviceDesc> (<adapter>)"`. Kept as a pure helper so the
+/// rename/restore paths and the UI agree, and so it can be unit tested without a real device.
 pub fn compose_endpoint_label(desc: &str, interface: &str) -> String {
     let desc = desc.trim();
     let interface = interface.trim();
@@ -1544,20 +1538,38 @@ pub fn compose_endpoint_label(desc: &str, interface: &str) -> String {
     format!("{desc} ({interface})")
 }
 
-/// Restores the Windows-composed label (`"<desc> (<adapter>)"`) by writing it back through
-/// the same property store, so the change applies immediately without a reboot.
-pub fn restore_audio_capture_endpoint_name(capture_id: &str) -> Result<bool, String> {
+/// Restores a capture endpoint's `DeviceDesc` to `original_desc` and recomposes the derived
+/// friendly name, so Windows shows the driver label again.
+pub fn restore_audio_capture_endpoint_name(
+    capture_id: &str,
+    original_desc: Option<&str>,
+) -> Result<bool, String> {
     let Some(cap) = list_audio_capture_endpoints_info()
         .into_iter()
         .find(|c| c.id == capture_id)
     else {
         return Err("Không tìm thấy micro cần khôi phục tên.".to_owned());
     };
-    let composed = compose_endpoint_label(&cap.desc, &cap.interface);
-    if composed.trim().is_empty() {
-        return Err("Không xác định được tên gốc của micro.".to_owned());
+    let original = original_desc
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Không xác định được tên gốc của micro.".to_owned())?;
+    let composed = compose_endpoint_label(&original, &cap.interface);
+    if cap.desc.trim() == original {
+        // Already the driver label; just make sure the derived value is consistent.
+        let _ = write_capture_endpoint_names(capture_id, &original, &composed);
+        return Ok(false);
     }
-    rename_audio_capture_endpoint_by_id(capture_id, &composed)
+    write_capture_endpoint_names(capture_id, &original, &composed)?;
+    Ok(true)
+}
+
+/// The `DeviceDesc` a virtual cable's capture endpoint ships with (e.g. `CABLE Output`).
+/// Derived from the render endpoint through the same pairing rule the driver uses, so
+/// "restore" works on every machine, including ones renamed by an older build.
+pub fn default_capture_desc_for_render(render_name: &str) -> Option<String> {
+    let paired = virtual_cable_mic_name(render_name)?;
+    split_endpoint_adapter(&paired).map(|(desc, _)| desc.to_owned())
 }
 
 /// Resolves the capture endpoint id that carries audio for `render_name`.
@@ -1574,8 +1586,11 @@ pub fn find_capture_endpoint_id_for_render(render_name: &str) -> Result<String, 
 ///
 /// Supports both the dedicated secondary cable and the primary `VB-Audio Virtual Cable`.
 /// Renaming the primary capture endpoint is what lets Machine 2 present Machine 1's audio
-/// as its own microphone (e.g. `Micro May 1`) to TikTok LIVE Studio / OBS, instead of the
+/// as its own microphone (e.g. `Mic May 1`) to TikTok LIVE Studio / OBS, instead of the
 /// generic `CABLE Output (VB-Audio Virtual Cable)` label that looks like the raw VB device.
+///
+/// Note: Windows always appends the adapter name, so TikTok shows
+/// `Mic May 1 (VB-Audio Virtual Cable)`. That is expected and unambiguous.
 pub fn rename_paired_mic_for_render(
     render_name: &str,
     new_label: &str,
@@ -1588,10 +1603,15 @@ pub fn rename_paired_mic_for_render(
     rename_audio_capture_endpoint_by_id(&cap_id, new_label)
 }
 
-/// Restores the Windows-composed name of the capture endpoint paired with `render_name`.
+/// Restores the driver's original name of the capture endpoint paired with `render_name`.
+///
+/// The driver name is derived from the render endpoint through the same pairing rule the
+/// driver uses (`CABLE Input (...) -> CABLE Output`), so this works on every machine without
+/// having remembered anything beforehand.
 pub fn restore_paired_mic_for_render(render_name: &str) -> Result<bool, String> {
     let cap_id = find_capture_endpoint_id_for_render(render_name)?;
-    restore_audio_capture_endpoint_name(&cap_id)
+    let original = default_capture_desc_for_render(render_name);
+    restore_audio_capture_endpoint_name(&cap_id, original.as_deref())
 }
 
 /// Whether an HKLM subkey exists (used to detect an installed-but-not-yet-live driver).
@@ -3146,6 +3166,20 @@ mod tests {
         assert_eq!(
             compose_endpoint_label(" Microphone ", " UGREEN USB MIC "),
             "Microphone (UGREEN USB MIC)"
+        );
+    }
+
+    #[test]
+    fn rename_composes_label_the_way_windows_will_display_it() {
+        // Machine 2 sees "Mic May 1 (VB-Audio Virtual Cable)" in TikTok after a rename,
+        // because Windows appends the adapter name to PKEY_Device_DeviceDesc.
+        assert_eq!(
+            compose_endpoint_label("Mic May 1", "VB-Audio Virtual Cable"),
+            "Mic May 1 (VB-Audio Virtual Cable)"
+        );
+        assert_eq!(
+            compose_endpoint_label("Mic May 1", "VB-Audio Hi-Fi Cable"),
+            "Mic May 1 (VB-Audio Hi-Fi Cable)"
         );
     }
 }

@@ -1025,16 +1025,29 @@ impl LanStreamApp {
         let Some(ep) = self.mic_render_endpoint() else {
             return false;
         };
-        let Some(current) = ep.mic_pair_name.clone() else {
-            return false;
-        };
-        if current.trim() == wanted {
-            return false;
+        // Windows displays `<desc> (<adapter>)`, so compare against the prefix: a rename to
+        // "Mic May 1" shows up as "Mic May 1 (VB-Audio Virtual Cable)".
+        if let Some(cur) = ep.mic_pair_name.as_deref() {
+            if cur.trim().starts_with(&wanted) {
+                return false;
+            }
         }
+        let shown = ep
+            .mic_pair_name
+            .as_deref()
+            .and_then(|cur| cur.trim().strip_suffix(')'))
+            .and_then(|head| head.rsplit_once('('))
+            .map(|(_, adapter)| adapter.trim().to_owned())
+            .unwrap_or_default();
         match self.apply_mic_label(&ep.name, Some(&wanted)) {
             Ok(true) => {
+                let shown_label = if shown.is_empty() {
+                    wanted.clone()
+                } else {
+                    win_native::compose_endpoint_label(&wanted, &shown)
+                };
                 self.push_log(format!(
-                    "Đã đặt tên micro Máy 2 thành \"{wanted}\" (TikTok LIVE Studio sẽ thấy tên này)."
+                    "Đã đặt tên micro Máy 2 thành \"{shown_label}\" — TikTok LIVE Studio sẽ thấy tên này."
                 ));
                 self.caps = SystemSnapshot::collect_with_preferred_mic_label(&wanted);
                 true
@@ -1070,7 +1083,7 @@ impl LanStreamApp {
     }
 
     /// Runs the rename/restore directly when elevated, otherwise re-launches this app with
-    /// `runas` so the property store commit happens with Administrator rights.
+    /// `runas` so the MMDevices property write happens with Administrator rights.
     fn apply_mic_label(&self, render_name: &str, new_label: Option<&str>) -> Result<bool, String> {
         if self.caps.elevated {
             return match new_label {
