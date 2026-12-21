@@ -141,7 +141,9 @@ fn is_valid_pack_file(path: &Path) -> bool {
 }
 
 /// Extracts with the built-in `bsdtar` (Windows 10 1803+), falling back to PowerShell.
-fn extract_zip(zip: &Path, dest: &Path) -> Result<(), String> {
+/// `expected` is the executable the caller needs from the archive; extraction is only
+/// considered successful when it is present afterwards.
+fn extract_zip(zip: &Path, dest: &Path, expected: &str) -> Result<(), String> {
     std::fs::create_dir_all(dest).map_err(|e| format!("Không tạo được thư mục giải nén: {e}"))?;
     let tar_ok = Command::new("tar.exe")
         .args([
@@ -153,7 +155,7 @@ fn extract_zip(zip: &Path, dest: &Path) -> Result<(), String> {
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
-    if tar_ok && dest.join(HIFI_SETUP_EXE).exists() {
+    if tar_ok && dest.join(expected).exists() {
         return Ok(());
     }
     let script = format!(
@@ -166,7 +168,7 @@ fn extract_zip(zip: &Path, dest: &Path) -> Result<(), String> {
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
-    if ps_ok && dest.join(HIFI_SETUP_EXE).exists() {
+    if ps_ok && dest.join(expected).exists() {
         Ok(())
     } else {
         Err("Không giải nén được gói cài mic ảo của VB-Audio.".to_owned())
@@ -221,7 +223,7 @@ pub fn prepare_installer(on_progress: &dyn Fn(String)) -> Result<PathBuf, String
         on_progress,
     )?;
     on_progress("Đang giải nén gói cài mic ảo Hi-Fi Cable...".to_owned());
-    if let Err(e) = extract_zip(&zip, &dir) {
+    if let Err(e) = extract_zip(&zip, &dir, HIFI_SETUP_EXE) {
         let _ = std::fs::remove_file(&zip);
         return Err(e);
     }
@@ -251,7 +253,7 @@ pub fn prepare_vb_cable_installer(on_progress: &dyn Fn(String)) -> Result<PathBu
         on_progress,
     )?;
     on_progress("Đang giải nén gói cài VB-CABLE...".to_owned());
-    if let Err(e) = extract_zip(&zip, &dir) {
+    if let Err(e) = extract_zip(&zip, &dir, VB_SETUP_EXE) {
         let _ = std::fs::remove_file(&zip);
         return Err(e);
     }

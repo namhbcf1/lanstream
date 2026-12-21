@@ -1,6 +1,6 @@
 [package]
 name = "lanstream_vcam64"
-version = "1.7.1"
+version = "1.7.2"
 edition = "2021"
 description = "64-bit DirectShow Virtual Capture Card and Audio Capture Card for LANStream"
 

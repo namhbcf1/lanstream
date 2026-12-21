@@ -1028,10 +1028,13 @@ pub fn pick_preferred_dedicated_mic_cable(
                     .as_deref()
                     .is_some_and(|name| name.trim() == wanted)
         };
-        if let Some(ep) = endpoints.iter().find(|e| e.is_secondary_cable && matches(e)) {
+        if let Some(ep) = endpoints
+            .iter()
+            .find(|e| e.is_secondary_cable && matches(e))
+        {
             return Some(ep.clone());
         }
-        if let Some(ep) = endpoints.iter().find(matches) {
+        if let Some(ep) = endpoints.iter().find(|e| matches(e)) {
             return Some(ep.clone());
         }
     }
