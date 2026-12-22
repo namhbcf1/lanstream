@@ -173,9 +173,13 @@ class NasState:
         min_free_gb: int,
         ram_cache_dir: Path,
         ram_cache_limit_mb: int,
+        library_dir: Path | None = None,
     ) -> None:
         self.vault_dir = vault_dir.resolve()
         self.preview_dir = self.vault_dir / ".preview"
+        # Dedicated video library root (separate disk/share on the NAS when available).
+        # `Unedited` receives raw LANStream captures via LANSAS2; `Edited` is for exports.
+        self.library_dir = Path(library_dir).resolve() if library_dir else None
         self.ram_cache_root = ram_cache_dir.resolve()
         self.ram_hot_dir = self.ram_cache_root / "hot"
         self.ram_work_dir = self.ram_cache_root / "work"
@@ -204,6 +208,38 @@ class NasState:
 
     def master_path(self, master_name: str) -> Path:
         return self.vault_dir / master_name
+
+    def library_root(self, category: str) -> Path:
+        """Returns the `Unedited` or `Edited` library root on the dedicated video volume."""
+        base = self.library_dir if self.library_dir is not None else self.vault_dir
+        return base / _safe_transfer_category(category)
+
+    def library_snapshot(self) -> dict[str, Any]:
+        base = self.library_dir if self.library_dir is not None else self.vault_dir
+        free_b, total_b = query_disk_space(base if base.exists() else self.vault_dir)
+        cats: dict[str, Any] = {}
+        for name in ("Unedited", "Edited"):
+            root = base / name
+            count = 0
+            bytes_total = 0
+            try:
+                for entry in os.scandir(root):
+                    if entry.is_file() and is_lanstream_mp4_name(entry.name):
+                        count += 1
+                        try:
+                            bytes_total += entry.stat().st_size
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+            cats[name] = {"path": str(root), "files": count, "bytes": bytes_total}
+        return {
+            "ok": True,
+            "library_dir": str(base),
+            "free_bytes": free_b,
+            "total_bytes": total_b,
+            "categories": cats,
+        }
 
     def disk_preview_path(self, master_name: str) -> Path:
         return self.preview_dir / preview_filename_for(master_name)
@@ -951,6 +987,18 @@ class NasTcpServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         super().__init__(server_address, NasTcpHandler)
 
 
+def _safe_transfer_category(raw: str) -> str:
+    """Only `Unedited` / `Edited` (case-insensitive input) are valid NAS library roots."""
+    cleaned = (raw or "").strip()
+    if cleaned.lower() == "edited":
+        return "Edited"
+    return "Unedited"
+
+
+def _library_root(state: NasState, category: str) -> Path:
+    return state.library_root(category)
+
+
 class NasTcpHandler(socketserver.BaseRequestHandler):
     def handle(self) -> None:
         sock: socket.socket = self.request
@@ -972,6 +1020,10 @@ class NasTcpHandler(socketserver.BaseRequestHandler):
                 sock.sendall(payload)
             except OSError:
                 pass
+            return
+
+        if cmd.startswith("LANSAS2 "):
+            self._handle_library_transfer(sock, state, peer_ip, cmd)
             return
 
         if not cmd.startswith("LSNAS1 "):
@@ -1039,6 +1091,128 @@ class NasTcpHandler(socketserver.BaseRequestHandler):
                 sock.sendall(f"DONE {bytes_written} {dest_path.name}\n".encode("utf-8"))
             except OSError:
                 pass
+
+    def _handle_library_transfer(self, sock: socket.socket, state: NasState, peer_ip: str, cmd: str) -> None:
+        """LANSAS2 library transfer: `<file> <total_bytes> <sha256> <Unedited|Edited>`.
+
+        Written into the dedicated NAS video library (never into the legacy auto-pruned
+        `/DATA/LANStream` vault). Bytes go to a `.part` file, are flushed + fsync'd, the
+        on-disk SHA-256 is verified against the header, and only then is the final name
+        atomically linked/renamed into place. The client only learns DONE when all that
+        succeeded.
+        """
+        import hashlib
+
+        parts = cmd[len("LANSAS2 ") :].strip().split()
+        if len(parts) < 3:
+            try:
+                sock.sendall(b"ERR invalid LANSAS2 header\n")
+            except OSError:
+                pass
+            return
+        raw_name = parts[0]
+        try:
+            expected_size = int(parts[1])
+        except ValueError:
+            expected_size = -1
+        expected_sha = parts[2].strip().lower()
+        category = _safe_transfer_category(parts[3] if len(parts) > 3 else "Unedited")
+        if expected_size <= 0 or len(expected_sha) != 64:
+            try:
+                sock.sendall(b"ERR invalid size or sha256\n")
+            except OSError:
+                pass
+            return
+        clean_name = sanitize_vault_filename(raw_name)
+        root = state.library_root(category)
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            try:
+                sock.sendall(f"ERR cannot create library dir: {exc}\n".encode("utf-8"))
+            except OSError:
+                pass
+            return
+
+        free_b, _ = query_disk_space(root)
+        reserve_b = max(0, state.min_free_gb) * 1024 * 1024 * 1024
+        if free_b > 0 and free_b - reserve_b < expected_size:
+            try:
+                sock.sendall(b"ERR not enough space in library volume\n")
+            except OSError:
+                pass
+            return
+
+        # Never overwrite an existing library file: pick the first unique final name but keep
+        # the same `.part` staging path derived from it.
+        dest_path = unique_dest_path(root, clean_name)
+        part_path = root / f".{dest_path.name}.part"
+        try:
+            with open(part_path, "wb") as fh:
+                sock.sendall(b"OK\n")
+                received = 0
+                hasher = hashlib.sha256()
+                sock.settimeout(10.0)
+                while received < expected_size and not state.stop_event.is_set():
+                    try:
+                        chunk = sock.recv(512 * 1024)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    remaining = expected_size - received
+                    if len(chunk) > remaining:
+                        chunk = chunk[:remaining]
+                    fh.write(chunk)
+                    hasher.update(chunk)
+                    received += len(chunk)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if received != expected_size:
+                raise OSError(f"short upload: got {received} of {expected_size} bytes")
+            actual_sha = hasher.hexdigest().lower()
+            if actual_sha != expected_sha:
+                raise OSError("sha256 mismatch between sender and NAS disk copy")
+            # Re-hash from disk once to make sure what fsync wrote is what we claim.
+            disk_hash = hashlib.sha256()
+            with open(part_path, "rb") as rf:
+                while True:
+                    blk = rf.read(1024 * 1024)
+                    if not blk:
+                        break
+                    disk_hash.update(blk)
+            if disk_hash.hexdigest().lower() != expected_sha:
+                raise OSError("sha256 mismatch after reading back staged file")
+            os.chmod(part_path, 0o664)
+            os.replace(part_path, dest_path)
+            # fsync the directory so the rename itself survives a power loss.
+            try:
+                dfd = os.open(str(root), os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError:
+                pass
+        except (OSError, ValueError) as exc:
+            try:
+                part_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                sock.sendall(f"ERR {exc}\n".encode("utf-8"))
+            except OSError:
+                pass
+            return
+
+        try:
+            sock.sendall(
+                f"DONE {received} {dest_path.name} {actual_sha}\n".encode("utf-8")
+            )
+        except OSError:
+            pass
 
 
 def run_udp_discovery_loop(state: NasState) -> None:
@@ -1936,6 +2110,10 @@ class NasHttpHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, state.list_files_snapshot())
             return
 
+        if path == "/api/library":
+            self._send_json(HTTPStatus.OK, state.library_snapshot())
+            return
+
         if path.startswith("/preview/"):
             rel = path[len("/preview/") :]
             master = self._resolve_media_path(rel)
@@ -2070,6 +2248,11 @@ def default_ram_cache_dir(vault_dir: Path) -> Path:
 def main() -> int:
     parser = argparse.ArgumentParser(description="LANStream Linux NAS Receiver, RAM Cache + QuickSync Replay Portal")
     parser.add_argument("--dir", default="/DATA/LANStream", help="Vault directory for MP4 files")
+    parser.add_argument(
+        "--library-dir",
+        default="",
+        help="Dedicated video library volume (contains Unedited/ and Edited/). Empty = inside --dir",
+    )
     parser.add_argument("--host-name", default="NAS-N150", help="Advertised NAS name")
     parser.add_argument("--host-id", default="nas-192-168-1-200", help="Unique host ID")
     parser.add_argument("--tcp-port", type=int, default=48197, help="LSNAS1 TCP receiver port")
@@ -2094,7 +2277,13 @@ def main() -> int:
         min_free_gb=args.min_free_gb,
         ram_cache_dir=ram_dir,
         ram_cache_limit_mb=args.ram_cache_mb,
+        library_dir=Path(args.library_dir) if args.library_dir.strip() else None,
     )
+    for _cat in ("Unedited", "Edited"):
+        try:
+            state.library_root(_cat).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
 
     tcp_srv = NasTcpServer(("0.0.0.0", args.tcp_port), state)
     http_srv = NasHttpServer(("0.0.0.0", args.http_port), state)

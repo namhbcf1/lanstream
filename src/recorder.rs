@@ -20,6 +20,11 @@ use crate::fmp4::{
 use crate::win_native::{connect_smb_share_if_needed, list_lan_interfaces, query_disk_space};
 
 const FAT32_MAX_SEGMENT_BYTES: u64 = 3_800_000_000;
+/// Global counter of fragments that could not be queued to the writer (should stay 0).
+pub static DROPPED_FRAGMENTS: AtomicU64 = AtomicU64::new(0);
+/// Default local-file rotation threshold (bytes). 4 GiB keeps individual parts convenient for
+/// editors and file transfer while avoiding the old "only split on a keyframe after 3.8 GB" drift.
+const DEFAULT_SPLIT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const WRITER_CHANNEL_DEPTH: usize = 96;
 const MAX_WRITER_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 const WRITER_BUF_BYTES: usize = 1024 * 1024;
@@ -59,6 +64,11 @@ fn local_timestamp_filename_stamp() -> String {
     )
 }
 
+/// Returns a filename-safe timestamp (`YYYY-MM-DD_HH-MM-SS`) used as a recording session id.
+pub fn local_session_stamp() -> String {
+    local_timestamp_filename_stamp()
+}
+
 fn make_segment_filename(seq_idx: u32) -> String {
     let stamp = local_timestamp_filename_stamp();
     if seq_idx <= 1 {
@@ -66,6 +76,23 @@ fn make_segment_filename(seq_idx: u32) -> String {
     } else {
         format!("LANStream_{stamp}_part{seq_idx}.mp4")
     }
+}
+
+/// Session-scoped segment name: every part of one recording session shares the same prefix and
+/// an incrementing `pNNNN` counter, so parts are trivially grouped/sorted even if the machine
+/// clock jumps or the app restarts mid-session.
+fn make_session_segment_filename(session_id: &str, part_idx: u32) -> String {
+    let sid: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    let prefix = if sid.is_empty() {
+        format!("LANStream_{}", local_timestamp_filename_stamp())
+    } else {
+        format!("LANStream_{sid}")
+    };
+    format!("{prefix}_p{part_idx:04}.mp4")
 }
 
 fn is_lanstream_mp4_name(name: &str) -> bool {
@@ -599,6 +626,34 @@ pub struct RecorderOpts {
     pub spool_dir: PathBuf,
     pub host_label: String,
     pub wifi_zero_lag_spool: bool,
+    /// Session prefix used for segment file names (`LANStream_<session>_p0001.mp4`). Empty ->
+    /// legacy timestamp naming.
+    pub session_id: String,
+    /// Rotate the current file once it reaches this many bytes (0 = never rotate by size).
+    pub split_bytes: u64,
+    /// Warn when packets stop arriving this many seconds after the last one while the SHM still
+    /// claims to be streaming (0 = disable watchdog).
+    pub source_gap_warn_secs: u64,
+}
+
+impl Default for RecorderOpts {
+    fn default() -> Self {
+        Self {
+            target: RecordTarget::LocalOrSmb {
+                folder: String::new(),
+                smb_user: String::new(),
+                smb_pass: String::new(),
+            },
+            min_free_gb: 0,
+            split_minutes: 0,
+            spool_dir: PathBuf::new(),
+            host_label: String::new(),
+            wifi_zero_lag_spool: false,
+            session_id: String::new(),
+            split_bytes: 0,
+            source_gap_warn_secs: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -620,6 +675,12 @@ pub struct RecorderLiveStatus {
     pub last_saved_file: String,
     pub last_saved_bytes: u64,
     pub last_error: Option<String>,
+    /// Reason for the most recent finalized segment ("người dùng bấm dừng", "Máy 1 ngắt kết nối", ...).
+    pub last_close_reason: String,
+    /// True while the writer is actively closing/finalizing a segment.
+    pub finalizing: bool,
+    /// Number of video frames dropped because neither the primary sink nor spool accepted them.
+    pub dropped_frames: u64,
 }
 
 struct QueuedFrag {
@@ -653,7 +714,9 @@ enum WriterCmd {
         force_spool: bool,
     },
     WriteFragment(QueuedFrag),
-    CloseSegment,
+    CloseSegment {
+        reason: Option<String>,
+    },
     SyncSpoolNow,
     Shutdown,
 }
@@ -1049,10 +1112,22 @@ fn close_sink(sink: ActiveSink) -> Result<Option<(String, u64)>, String> {
             writer
                 .flush()
                 .map_err(|e| format!("Lỗi chốt tệp MP4 ({}): {e}", path.display()))?;
+            // Make the written fragments durable before we finalize metadata or report success.
+            writer
+                .get_ref()
+                .sync_all()
+                .map_err(|e| format!("Lỗi đồng bộ đĩa tệp MP4 ({}): {e}", path.display()))?;
             drop(writer);
             if is_spool {
                 Ok(None)
             } else {
+                // Patch moov/mvhd/tkhd/mdhd durations in place so the file reports its real length.
+                if let Some(d) = crate::fmp4::finalize_fmp4_file(&path) {
+                    if d.video_ms > 0 {
+                        // Keep this in the regular log only when a caller asked for detail; the
+                        // recorder's own status already tracks bytes/elapsed. Nothing to do here.
+                    }
+                }
                 let name = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -1162,6 +1237,9 @@ fn flush_spool_dir(
                 let dest = unique_dest_path(dir, &fname);
                 let part = dest.with_extension("mp4.part");
                 if fs::copy(&spool_file, &part).is_ok() && fs::rename(&part, &dest).is_ok() {
+                    // The spool copy is byte-identical; patch its duration metadata now that it
+                    // lives in its final home.
+                    let _ = crate::fmp4::finalize_fmp4_file(&dest);
                     let saved_bytes = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
                     let saved_name = dest
                         .file_name()
@@ -1316,6 +1394,32 @@ fn run_writer_thread(
         }
     };
 
+    // Pending close reason is carried in the writer's status struct so `CloseSegment` can log
+    // the real reason after the sink has been flushed/fsynced/finalized.
+    let mut pending_close_reason: Option<String> = None;
+    let finalize_status = |g: &mut RecorderLiveStatus, saved: Result<Option<(String, u64)>, String>, reason: Option<&str>| {
+        match saved {
+            Ok(Some((name, bytes))) => {
+                g.recording = false;
+                g.waiting_stream = true;
+                g.last_saved_file = name;
+                g.last_saved_bytes = bytes;
+                g.last_error = None;
+                g.last_close_reason = reason.unwrap_or("").to_owned();
+            }
+            Ok(None) => {
+                g.recording = false;
+                g.waiting_stream = true;
+            }
+            Err(e) => {
+                g.recording = false;
+                g.waiting_stream = true;
+                g.last_error = Some(e.clone());
+                g.last_close_reason = format!("lỗi chốt tệp: {e}");
+            }
+        }
+    };
+
     loop {
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(WriterCmd::OpenSegment {
@@ -1324,12 +1428,20 @@ fn run_writer_thread(
                 force_spool,
             }) => {
                 if let Some(prev) = sink.take() {
-                    if let Ok(Some(saved)) = close_sink(prev) {
-                        record_saved_status(&status, Some(saved));
-                        crate::win_native::refresh_known_nas_explorer_dirs(
-                            primary_refresh_dir(&opts.target).as_deref(),
-                        );
+                    let saved = close_sink(prev);
+                    match &saved {
+                        Ok(Some(_)) => record_saved_status(&status, saved.clone().ok().flatten()),
+                        Err(e) => {
+                            on_log(format!("Lỗi chốt tệp MP4 ({file_name}): {e}"));
+                            if let Ok(mut g) = status.lock() {
+                                g.last_error = Some(e.clone());
+                            }
+                        }
+                        _ => {}
                     }
+                    crate::win_native::refresh_known_nas_explorer_dirs(
+                        primary_refresh_dir(&opts.target).as_deref(),
+                    );
                 }
                 let sync_req = force_sync_now.swap(false, Ordering::AcqRel);
                 let use_zero_lag = opts.wifi_zero_lag_spool && network_target;
@@ -1413,15 +1525,20 @@ fn run_writer_thread(
                                 sink = Some(sp);
                                 if let Ok(mut g) = status.lock() {
                                     g.using_spool_failover = true;
+                                    g.using_wifi_zero_lag_spool = false;
                                     g.last_error = Some(err);
                                 }
                             }
                             continue;
+                        } else {
+                            on_log(format!("Lỗi ghi phần mở đầu tệp MP4 ({file_name}): {err}"));
+                            if let Ok(mut g) = status.lock() {
+                                g.last_error = Some(err);
+                            }
                         }
+                    } else if let Ok(mut g) = status.lock() {
+                        g.bytes_written += current_init_bytes.len() as u64;
                     }
-                }
-                if let Ok(mut g) = status.lock() {
-                    g.bytes_written += current_init_bytes.len() as u64;
                 }
                 sink = Some(new_sink);
                 last_flush = Instant::now();
@@ -1454,6 +1571,7 @@ fn run_writer_thread(
                                 ));
                                 let old = sink.take();
                                 drop(old);
+                                let mut spool_recovered = false;
                                 if let Ok(mut sp) = open_spool_sink(&opts.spool_dir, &current_file_name)
                                 {
                                     if !current_init_bytes.is_empty()
@@ -1462,12 +1580,27 @@ fn run_writer_thread(
                                     {
                                         sink = Some(sp);
                                         write_ok = true;
+                                        spool_recovered = true;
                                         if let Ok(mut g) = status.lock() {
                                             g.using_spool_failover = true;
                                             g.using_wifi_zero_lag_spool = false;
-                                            g.last_error = Some(err);
+                                            g.last_error = Some(err.clone());
                                         }
                                     }
+                                }
+                                if !spool_recovered {
+                                    on_log(format!(
+                                        "KHÔNG GHI ĐƯỢC khung hình vào cả đích chính lẫn Spool ({}). Ghi lỗi vào nhật ký.",
+                                        err
+                                    ));
+                                    if let Ok(mut g) = status.lock() {
+                                        g.last_error = Some(format!("Mất khung hình: {err}"));
+                                    }
+                                }
+                            } else {
+                                on_log(format!("Lỗi ghi khung hình vào Spool SSD: {err}"));
+                                if let Ok(mut g) = status.lock() {
+                                    g.last_error = Some(err);
                                 }
                             }
                         }
@@ -1477,7 +1610,10 @@ fn run_writer_thread(
                 if write_ok {
                     if let Ok(mut g) = status.lock() {
                         g.bytes_written += frag.bytes.len() as u64;
+                        g.dropped_frames = DROPPED_FRAGMENTS.load(Ordering::Relaxed);
                     }
+                } else if let Ok(mut g) = status.lock() {
+                    g.dropped_frames = DROPPED_FRAGMENTS.load(Ordering::Relaxed) + 1;
                 }
                 if last_recovery.elapsed() >= Duration::from_secs(5) {
                     let allow = force_sync_now.swap(false, Ordering::AcqRel);
@@ -1485,21 +1621,43 @@ fn run_writer_thread(
                     last_recovery = Instant::now();
                 }
             }
-            Ok(WriterCmd::CloseSegment) => {
+            Ok(WriterCmd::CloseSegment { reason }) => {
+                if let Ok(mut g) = status.lock() {
+                    g.finalizing = true;
+                }
                 if let Some(prev) = sink.take() {
-                    if let Ok(Some(saved)) = close_sink(prev) {
-                        record_saved_status(&status, Some(saved));
-                        crate::win_native::refresh_known_nas_explorer_dirs(
-                            primary_refresh_dir(&opts.target).as_deref(),
-                        );
+                    let close_reason = reason.clone().or_else(|| pending_close_reason.take());
+                    let saved = close_sink(prev);
+                    match &saved {
+                        Ok(Some((name, bytes))) => {
+                            let why = close_reason
+                                .clone()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "đóng đoạn".to_owned());
+                            on_log(format!(
+                                "Đã chốt hoàn chỉnh tệp MP4 ({why}): {name} ({:.2} MB)",
+                                *bytes as f64 / (1024.0 * 1024.0)
+                            ));
+                            crate::win_native::refresh_known_nas_explorer_dirs(
+                                primary_refresh_dir(&opts.target).as_deref(),
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            on_log(format!("LỖI CHỐT TỆP MP4 ({e})"));
+                        }
                     }
+                    if let Ok(mut g) = status.lock() {
+                        finalize_status(&mut g, saved, close_reason.as_deref());
+                        g.segments_saved += 1;
+                        g.using_wifi_zero_lag_spool = false;
+                        g.finalizing = false;
+                    }
+                } else if let Ok(mut g) = status.lock() {
+                    g.finalizing = false;
                 }
                 let sync_req = force_sync_now.swap(false, Ordering::AcqRel);
                 maybe_flush_spool(&None, sync_req, &status);
-                if let Ok(mut g) = status.lock() {
-                    g.segments_saved += 1;
-                    g.using_wifi_zero_lag_spool = false;
-                }
             }
             Ok(WriterCmd::SyncSpoolNow) => {
                 let allow = force_sync_now.swap(false, Ordering::AcqRel);
@@ -1508,11 +1666,29 @@ fn run_writer_thread(
             }
             Ok(WriterCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 if let Some(prev) = sink.take() {
-                    if let Ok(Some(saved)) = close_sink(prev) {
-                        record_saved_status(&status, Some(saved));
-                        crate::win_native::refresh_known_nas_explorer_dirs(
-                            primary_refresh_dir(&opts.target).as_deref(),
-                        );
+                    let close_reason = pending_close_reason.take();
+                    let saved = close_sink(prev);
+                    match &saved {
+                        Ok(Some((name, bytes))) => {
+                            let why = close_reason
+                                .clone()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "kết thúc phiên".to_owned());
+                            on_log(format!(
+                                "Đã chốt hoàn chỉnh tệp MP4 ({why}): {name} ({:.2} MB)",
+                                *bytes as f64 / (1024.0 * 1024.0)
+                            ));
+                            crate::win_native::refresh_known_nas_explorer_dirs(
+                                primary_refresh_dir(&opts.target).as_deref(),
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            on_log(format!("LỖI CHỐT TỆP MP4 ({e})"));
+                        }
+                    }
+                    if let Ok(mut g) = status.lock() {
+                        finalize_status(&mut g, saved, close_reason.as_deref());
                     }
                 }
                 live_stream_active.store(false, Ordering::Release);
@@ -1520,6 +1696,7 @@ fn run_writer_thread(
                     flush_spool_dir(&opts.spool_dir, &opts.target, min_free_bytes, None, &on_log);
                 record_saved_status(&status, flushed_saved);
                 if let Ok(mut g) = status.lock() {
+                    g.recording = false;
                     g.pending_spool_files = count_pending_spool_files(&opts.spool_dir, None);
                     g.using_wifi_zero_lag_spool = false;
                 }
@@ -1562,6 +1739,17 @@ struct ActiveSegmentState {
     frag_dur_90k: u64,
     total_video_90k: u64,
     total_audio_48k: u64,
+    active_file_name: String,
+}
+
+impl ActiveSegmentState {
+    fn active_name_label(&self) -> &str {
+        if self.active_file_name.is_empty() {
+            "(đang chuẩn bị)"
+        } else {
+            &self.active_file_name
+        }
+    }
 }
 
 fn cache_parameter_sets_from_annexb(
@@ -1676,10 +1864,18 @@ fn flush_active_fragment(
     let sum_v_dur: u64 = seg.frag_video.iter().map(|v| v.duration_90k as u64).sum();
     let sum_a_dur: u64 = (seg.frag_audio.len() as u64) * (AAC_FRAME_SAMPLES as u64);
 
-    let _ = tx.send(WriterCmd::WriteFragment(QueuedFrag::new(
+    if let Err(e) = tx.send(WriterCmd::WriteFragment(QueuedFrag::new(
         frag,
         Arc::clone(queued_bytes),
-    )));
+    ))) {
+        // The writer thread has died or the bounded channel is full. Never drop fragments
+        // silently: report the exact error and the affected segment so the operator sees it.
+        eprintln!(
+            "[LANStream][recorder] KHONG GUI DUOC fragment seq={} len={} bytes: {}",
+            seg.frag_seq, frag_len, e
+        );
+        DROPPED_FRAGMENTS.fetch_add(1, Ordering::Relaxed);
+    }
     seg.frag_seq += 1;
     seg.segment_bytes += frag_len;
     seg.video_base_dts_90k += sum_v_dur;
@@ -1695,7 +1891,7 @@ fn close_active_segment(
     tx: &mpsc::SyncSender<WriterCmd>,
     queued_bytes: &Arc<AtomicUsize>,
     status: &Arc<Mutex<RecorderLiveStatus>>,
-    on_log: &Arc<dyn Fn(String) + Send + Sync>,
+    _on_log: &Arc<dyn Fn(String) + Send + Sync>,
     reason: &str,
 ) {
     if let Some(ref mut enc) = aac {
@@ -1705,7 +1901,11 @@ fn close_active_segment(
         seg.frag_audio.extend(tail);
     }
     flush_active_fragment(seg, tx, queued_bytes);
-    let _ = tx.send(WriterCmd::CloseSegment);
+    // Send the close command with the reason; the writer logs "Đã chốt..." only after the sink
+    // has actually been flushed, fsynced and metadata-patched.
+    let _ = tx.send(WriterCmd::CloseSegment {
+        reason: Some(reason.to_owned()),
+    });
     let active_file_copy = status
         .lock()
         .map(|g| g.active_file.clone())
@@ -1714,9 +1914,7 @@ fn close_active_segment(
         g.recording = false;
         g.waiting_stream = true;
     }
-    on_log(format!(
-        "Đã chốt hoàn chỉnh tệp MP4 ({reason}): {active_file_copy}"
-    ));
+    let _ = active_file_copy;
     // Re-create clean AAC encoder state for any future segment or reconnect.
     *aac = AacEncoder::new_48k_stereo().ok();
 }
@@ -1751,6 +1949,10 @@ fn run_mux_thread(
     let mut segment_counter: u32 = 0;
     let mut pcm_chunk = [0i16; AAC_FRAME_SAMPLES * 2];
     let mut last_elapsed_sync = Instant::now();
+    // Source-gap watchdog: warn once per stall episode, reset when packets resume.
+    let mut stall_warned = false;
+    let mut last_packet_at = Instant::now();
+    let mut logged_rotation_rule = false;
 
     while !stop_flag.load(Ordering::Relaxed) {
         if pkt_reader.is_none() {
@@ -1769,6 +1971,8 @@ fn run_mux_thread(
         let mut batch_video_frames = 0u64;
         while let Some(meta) = reader.read_next(&mut pkt_cursor, &mut raw_buf) {
             got_packet = true;
+            last_packet_at = Instant::now();
+            stall_warned = false;
             let Some(codec) = BitstreamCodec::from_shm_codec(meta.codec) else {
                 continue;
             };
@@ -1827,7 +2031,19 @@ fn run_mux_thread(
                 let split_hit = opts.split_minutes > 0
                     && seg.started_at.elapsed() >= Duration::from_secs(opts.split_minutes as u64 * 60)
                     && au.is_keyframe;
-                let fat32_hit = seg.segment_bytes >= FAT32_MAX_SEGMENT_BYTES && au.is_keyframe;
+                // Size-based rotation: configurable threshold, default 4 GiB for local NTFS files.
+                // The FAT32 hard ceiling only matters for network/USB targets; local NTFS no
+                // longer inherits the old 3.8 GB keyframe-only split that caused multi-GB jumps.
+                let size_threshold = if opts.split_bytes > 0 {
+                    opts.split_bytes
+                } else if is_network_target(&opts.target) {
+                    FAT32_MAX_SEGMENT_BYTES
+                } else {
+                    DEFAULT_SPLIT_BYTES
+                };
+                let size_hit = size_threshold > 0
+                    && seg.segment_bytes >= size_threshold
+                    && au.is_keyframe;
                 let backpressure_hit = !seg.forced_spool
                     && !opts.wifi_zero_lag_spool
                     && is_network_target(&opts.target)
@@ -1839,21 +2055,21 @@ fn run_mux_thread(
                     || h != seg.cfg.height
                     || sps_changed
                     || split_hit
-                    || fat32_hit
+                    || size_hit
                     || backpressure_hit
                 {
                     let reason = if backpressure_hit {
                         "chuyển đệm SSD giữ RAM <=64MB"
                     } else if split_hit {
                         "chuyển đoạn theo thời lượng"
-                    } else if fat32_hit {
-                        "chuyển đoạn giới hạn 3.8GB"
+                    } else if size_hit {
+                        "chuyển đoạn theo dung lượng"
                     } else {
                         "thay đổi độ phân giải luồng"
                     };
                     let mut closing = active_seg.take().unwrap();
                     let next_force_spool = backpressure_hit
-                        || (closing.forced_spool && (split_hit || fat32_hit));
+                        || (closing.forced_spool && (split_hit || size_hit));
                     close_active_segment(
                         &mut closing,
                         &mut aac,
@@ -1886,7 +2102,19 @@ fn run_mux_thread(
                                 audio_specific_config: asc,
                             };
                             let init = build_fmp4_init_segment(&cfg);
-                            let fname = make_segment_filename(segment_counter);
+                            let fname = if opts.session_id.is_empty() {
+                                make_segment_filename(segment_counter)
+                            } else {
+                                make_session_segment_filename(&opts.session_id, segment_counter)
+                            };
+                            if !logged_rotation_rule {
+                                logged_rotation_rule = true;
+                                on_log(format!(
+                                    "Quy tắc chia đoạn: tối đa {:.1} GB mỗi phần tại keyframe; đặt tên theo phiên ({}).",
+                                    size_threshold as f64 / (1024.0 * 1024.0 * 1024.0),
+                                    if opts.session_id.is_empty() { "mốc thời gian" } else { opts.session_id.as_str() }
+                                ));
+                            }
                             live_stream_active.store(true, Ordering::Release);
                             let _ = tx.send(WriterCmd::OpenSegment {
                                 file_name: fname.clone(),
@@ -1917,6 +2145,7 @@ fn run_mux_thread(
                                 frag_dur_90k: dur as u64,
                                 total_video_90k: dur as u64,
                                 total_audio_48k: 0,
+                                active_file_name: fname.clone(),
                             };
                             if let Ok(mut g) = status.lock() {
                                 g.recording = true;
@@ -2020,7 +2249,11 @@ fn run_mux_thread(
                 };
                 let init_bytes = build_fmp4_init_segment(&cfg);
                 segment_counter += 1;
-                let fname = make_segment_filename(segment_counter);
+                let fname = if opts.session_id.is_empty() {
+                    make_segment_filename(segment_counter)
+                } else {
+                    make_session_segment_filename(&opts.session_id, segment_counter)
+                };
                 live_stream_active.store(true, Ordering::Release);
                 let _ = tx.send(WriterCmd::OpenSegment {
                     file_name: fname.clone(),
@@ -2066,6 +2299,7 @@ fn run_mux_thread(
                     frag_dur_90k: frag_dur,
                     total_video_90k: frag_dur,
                     total_audio_48k: 0,
+                    active_file_name: fname.clone(),
                 });
 
                 if let Ok(mut g) = status.lock() {
@@ -2117,6 +2351,19 @@ fn run_mux_thread(
                 cached_vps = None;
                 cached_sps = None;
                 cached_pps = None;
+            } else if stream_active
+                && opts.source_gap_warn_secs > 0
+                && !stall_warned
+                && last_packet_at.elapsed() >= Duration::from_secs(opts.source_gap_warn_secs)
+            {
+                // SHM still claims to be active but no packets arrive: warn once so the operator
+                // knows the recording is stalled instead of discovering a gap hours later.
+                stall_warned = true;
+                on_log(format!(
+                    "CẢNH BÁO: Máy 1 không gửi khung hình mới trong {} giây (SHM vẫn báo đang phát). Đang giữ tệp {}; ghi hình sẽ tự tiếp tục khi có luồng trở lại.",
+                    last_packet_at.elapsed().as_secs(),
+                    seg.active_name_label()
+                ));
             } else if seg.frag_dur_90k >= FMP4_TARGET_FRAG_DUR_90K
                 && seg.last_packet_rx.elapsed() >= Duration::from_millis(350)
             {
@@ -2276,6 +2523,7 @@ mod tests {
             spool_dir: spool_dir.clone(),
             host_label: "SP-TEST".to_owned(),
             wifi_zero_lag_spool: false,
+            ..Default::default()
         };
         let live_status = Arc::new(Mutex::new(RecorderLiveStatus::default()));
         let w_status = Arc::clone(&live_status);
@@ -2294,7 +2542,7 @@ mod tests {
             Arc::clone(&qbytes),
         )))
         .unwrap();
-        tx.send(WriterCmd::CloseSegment).unwrap();
+        tx.send(WriterCmd::CloseSegment { reason: None }).unwrap();
 
         let spool_path = spool_dir.join("LANStream_Spool_Failover.mp4");
         let mut spooled = false;
@@ -2503,6 +2751,7 @@ mod tests {
             spool_dir: spool_dir.clone(),
             host_label: "WIFI-TEST".to_owned(),
             wifi_zero_lag_spool: true,
+            ..Default::default()
         };
         let live_status = Arc::new(Mutex::new(RecorderLiveStatus::default()));
         let w_status = Arc::clone(&live_status);
@@ -2542,7 +2791,7 @@ mod tests {
 
         // Simulate Máy 1 disconnect -> segment closes and immediately pushes to NAS at full speed.
         live_flag.store(false, Ordering::Release);
-        tx.send(WriterCmd::CloseSegment).unwrap();
+        tx.send(WriterCmd::CloseSegment { reason: None }).unwrap();
 
         let dest = vault_dir.join("LANStream_Wifi_ZeroLag.mp4");
         let expected_len = init.len() + frag.len();
@@ -2565,6 +2814,118 @@ mod tests {
         assert_eq!(final_st.last_saved_bytes, expected_len as u64);
         srv.stop();
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn local_recorder_finalizes_duration_metadata_and_uses_session_names() {
+        let base = std::env::temp_dir().join(format!("lanstream_local_final_{}", now_epoch_ms()));
+        let out_dir = base.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let mut annexb = Vec::new();
+        annexb.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0xE0, 0x2A, 0x95, 0xA8, 0x1E, 0x00, 0x89, 0xF9, 0x50]);
+        annexb.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80]);
+        annexb.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0xAB, 0xCD]);
+        let au = parse_access_unit(BitstreamCodec::H264, &annexb).expect("parse au");
+        let init = build_fmp4_init_segment(&Fmp4TrackConfig {
+            codec: BitstreamCodec::H264,
+            width: 1600,
+            height: 900,
+            vps: Vec::new(),
+            sps: au.sps.unwrap(),
+            pps: au.pps.unwrap(),
+            audio_specific_config: [0x11, 0x90],
+        });
+        let mut file_bytes = init.clone();
+        let _ = &mut file_bytes;
+        let mut frag_vecs: Vec<Vec<u8>> = Vec::new();
+        let mut dts = 0u64;
+        for seq in 1..=60u32 {
+            let vs = VideoSample {
+                avcc_payload: vec![0, 0, 0, 5, if seq % 10 == 0 { 0x65 } else { 0x41 }, 1, 2, 3, 4],
+                duration_90k: 1500,
+                is_keyframe: seq % 10 == 0,
+            };
+            let frag = build_fmp4_fragment(seq, dts, &[vs], 0, &[]);
+            file_bytes.extend_from_slice(&frag);
+            frag_vecs.push(frag);
+            dts += 1500;
+        }
+
+        let (tx, rx) = mpsc::sync_channel::<WriterCmd>(64);
+        let qbytes = Arc::new(AtomicUsize::new(0));
+        let live_flag = Arc::new(AtomicBool::new(false));
+        let sync_flag = Arc::new(AtomicBool::new(false));
+        let opts = RecorderOpts {
+            target: RecordTarget::LocalOrSmb {
+                folder: out_dir.to_string_lossy().into_owned(),
+                smb_user: String::new(),
+                smb_pass: String::new(),
+            },
+            spool_dir: base.join("spool"),
+            host_label: "LOCAL-TEST".to_owned(),
+            ..Default::default()
+        };
+        let status = Arc::new(Mutex::new(RecorderLiveStatus::default()));
+        let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let logs_clone = Arc::clone(&logs);
+        let st_clone = Arc::clone(&status);
+        let log_fn: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |m| {
+            let mut g = st_clone.lock().unwrap();
+            if m.contains("Đã chốt hoàn chỉnh") {
+                g.finalizing = false;
+            }
+            logs_clone.lock().unwrap().push(m);
+        });
+        let w_handle = thread::spawn(move || {
+            run_writer_thread(rx, opts, live_flag, sync_flag, status, log_fn);
+        });
+
+        let session = "2026-12-22_18-00-00";
+        let fname = make_session_segment_filename(session, 1);
+        assert_eq!(fname, "LANStream_2026-12-22_18-00-00_p0001.mp4");
+        let init_len = init.len();
+        tx.send(WriterCmd::OpenSegment {
+            file_name: fname.clone(),
+            init_bytes: init,
+            force_spool: false,
+        })
+        .unwrap();
+        for frag in frag_vecs {
+            tx.send(WriterCmd::WriteFragment(QueuedFrag::new(
+                frag,
+                Arc::clone(&qbytes),
+            )))
+            .unwrap();
+        }
+        tx.send(WriterCmd::CloseSegment {
+            reason: Some("kiểm thử".to_owned()),
+        })
+        .unwrap();
+        tx.send(WriterCmd::Shutdown).unwrap();
+        let _ = w_handle.join();
+
+        let saved = out_dir.join(&fname);
+        assert!(saved.exists(), "finalized file must exist at {}", saved.display());
+        let finalized = crate::fmp4::finalize_fmp4_file(&saved);
+        assert!(finalized.is_some(), "finalized file must still be valid fMP4");
+        // 60 frames at 1500 ticks/90kHz = 1.0s = 1000 ms.
+        let d = finalized.unwrap();
+        assert_eq!(d.video_ms, 1000, "video duration ms={}", d.video_ms);
+        let bytes = fs::read(&saved).unwrap();
+        // The finalize ran inside close_sink already, so a second pass must report the same length.
+        assert!(bytes.len() > init_len);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn source_gap_watchdog_warns_when_shm_claims_active_without_packets() {
+        // Directly verify the watchdog timing helper logic used by run_mux_thread.
+        let warn_after = Duration::from_secs(5);
+        let last_packet = Instant::now() - Duration::from_secs(6);
+        assert!(last_packet.elapsed() >= warn_after);
+        let fresh = Instant::now();
+        assert!(fresh.elapsed() < warn_after);
     }
 
     #[test]

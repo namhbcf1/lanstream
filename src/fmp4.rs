@@ -513,6 +513,10 @@ fn push_dinf(minf: &mut Vec<u8>) {
 }
 
 /// Builds the ISO BMFF initialization segment (`ftyp` + `moov`) defining Track 1 (Video) & Track 2 (AAC Audio).
+///
+/// `mvhd`, `tkhd` and `mdhd` carry zero duration here because the real values are only known at
+/// finalize time. `finalize_fmp4_file` patches them in place from the fragment `tfdt`/`trun`
+/// data (see below) so Windows Explorer, ffprobe, VLC and NLE editors report the full length.
 pub fn build_fmp4_init_segment(cfg: &Fmp4TrackConfig) -> Vec<u8> {
     let mut out = Vec::with_capacity(1400);
     let major_brand = match cfg.codec {
@@ -533,7 +537,7 @@ pub fn build_fmp4_init_segment(cfg: &Fmp4TrackConfig) -> Vec<u8> {
             b.extend_from_slice(&0u32.to_be_bytes()); // creation_time
             b.extend_from_slice(&0u32.to_be_bytes()); // modification_time
             b.extend_from_slice(&1000u32.to_be_bytes()); // timescale
-            b.extend_from_slice(&0u32.to_be_bytes()); // duration
+            b.extend_from_slice(&0u32.to_be_bytes()); // duration (patched on finalize)
             b.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // rate 1.0
             b.extend_from_slice(&0x0100u16.to_be_bytes()); // volume 1.0
             b.extend_from_slice(&[0u8; 10]); // reserved
@@ -549,7 +553,7 @@ pub fn build_fmp4_init_segment(cfg: &Fmp4TrackConfig) -> Vec<u8> {
                 b.extend_from_slice(&0u32.to_be_bytes());
                 b.extend_from_slice(&1u32.to_be_bytes()); // track_ID = 1
                 b.extend_from_slice(&0u32.to_be_bytes());
-                b.extend_from_slice(&0u32.to_be_bytes()); // duration
+                b.extend_from_slice(&0u32.to_be_bytes()); // duration (patched on finalize)
                 b.extend_from_slice(&[0u8; 8]);
                 b.extend_from_slice(&0u16.to_be_bytes()); // layer
                 b.extend_from_slice(&0u16.to_be_bytes()); // alternate_group
@@ -564,7 +568,7 @@ pub fn build_fmp4_init_segment(cfg: &Fmp4TrackConfig) -> Vec<u8> {
                     b.extend_from_slice(&0u32.to_be_bytes());
                     b.extend_from_slice(&0u32.to_be_bytes());
                     b.extend_from_slice(&90_000u32.to_be_bytes()); // 90kHz video timescale
-                    b.extend_from_slice(&0u32.to_be_bytes());
+                    b.extend_from_slice(&0u32.to_be_bytes()); // duration (patched on finalize)
                     b.extend_from_slice(&0x55C4u16.to_be_bytes()); // 'und'
                     b.extend_from_slice(&0u16.to_be_bytes());
                 });
@@ -689,6 +693,11 @@ pub fn build_fmp4_init_segment(cfg: &Fmp4TrackConfig) -> Vec<u8> {
         });
 
         push_box(moov, b"mvex", |mvex| {
+            // mehd: total fragmented duration in movie timescale (1000). Patched on finalize so
+            // players that prefer movie-extends-header get the true length.
+            push_full_box(mvex, b"mehd", 0, 0, |b| {
+                b.extend_from_slice(&0u32.to_be_bytes());
+            });
             for track_id in [1u32, 2u32] {
                 push_full_box(mvex, b"trex", 0, 0, |b| {
                     b.extend_from_slice(&track_id.to_be_bytes());
@@ -798,6 +807,356 @@ pub fn build_fmp4_fragment(
     });
 
     out
+}
+
+/// Summary returned by [`finalize_fmp4_file`] (times in milliseconds).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FinalizedDurations {
+    pub movie_ms: u64,
+    pub video_ms: u64,
+    pub audio_ms: u64,
+}
+
+/// Reads big-endian box header `(size, type, header_size)` at `pos` inside `[pos, end)`.
+fn read_box_header(buf: &[u8], pos: usize, end: usize) -> Option<(u64, [u8; 4], usize)> {
+    if pos + 8 > end {
+        return None;
+    }
+    let size32 = u32::from_be_bytes(buf[pos..pos + 4].try_into().ok()?) as u64;
+    let btype: [u8; 4] = buf[pos + 4..pos + 8].try_into().ok()?;
+    if size32 == 1 {
+        if pos + 16 > end {
+            return None;
+        }
+        let size64 = u64::from_be_bytes(buf[pos + 8..pos + 16].try_into().ok()?);
+        Some((size64, btype, 16))
+    } else if size32 == 0 {
+        Some(((end - pos) as u64, btype, 8))
+    } else {
+        Some((size32, btype, 8))
+    }
+}
+
+/// Walks ISO BMFF boxes inside `buf[start..end]` and calls `f(type, payload_start, box_end)`.
+/// Handles 32-bit and 64-bit sizes; stops safely on malformed data.
+fn walk_boxes<F: FnMut(&[u8; 4], usize, usize)>(buf: &[u8], start: usize, end: usize, mut f: F) {
+    let mut pos = start;
+    while let Some((size, btype, hsize)) = read_box_header(buf, pos, end) {
+        let box_end = pos.saturating_add(size as usize);
+        if size < hsize as u64 || box_end > end {
+            return;
+        }
+        f(&btype, pos + hsize, box_end);
+        pos = box_end;
+    }
+}
+
+/// Patches `mvhd`, `mehd`, per-track `tkhd`/`mdhd` durations inside a `moov` buffer in memory.
+/// `tracks` maps track_id -> (media_duration_in_track_units, track_timescale).
+fn patch_moov_durations(
+    moov: &mut [u8],
+    movie_timescale: u32,
+    tracks: &[(u32, u64, u32)],
+) -> u64 {
+    let mut movie_duration: u64 = 0;
+    for &(_, dur, ts) in tracks {
+        if ts > 0 {
+            let ms = dur.saturating_mul(movie_timescale as u64) / ts as u64;
+            if ms > movie_duration {
+                movie_duration = ms;
+            }
+        }
+    }
+    let movie_duration_u32 = movie_duration.min(u32::MAX as u64) as u32;
+
+    // First pass: find each trak's track_ID so we can map its duration.
+    // `moov` includes its own 8-byte box header, so children start after the header.
+    let moov_hsize = read_box_header(moov, 0, moov.len()).map(|(_, _, h)| h).unwrap_or(8);
+    let mut updates: Vec<(usize, u32)> = Vec::new();
+    walk_boxes(moov, moov_hsize, moov.len(), |btype, ps, be| match btype {
+        b"mvhd" if ps + 20 <= be => {
+            // version(1) flags(3) creation(4) modification(4) timescale(4) duration(4) at ps+16
+            if moov[ps] == 0 {
+                updates.push((ps + 16, movie_duration_u32));
+            }
+        }
+        _ => {}
+    });
+    let mut mehd_updates: Vec<(usize, u32)> = Vec::new();
+    walk_boxes(moov, moov_hsize, moov.len(), |btype, ps, be| {
+        if btype == b"mvex" {
+            walk_boxes(moov, ps, be, |mt, mps, mbe| {
+                if mt == b"mehd" && mps + 8 <= mbe && moov[mps] == 0 {
+                    mehd_updates.push((mps + 4, movie_duration_u32));
+                }
+            });
+        } else if btype == b"trak" {
+            let mut track_id = 0u32;
+            walk_boxes(moov, ps, be, |tt, tps, tbe| {
+                if tt == b"tkhd" && tps + 24 <= tbe {
+                    // v0: version/flags(4) creation(4) mod(4) track_ID(4) at payload+12
+                    // v1: version/flags(4) creation(8) mod(8) track_ID(4) at payload+20
+                    let ver = moov[tps];
+                    let tid_off = if ver == 0 { tps + 12 } else { tps + 20 };
+                    if tid_off + 4 <= tbe {
+                        track_id = u32::from_be_bytes(moov[tid_off..tid_off + 4].try_into().unwrap());
+                    }
+                }
+            });
+            let track_info = tracks.iter().find(|&&(tid, _, _)| tid == track_id);
+            walk_boxes(moov, ps, be, |tt, tps, tbe| {
+                if tt == b"tkhd" && tps + 24 <= tbe && moov[tps] == 0 {
+                    // v0: version/flags(4) creation(4) mod(4) track_ID(4) reserved(4) duration(4)
+                    updates.push((tps + 20, movie_duration_u32));
+                } else if tt == b"mdia" {
+                    walk_boxes(moov, tps, tbe, |mt, mps, mbe| {
+                        if mt == b"mdhd" && mps + 20 <= mbe && moov[mps] == 0 {
+                            // v0: version/flags(4) creation(4) mod(4) timescale(4) duration(4)
+                            if let Some(&(_, dur, _ts)) = track_info {
+                                let d32 = dur.min(u32::MAX as u64) as u32;
+                                updates.push((mps + 16, d32));
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    });
+    for (off, val) in updates.into_iter().chain(mehd_updates.into_iter()) {
+        if off + 4 <= moov.len() {
+            moov[off..off + 4].copy_from_slice(&val.to_be_bytes());
+        }
+    }
+    movie_duration
+}
+
+/// Reads only the container boxes of a finished fragmented MP4, sums the `tfdt` + `trun`
+/// durations for every track, then patches the durations in the `moov` in place.
+///
+/// This is the crash-proof close step: it never rewrites payload bytes and only touches ~40
+/// bytes at fixed offsets, so a 24 GB clip finalizes in milliseconds. Returns `None` when the
+/// file is not a fragmented MP4 produced by LANStream or cannot be patched safely.
+pub fn finalize_fmp4_file(path: &std::path::Path) -> Option<FinalizedDurations> {
+    use std::fs::OpenOptions;
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let mut file = OpenOptions::new().read(true).write(true).open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    // Collect top-level boxes (only their headers, not payloads).
+    let mut pos = 0u64;
+    let mut moov_range: Option<(u64, u64)> = None; // (box_start, box_len)
+    let mut moof_ranges: Vec<(u64, u64)> = Vec::new();
+    while pos + 8 <= file_len {
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        let mut hdr = [0u8; 16];
+        let n = file.read(&mut hdr).ok()?;
+        if n < 8 {
+            break;
+        }
+        let size32 = u32::from_be_bytes(hdr[0..4].try_into().ok()?) as u64;
+        let btype = &hdr[4..8];
+        let (size, hsize) = if size32 == 1 {
+            if n < 16 {
+                break;
+            }
+            (u64::from_be_bytes(hdr[8..16].try_into().ok()?), 16u64)
+        } else if size32 == 0 {
+            (file_len - pos, 8u64)
+        } else {
+            (size32, 8u64)
+        };
+        if size < hsize || pos + size > file_len {
+            break;
+        }
+        if btype == b"moov" {
+            moov_range = Some((pos, size));
+        } else if btype == b"moof" {
+            moof_ranges.push((pos, size));
+        }
+        pos += size;
+    }
+    let (moov_start, moov_len) = moov_range?;
+    if moov_len > 4 * 1024 * 1024 || moov_len < 64 {
+        return None;
+    }
+    let mut moov = vec![0u8; moov_len as usize];
+    file.seek(SeekFrom::Start(moov_start)).ok()?;
+    file.read_exact(&mut moov).ok()?;
+
+    // Read initial movie timescale.
+    let moov_hsize = read_box_header(&moov, 0, moov.len()).map(|(_, _, h)| h).unwrap_or(8);
+    let mut movie_timescale = 1000u32;
+    walk_boxes(&moov, moov_hsize, moov.len(), |btype, ps, be| {
+        if btype == b"mvhd" && ps + 20 <= be && moov[ps] == 0 {
+            movie_timescale = u32::from_be_bytes(moov[ps + 12..ps + 16].try_into().unwrap());
+        }
+    });
+    if movie_timescale == 0 {
+        movie_timescale = 1000;
+    }
+
+    // Track metadata from moov: track_id -> timescale; handler for reporting.
+    let mut track_info: Vec<(u32, u32, [u8; 4])> = Vec::new();
+    walk_boxes(&moov, moov_hsize, moov.len(), |btype, ps, be| {
+        if btype != b"trak" {
+            return;
+        }
+        let mut tid = 0u32;
+        let mut ts = 0u32;
+        let mut handler = *b"    ";
+        walk_boxes(&moov, ps, be, |tt, tps, tbe| match tt {
+            b"tkhd" if tps + 24 <= tbe => {
+                // v0: track_ID at payload+12; v1: track_ID at payload+20.
+                let off = if moov[tps] == 0 { tps + 12 } else { tps + 20 };
+                if off + 4 <= tbe {
+                    tid = u32::from_be_bytes(moov[off..off + 4].try_into().unwrap());
+                }
+            }
+            b"mdia" => {
+                walk_boxes(&moov, tps, tbe, |mt, mps, mbe| match mt {
+                    b"mdhd" if mps + 24 <= mbe => {
+                        let off = if moov[mps] == 0 { mps + 12 } else { mps + 20 };
+                        if off + 4 <= mbe {
+                            ts = u32::from_be_bytes(moov[off..off + 4].try_into().unwrap());
+                        }
+                    }
+                    b"hdlr" if mps + 12 <= mbe => {
+                        handler.copy_from_slice(&moov[mps + 8..mps + 12]);
+                    }
+                    _ => {}
+                });
+            }
+            _ => {}
+        });
+        if tid != 0 && ts != 0 {
+            track_info.push((tid, ts, handler));
+        }
+    });
+    if track_info.is_empty() {
+        return None;
+    }
+
+    // Aggregate per-track first tfdt / last decoded timestamp + durations across every moof.
+    struct Acc {
+        first_tfdt: Option<u64>,
+        last_end: u64,
+        total_dur: u64,
+        samples: u64,
+    }
+    let mut acc: std::collections::HashMap<u32, Acc> = std::collections::HashMap::new();
+    for (mstart, mlen) in &moof_ranges {
+        if *mlen > 16 * 1024 * 1024 {
+            continue;
+        }
+        let mut moof = vec![0u8; *mlen as usize];
+        file.seek(SeekFrom::Start(*mstart)).ok()?;
+        file.read_exact(&mut moof).ok()?;
+        let moof_hsize = read_box_header(&moof, 0, moof.len()).map(|(_, _, h)| h).unwrap_or(8);
+        walk_boxes(&moof, moof_hsize, moof.len(), |btype, ps, be| {
+            if btype != b"traf" {
+                return;
+            }
+            let mut tid: Option<u32> = None;
+            let mut tfdt: Option<u64> = None;
+            let mut dur_sum: u64 = 0;
+            let mut samples: u64 = 0;
+            walk_boxes(&moof, ps, be, |tt, tps, tbe| match tt {
+                b"tfhd" if tps + 8 <= tbe => {
+                    tid = Some(u32::from_be_bytes(moof[tps + 4..tps + 8].try_into().unwrap()));
+                }
+                b"tfdt" if tps + 8 <= tbe => {
+                    let ver = moof[tps];
+                    if ver == 1 && tps + 12 <= tbe {
+                        tfdt = Some(u64::from_be_bytes(moof[tps + 4..tps + 12].try_into().unwrap()));
+                    } else {
+                        tfdt = Some(u32::from_be_bytes(moof[tps + 4..tps + 8].try_into().unwrap()) as u64);
+                    }
+                }
+                b"trun" if tps + 8 <= tbe => {
+                    let flags = u32::from_be_bytes(moof[tps..tps + 4].try_into().unwrap()) & 0x00FF_FFFF;
+                    let cnt = u32::from_be_bytes(moof[tps + 4..tps + 8].try_into().unwrap()) as usize;
+                    let mut off = tps + 8;
+                    if flags & 0x000001 != 0 {
+                        off += 4;
+                    }
+                    if flags & 0x000004 != 0 {
+                        off += 4;
+                    }
+                    if flags & 0x000100 != 0 {
+                        for _ in 0..cnt {
+                            if off + 4 > tbe {
+                                break;
+                            }
+                            dur_sum += u32::from_be_bytes(moof[off..off + 4].try_into().unwrap()) as u64;
+                            off += 4;
+                            if flags & 0x000200 != 0 {
+                                off += 4;
+                            }
+                            if flags & 0x000400 != 0 {
+                                off += 4;
+                            }
+                            if flags & 0x000800 != 0 {
+                                off += 4;
+                            }
+                        }
+                    }
+                    samples += cnt as u64;
+                }
+                _ => {}
+            });
+            if let Some(tid) = tid {
+                let entry = acc.entry(tid).or_insert(Acc {
+                    first_tfdt: None,
+                    last_end: 0,
+                    total_dur: 0,
+                    samples: 0,
+                });
+                if let Some(t) = tfdt {
+                    let end = t.saturating_add(dur_sum);
+                    if entry.first_tfdt.is_none() || t < entry.first_tfdt.unwrap() {
+                        entry.first_tfdt = Some(t);
+                    }
+                    if end > entry.last_end {
+                        entry.last_end = end;
+                    }
+                }
+                entry.total_dur = entry.total_dur.saturating_add(dur_sum);
+                entry.samples = entry.samples.saturating_add(samples);
+            }
+        });
+    }
+
+    let mut durations_for_patch: Vec<(u32, u64, u32)> = Vec::new();
+    let mut video_ms = 0u64;
+    let mut audio_ms = 0u64;
+    for &(tid, ts, handler) in &track_info {
+        let dur = acc
+            .get(&tid)
+            .map(|a| {
+                let span = a.last_end.saturating_sub(a.first_tfdt.unwrap_or(0));
+                if span > 0 { span } else { a.total_dur }
+            })
+            .unwrap_or(0);
+        durations_for_patch.push((tid, dur, ts));
+        let ms = if ts > 0 { dur.saturating_mul(1000) / ts as u64 } else { 0 };
+        if &handler == b"vide" {
+            video_ms = ms;
+        } else if &handler == b"soun" {
+            audio_ms = ms;
+        }
+    }
+    let movie_ms = patch_moov_durations(&mut moov, movie_timescale, &durations_for_patch);
+
+    // Write back only the patched moov bytes.
+    file.seek(SeekFrom::Start(moov_start)).ok()?;
+    file.write_all(&moov).ok()?;
+    file.flush().ok()?;
+    let _ = file.sync_all();
+    Some(FinalizedDurations {
+        movie_ms,
+        video_ms,
+        audio_ms,
+    })
 }
 
 #[cfg(test)]
@@ -911,5 +1270,70 @@ mod tests {
         // Verify moof-relative video/audio data_offset markers land cleanly on payload inside mdat
         assert_eq!(&frag[moof_len + 8..moof_len + 12], &[0, 0, 0, 6]);
         assert_eq!(&frag[moof_len + 18..moof_len + 23], &[0x21, 0x10, 0x05, 0xAA, 0xBB]);
+    }
+
+    #[test]
+    fn finalize_fmp4_file_patches_movie_and_track_durations() {
+        use std::io::Write as _;
+
+        let mut annexb = Vec::new();
+        annexb.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0xE0, 0x2A, 0x95, 0xA8, 0x1E, 0x00, 0x89, 0xF9, 0x50]);
+        annexb.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80]);
+        annexb.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0xAB, 0xCD]);
+        let au = parse_access_unit(BitstreamCodec::H264, &annexb).expect("parse au");
+        let init = build_fmp4_init_segment(&Fmp4TrackConfig {
+            codec: BitstreamCodec::H264,
+            width: 1600,
+            height: 900,
+            vps: Vec::new(),
+            sps: au.sps.unwrap(),
+            pps: au.pps.unwrap(),
+            audio_specific_config: [0x11, 0x90],
+        });
+
+        let dir = std::env::temp_dir().join(format!("lanstream_finalize_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("clip.mp4");
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(&init).unwrap();
+        // 100 video frames @ 1500 ticks (90kHz) = 1.6667s; 79 audio frames @ 1024 (48kHz) = 1.6853s.
+        let mut vdts = 0u64;
+        let mut adts = 0u64;
+        for i in 1..=100u32 {
+            let vs = VideoSample {
+                avcc_payload: vec![0, 0, 0, 5, if i % 10 == 0 { 0x65 } else { 0x41 }, 1, 2, 3, 4],
+                duration_90k: 1500,
+                is_keyframe: i % 10 == 0,
+            };
+            let audio: Vec<Vec<u8>> = if i <= 79 { vec![vec![0x21, 0x10, 0x05, 0xAA, 0xBB]] } else { Vec::new() };
+            let frag = build_fmp4_fragment(i, vdts, &[vs], adts, &audio);
+            f.write_all(&frag).unwrap();
+            vdts += 1500;
+            adts += 1024 * audio.len() as u64;
+        }
+        f.sync_all().unwrap();
+        drop(f);
+
+        let d = finalize_fmp4_file(&path).expect("finalize should patch durations");
+        // video: 100 * 1500 / 90000 = 1.6667s -> 1666 ms
+        assert_eq!(d.video_ms, 1666, "video_ms={}", d.video_ms);
+        // audio: 79 * 1024 / 48000 = 1.6853s -> 1685 ms
+        assert_eq!(d.audio_ms, 1685, "audio_ms={}", d.audio_ms);
+        assert_eq!(d.movie_ms, 1685, "movie_ms={}", d.movie_ms);
+
+        // Re-read the file: payload intact, and mehd box present with the patched movie duration.
+        let bytes = std::fs::read(&path).unwrap();
+        let ftyp_len = u32::from_be_bytes(bytes[0..4].try_into().unwrap()) as usize;
+        assert_eq!(&bytes[ftyp_len + 4..ftyp_len + 8], b"moov");
+        let mehd_pos = bytes
+            .windows(4)
+            .position(|w| w == b"mehd")
+            .expect("mehd box must be present in mvex");
+        // mehd payload: version/flags(4) fragment_duration(4)
+        let mehd_dur = u32::from_be_bytes(bytes[mehd_pos + 8..mehd_pos + 12].try_into().unwrap());
+        assert_eq!(mehd_dur, 1685, "mehd fragment_duration={mehd_dur}");
+        // The original video payload still exists unchanged.
+        assert!(bytes.windows(9).any(|w| w == [0, 0, 0, 5, 0x65, 1, 2, 3, 4]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

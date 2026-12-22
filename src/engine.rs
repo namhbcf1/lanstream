@@ -1382,6 +1382,7 @@ impl ReceiverSession {
             let mut active_host = opts.host.clone();
             let mut active_audio = initial_audio;
             let mut use_sw_decode = opts.force_software_decoder;
+            let mut stream_attempt: u32 = 0;
 
             loop {
                 if sup_stop.load(Ordering::Relaxed) {
@@ -1486,22 +1487,44 @@ impl ReceiverSession {
                             active_audio.as_str()
                         };
                         on_status(true, format!("{} -> {}", active_host.ip, aud_label));
+                        stream_attempt += 1;
+                        let (ev_name, ev_msg) = if stream_attempt == 1 {
+                            (
+                                "ReceiverStarted",
+                                format!(
+                                    "Moonlight receiver PID {} started ({}x{} @ {} FPS bitrate_kbps={} codec={} decoder={})",
+                                    pid,
+                                    opts.width,
+                                    opts.height,
+                                    opts.fps,
+                                    opts.bitrate_kbps,
+                                    opts.video_codec,
+                                    if use_sw_decode { "software" } else { "hardware" }
+                                ),
+                            )
+                        } else {
+                            (
+                                "ReceiverStreamRestarted",
+                                format!(
+                                    "Moonlight receiver PID {} restarted after reconnect ({}x{} @ {} FPS bitrate_kbps={} codec={} decoder={})",
+                                    pid,
+                                    opts.width,
+                                    opts.height,
+                                    opts.fps,
+                                    opts.bitrate_kbps,
+                                    opts.video_codec,
+                                    if use_sw_decode { "software" } else { "hardware" }
+                                ),
+                            )
+                        };
                         lanstream_shm::append_diag_event(
                             "lanstream_app",
                             "INFO",
-                            "ReceiverStarted",
+                            ev_name,
+                            &ev_msg,
                             &format!(
-                                "Moonlight receiver PID {} started ({}x{} @ {} FPS bitrate_kbps={} codec={} decoder={})",
-                                pid,
-                                opts.width,
-                                opts.height,
-                                opts.fps,
-                                opts.bitrate_kbps,
-                                opts.video_codec,
-                                if use_sw_decode { "software" } else { "hardware" }
-                            ),
-                            &format!(
-                                "{{\"pid\":{},\"host\":\"{}\",\"vcam\":{},\"width\":{},\"height\":{},\"fps\":{},\"bitrate_kbps\":{}}}",
+                                "{{\"attempt\":{},\"pid\":{},\"host\":\"{}\",\"vcam\":{},\"width\":{},\"height\":{},\"fps\":{},\"bitrate_kbps\":{}}}",
+                                stream_attempt,
                                 pid,
                                 lanstream_shm::json_escape_str(&active_host.ip),
                                 opts.virtual_capture_card,
@@ -2807,6 +2830,7 @@ size=0
                 spool_dir: spool_dir.clone(),
                 host_label: "NAS-E2E-PC1".to_owned(),
                 wifi_zero_lag_spool: false,
+                ..Default::default()
             },
             Arc::new(|_| {}),
         )
@@ -3002,6 +3026,7 @@ size=0
                 spool_dir,
                 host_label: "REAL-NAS-PC1".to_owned(),
                 wifi_zero_lag_spool: false,
+                ..Default::default()
             },
             Arc::new(|_| {}),
         )

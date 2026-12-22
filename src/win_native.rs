@@ -1052,11 +1052,9 @@ pub fn pick_preferred_dedicated_mic_cable(
     {
         return Some(ep.clone());
     }
-    // Never auto-hijack primary CABLE Input while another app (e.g. TRUONGPHATDPI) uses it.
-    endpoints
-        .iter()
-        .find(|e| is_primary_standard_vb_cable(&e.name) && !e.in_use_by_other && e.name.to_ascii_lowercase().starts_with("cable input"))
-        .cloned()
+    // Never auto-use the primary CABLE Input: it belongs to TRUONGPHATDPI ("Mic đã lọc").
+    // Two writers on one cable would mix both sounds into a single microphone.
+    None
 }
 
 unsafe fn mmdevice_get_id_string(dev: *mut c_void) -> Option<String> {
@@ -1602,9 +1600,8 @@ pub fn rename_paired_mic_for_render(
     render_name: &str,
     new_label: &str,
 ) -> Result<bool, String> {
-    if !is_secondary_virtual_cable_render(render_name) && !is_primary_standard_vb_cable(render_name)
-    {
-        return Err("Chỉ đổi tên cho micro cáp ảo (VB-Audio Virtual / Hi-Fi / Cable A-D).".to_owned());
+    if !is_secondary_virtual_cable_render(render_name) {
+        return Err("Chỉ đổi tên cho cáp phụ (Hi-Fi / Cable A-D). Cáp chính CABLE dành cho TRUONGPHATDPI (\"Mic đã lọc\").".to_owned());
     }
     let cap_id = find_capture_endpoint_id_for_render(render_name)?;
     rename_audio_capture_endpoint_by_id(&cap_id, new_label)
@@ -3140,10 +3137,8 @@ mod tests {
             .map(|e| e.name),
             Some(cable_a_free.name.clone())
         );
-        assert_eq!(
-            pick_preferred_dedicated_mic_cable(&[primary_free], "").map(|e| e.name),
-            Some("CABLE Input (VB-Audio Virtual Cable)".to_owned())
-        );
+        // Cáp chính luôn dành cho TRUONGPHATDPI: không bao giờ tự chọn, dù đang rảnh.
+        assert!(pick_preferred_dedicated_mic_cable(&[primary_free], "").is_none());
         assert_eq!(
             extract_mmdevice_guid(r"SWD\MMDEVAPI\{0.0.1.00000000}.{BCAF92EB-7D48-4489-969B-5229D69B9777}"),
             Some("{bcaf92eb-7d48-4489-969b-5229d69b9777}".to_owned())

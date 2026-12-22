@@ -10,6 +10,8 @@ mod telemetry;
 mod theme;
 mod transport;
 mod updater;
+mod vault_hash;
+mod vault_transfer;
 mod virtual_mic;
 mod win_native;
 
@@ -112,6 +114,18 @@ fn default_nas_min_free_gb() -> u64 {
     3
 }
 
+fn default_nas_transfer_ip() -> String {
+    vault_transfer::DEFAULT_NAS_IP.to_owned()
+}
+
+fn default_nas_transfer_category() -> String {
+    vault_transfer::DEFAULT_CATEGORY.to_owned()
+}
+
+fn default_record_split_bytes() -> u64 {
+    4 * 1024 * 1024 * 1024
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AppSettings {
     mode: TabMode,
@@ -173,6 +187,12 @@ struct AppSettings {
     nas_auto_start: bool,
     #[serde(default = "default_nas_min_free_gb")]
     nas_min_free_gb: u64,
+    #[serde(default = "default_nas_transfer_ip")]
+    nas_transfer_ip: String,
+    #[serde(default = "default_nas_transfer_category")]
+    nas_transfer_category: String,
+    #[serde(default = "default_record_split_bytes")]
+    record_split_bytes: u64,
     #[serde(default)]
     migrated_900p60_default: bool,
     #[serde(default)]
@@ -479,6 +499,9 @@ fn load_or_default_settings(caps: &SystemSnapshot, mode_override: Option<TabMode
         nas_vault_dir: default_nas_vault_dir(),
         nas_auto_start: false,
         nas_min_free_gb: default_nas_min_free_gb(),
+        nas_transfer_ip: default_nas_transfer_ip(),
+        nas_transfer_category: default_nas_transfer_category(),
+        record_split_bytes: default_record_split_bytes(),
         migrated_900p60_default: true,
         migrated_70mbps_default: true,
         migrated_60mbps_default: true,
@@ -590,10 +613,15 @@ struct LanStreamApp {
     receiver_connected: bool,
     receiver_status_detail: String,
     recorder_session: Option<recorder::RecorderSession>,
+    /// True while the user wants a receiver session running (set on start, cleared on explicit stop).
+    user_wants_receiver: bool,
+    warned_recorder_error: bool,
+    pending_recorder_restart: bool,
     recorder_stopping: bool,
     recorder_stop_handle: Option<thread::JoinHandle<()>>,
     last_record_summary: Option<String>,
     nas_server: Option<recorder::NasVaultServer>,
+    vault: Option<vault_transfer::VaultHandle>,
     shm_reader: Option<lanstream_shm::ShmVideoReader>,
     vcam_telemetry: lanstream_shm::VideoTelemetry,
     mic_bridge: Option<mic_bridge::MicBridgeHandle>,
@@ -657,8 +685,7 @@ impl LanStreamApp {
         let scanner = Arc::new(Mutex::new(None));
         let nas_scanner = Arc::new(Mutex::new(None));
 
-        let mut app = Self {
-            vendor,
+        let mut app = Self {            vendor,
             caps,
             settings,
             tx,
@@ -678,10 +705,14 @@ impl LanStreamApp {
             receiver_connected: false,
             receiver_status_detail: "Sẵn sàng".to_owned(),
             recorder_session: None,
+            user_wants_receiver: false,
+            warned_recorder_error: false,
+            pending_recorder_restart: false,
             recorder_stopping: false,
             recorder_stop_handle: None,
             last_record_summary: None,
             nas_server: None,
+            vault: None,
             shm_reader: lanstream_shm::ShmVideoReader::open_default().ok(),
             vcam_telemetry: lanstream_shm::VideoTelemetry::default(),
             mic_bridge: None,
@@ -704,6 +735,7 @@ impl LanStreamApp {
         };
 
         if !app.smoke_mode && app.screenshot.is_none() {
+            app.ensure_vault_started();
             let init_snap = build_snapshot_from(
                 &app.caps,
                 app.settings.mode,
@@ -987,22 +1019,13 @@ impl LanStreamApp {
     }
 
     /// Render endpoint that carries Machine 1's audio into Machine 2's microphone list.
-    /// `mic_auto` prefers the dedicated secondary cable, then falls back to the primary
-    /// VB-Audio cable so single-cable machines can still expose a named microphone.
+    /// `mic_auto` chỉ dùng cáp phụ (CABLE-A/B); cáp chính dành cho TRUONGPHATDPI.
     fn mic_render_endpoint(&self) -> Option<AudioRenderEndpointInfo> {
         match self.settings.audio_device.as_str() {
             "vcam" | "default" | "" => None,
-            "mic_auto" => self
-                .caps
-                .dedicated_mic_cable
-                .clone()
-                .or_else(|| {
-                    self.caps
-                        .audio_details
-                        .iter()
-                        .find(|e| !e.in_use_by_other && win_native::is_primary_standard_vb_cable(&e.name))
-                        .cloned()
-                }),
+            // Chỉ dùng cáp phụ (CABLE-A/B, Hi-Fi...). Cáp chính `CABLE Input` dành cho app khác
+            // (vd TRUONGPHATDPI "Mic đã lọc"); trộn hai nguồn vào một cáp sẽ gây tiếng đè nhau.
+            "mic_auto" => self.caps.dedicated_mic_cable.clone(),
             explicit => self
                 .caps
                 .audio_details
@@ -1415,6 +1438,7 @@ impl LanStreamApp {
 
         self.banner_error = None;
         self.receiver_busy = true;
+        self.user_wants_receiver = true;
         self.receiver_status_detail = "Đang kết nối...".to_owned();
         if let Some(ref h) = host_opt {
             if h.ip != "127.0.0.1" {
@@ -1564,6 +1588,29 @@ impl LanStreamApp {
         }
     }
 
+    fn vault_local_dir(&self) -> PathBuf {
+        let p = self.settings.record_path.trim();
+        if p.is_empty() {
+            PathBuf::from(default_record_path())
+        } else {
+            PathBuf::from(p)
+        }
+    }
+
+    fn ensure_vault_started(&mut self) {
+        if self.vault.is_some() {
+            return;
+        }
+        let dir = self.vault_local_dir();
+        let handle = vault_transfer::VaultHandle::start(
+            dir,
+            self.settings.nas_transfer_ip.trim().to_owned(),
+            vault_transfer::DEFAULT_NAS_PORT,
+            self.settings.nas_transfer_category.trim().to_owned(),
+        );
+        self.vault = Some(handle);
+    }
+
     fn start_recorder(&mut self) {
         if self.recorder_session.is_some() {
             return;
@@ -1588,6 +1635,8 @@ impl LanStreamApp {
             .map(|h| h.host_name)
             .unwrap_or_else(|| "PC1".to_owned());
         let spool_dir = get_app_data_dir().join("Spool");
+        // One session id per recorder start: every rotated part shares this prefix.
+        let session_id = format!("{}", recorder::local_session_stamp());
         let opts = recorder::RecorderOpts {
             target,
             min_free_gb: 0,
@@ -1595,6 +1644,9 @@ impl LanStreamApp {
             spool_dir,
             host_label,
             wifi_zero_lag_spool: self.settings.wifi_zero_lag_spool,
+            session_id: session_id.clone(),
+            split_bytes: self.settings.record_split_bytes,
+            source_gap_warn_secs: 5,
         };
         let tx = self.tx.clone();
         match recorder::RecorderSession::start(
@@ -1606,11 +1658,42 @@ impl LanStreamApp {
             Ok(rec) => {
                 self.last_record_summary = None;
                 self.recorder_session = Some(rec);
+                self.push_log(format!("Phiên ghi hình mới: {session_id}"));
             }
             Err(e) => {
                 self.banner_error = Some(e.clone());
                 self.push_log(format!("Lỗi khởi tạo bộ ghi hình: {e}"));
             }
+        }
+    }
+
+    /// Watches the live receiver status: if the stream drops mid-session, the recorder is
+    /// finalized cleanly, and when the receiver reports connected again a fresh recorder session
+    /// is armed so the next frames are captured without manual intervention.
+    fn tick_recorder_watchdog(&mut self) {
+        let Some(ref rec) = self.recorder_session else {
+            return;
+        };
+        let st = rec.status();
+        if st.last_error.is_some() && !self.warned_recorder_error {
+            self.warned_recorder_error = true;
+            if let Some(ref e) = st.last_error {
+                self.push_log(format!("CẢNH BÁO ghi hình: {e}"));
+            }
+        }
+        // The receiver reported it lost the stream; finalize the current segment immediately
+        // rather than waiting for the recorder's own SHM timeout, then keep waiting for the
+        // receiver's auto-reconnect to report `connected` again.
+        if self.receiver_session.is_some()
+            && !self.receiver_connected
+            && st.recording
+            && !st.finalizing
+        {
+            self.push_log(
+                "Mất luồng thu hình: đang chốt an toàn đoạn đã ghi, sẽ tự ghi tiếp khi Máy 1 trở lại."
+                    .to_owned(),
+            );
+            self.stop_recorder();
         }
     }
 
@@ -1781,6 +1864,7 @@ impl LanStreamApp {
     }
 
     fn stop_receiver(&mut self) {
+        self.user_wants_receiver = false;
         self.stop_recorder();
         if let Some(sess) = self.receiver_session.take() {
             let tx = self.tx.clone();
@@ -1917,12 +2001,27 @@ impl LanStreamApp {
                 UiEvent::ReceiverStatus(connected, detail) => {
                     self.receiver_connected = connected;
                     self.receiver_status_detail = detail;
+                    // A reconnect attempt after a dropped stream: bring the recorder back so the
+                    // next healthy stream is captured into a new part automatically.
+                    if connected
+                        && self.settings.auto_record_fhd
+                        && self.receiver_session.is_some()
+                        && self.recorder_session.is_none()
+                    {
+                        if self.recorder_stopping {
+                            self.pending_recorder_restart = true;
+                        } else {
+                            self.start_recorder();
+                        }
+                    }
                 }
                 UiEvent::ReceiverStopped => {
                     self.stop_recorder();
                     self.receiver_busy = false;
                     self.receiver_connected = false;
                     self.receiver_status_detail = "Sẵn sàng".to_owned();
+                    // Receiver stopped by the user: do not auto-restart it.
+                    self.user_wants_receiver = false;
                 }
                 UiEvent::UpdateChecked { outcome, manual } => {
                     if matches!(
@@ -2008,6 +2107,18 @@ impl LanStreamApp {
                     if let Some(msg) = summary {
                         self.push_log(msg.clone());
                         self.last_record_summary = Some(msg);
+                    }
+                    // If the receiver came back while the previous segment was still closing,
+                    // arm a fresh recorder session now.
+                    if self.pending_recorder_restart {
+                        self.pending_recorder_restart = false;
+                        if self.settings.auto_record_fhd
+                            && self.receiver_session.is_some()
+                            && self.receiver_connected
+                            && self.recorder_session.is_none()
+                        {
+                            self.start_recorder();
+                        }
                     }
                 }
                 UiEvent::VirtualMicInstallerReady(setup) => {
@@ -2477,6 +2588,224 @@ impl LanStreamApp {
                 }
             });
         });
+    }
+
+    /// "Kho tạm trên máy": lists every finished recording in the local staging folder and offers
+    /// per-file / bulk verified transfer to the NAS. Works even when the recorder is stopped.
+    fn draw_vault_panel(&mut self, ui: &mut egui::Ui) {
+        if self.vault.is_none() {
+            self.ensure_vault_started();
+        }
+        let mut changed_target = false;
+        let mut refresh_vault = false;
+        let mut enqueue_one: Option<String> = None;
+        let mut enqueue_all = false;
+        let (st, local_dir) = match self.vault.as_ref() {
+            Some(vault) => (vault.status(), vault.local_dir().to_path_buf()),
+            None => return,
+        };
+        {
+            pane_frame().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.set_max_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Kho tạm trên máy — chuyển bản ghi sang NAS")
+                            .color(FG)
+                            .strong()
+                            .size(12.5),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if compact_button(ui, "Làm mới", false, true).clicked() {
+                            refresh_vault = true;
+                        }
+                        let pending = st.items.iter().filter(|i| {
+                            matches!(i.state, vault_transfer::TransferState::LocalOnly | vault_transfer::TransferState::Failed(_))
+                        }).count();
+                        if compact_button(ui, "Chuyển tất cả vào NAS", pending > 0 && !st.active, pending > 0)
+                            .on_hover_text("Chuyển mọi tệp chưa/ lỗi chuyển sang NAS; bản trên máy được giữ lại")
+                            .clicked()
+                        {
+                            enqueue_all = true;
+                        }
+                    });
+                });
+                ui.add_space(5.0);
+
+                // Target configuration for transfers.
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("NAS đích:").color(FG_DIM).size(11.0));
+                    if ui
+                        .add(
+                            TextEdit::singleline(&mut self.settings.nas_transfer_ip)
+                                .hint_text("192.168.1.200")
+                                .desired_width(140.0),
+                        )
+                        .changed()
+                    {
+                        changed_target = true;
+                    }
+                    if ui
+                        .add(
+                            TextEdit::singleline(&mut self.settings.nas_transfer_category)
+                                .hint_text("Unedited / Edited")
+                                .desired_width(120.0),
+                        )
+                        .changed()
+                    {
+                        changed_target = true;
+                    }
+                    ui.label(RichText::new("Thư mục trên NAS (Unedited / Edited)").color(FG_MUTE).size(10.5));
+                });
+                if changed_target {
+                    save_settings(&self.settings);
+                }
+                if st.active {
+                    let pct = if st.total_bytes > 0 {
+                        (st.sent_bytes.saturating_mul(100) / st.total_bytes) as u32
+                    } else {
+                        0
+                    };
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Đang chuyển {} tới {}:{} [{}] {}/{} — {}%",
+                            st.active_file.as_deref().unwrap_or(""),
+                            st.target_ip,
+                            st.target_port,
+                            st.category,
+                            format_bytes_human(st.sent_bytes),
+                            format_bytes_human(st.total_bytes),
+                            pct
+                        ))
+                        .color(ACCENT)
+                        .monospace()
+                        .size(11.0),
+                    );
+                } else if let Some(ref err) = st.last_error {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("Lần chuyển trước lỗi: {err}")).color(RED_TEXT).size(11.0),
+                    );
+                }
+                ui.add_space(6.0);
+
+                if st.items.is_empty() {
+                    well_frame().show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(
+                            RichText::new(format!(
+                                "Chưa có tệp MP4 nào trong {}.",
+                                local_dir.display()
+                            ))
+                            .color(FG_DIM)
+                            .size(11.5),
+                        );
+                    });
+                    return;
+                }
+
+                table_frame().show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.set_max_width(ui.available_width());
+                    ScrollArea::vertical()
+                        .id_salt("vault_table_scroll")
+                        .max_height(190.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            Grid::new("vault_grid")
+                                .num_columns(5)
+                                .spacing([10.0, 5.0])
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    for hdr in ["Tệp trên máy", "Dung lượng", "Trạng thái", "Ghi chú", ""] {
+                                        ui.label(
+                                            RichText::new(hdr)
+                                                .color(FG_MUTE)
+                                                .strong()
+                                                .size(11.0),
+                                        );
+                                    }
+                                    ui.end_row();
+                                    for item in &st.items {
+                                        ui.label(
+                                            RichText::new(truncate_text(&item.file_name, 42))
+                                                .color(FG)
+                                                .monospace()
+                                                .size(11.0),
+                                        );
+                                        ui.label(
+                                            RichText::new(format_bytes_human(item.size_bytes))
+                                                .color(FG_DIM)
+                                                .monospace()
+                                                .size(11.0),
+                                        );
+                                        let (lbl, col) = match &item.state {
+                                            vault_transfer::TransferState::LocalOnly => ("Ở máy", FG_DIM),
+                                            vault_transfer::TransferState::Queued => ("Trong hàng đợi", AMBER),
+                                            vault_transfer::TransferState::Transferring { sent, total } => {
+                                                let _ = (sent, total);
+                                                ("Đang chuyển...", ACCENT)
+                                            }
+                                            vault_transfer::TransferState::Verified { .. } => ("Đã xác minh trên NAS", OK),
+                                            vault_transfer::TransferState::Failed(_) => ("Lỗi", RED_TEXT),
+                                        };
+                                        ui.label(RichText::new(lbl).color(col).size(11.0));
+                                        ui.label(
+                                            RichText::new(truncate_text(&item.message, 46))
+                                                .color(FG_MUTE)
+                                                .size(10.5),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let can_send = matches!(
+                                                item.state,
+                                                vault_transfer::TransferState::LocalOnly
+                                                    | vault_transfer::TransferState::Failed(_)
+                                            ) && !st.active;
+                                            if compact_button(ui, "Chuyển vào NAS", false, can_send).clicked() {
+                                                enqueue_one = Some(item.file_name.clone());
+                                            }
+                                        });
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                });
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new("Tệp trên máy luôn được giữ lại sau khi chuyển; chỉ đánh dấu đã chuyển khi NAS xác nhận đủ byte + SHA-256.")
+                        .color(FG_MUTE)
+                        .size(10.5),
+                );
+            });
+        }
+        if changed_target {
+            if let Some(ref vault) = self.vault {
+                vault.configure(
+                    self.settings.nas_transfer_ip.trim().to_owned(),
+                    vault_transfer::DEFAULT_NAS_PORT,
+                    self.settings.nas_transfer_category.trim().to_owned(),
+                );
+            }
+        }
+        if refresh_vault {
+            if let Some(ref vault) = self.vault {
+                vault.refresh();
+            }
+        }
+        if enqueue_all {
+            if let Some(ref vault) = self.vault {
+                let n = vault.enqueue_all_pending();
+                self.push_log(format!("Đã xếp hàng chuyển {n} tệp vào NAS."));
+            }
+        }
+        if let Some(name) = enqueue_one {
+            if let Some(ref vault) = self.vault {
+                vault.enqueue(&name);
+                self.push_log(format!("Đã xếp hàng chuyển vào NAS: {name}"));
+            }
+        }
     }
 
     fn draw_receiver_tab(&mut self, ui: &mut egui::Ui) {
@@ -3267,7 +3596,10 @@ impl LanStreamApp {
             });
         });
 
-        ui.add_space(8.0);
+        let vault_local = self.vault_local_dir();
+        let vault_display = vault_local.to_string_lossy().into_owned();
+        let dir_changed = self.settings.record_path.trim() != vault_display;
+        let _ = dir_changed;
         pane_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.set_max_width(ui.available_width());
@@ -3305,6 +3637,32 @@ impl LanStreamApp {
                         && compact_button(ui, "Ghi Ngay", true, true).clicked()
                     {
                         self.start_recorder();
+                    }
+
+                    if let Some(ref vault) = self.vault {
+                        let vst = vault.status();
+                        let pending = vst.items.iter().filter(|i| {
+                            matches!(
+                                i.state,
+                                vault_transfer::TransferState::LocalOnly
+                                    | vault_transfer::TransferState::Failed(_)
+                            )
+                        }).count();
+                        if vst.active {
+                            let pct = if vst.total_bytes > 0 {
+                                (vst.sent_bytes.saturating_mul(100) / vst.total_bytes) as u32
+                            } else {
+                                0
+                            };
+                            let _ = compact_button(ui, &format!("Đang chuyển NAS {pct}%"), false, false);
+                        } else if pending > 0
+                            && compact_button(ui, &format!("Chuyển {pending} vào NAS"), true, true)
+                                .on_hover_text("Chuyển toàn bộ bản ghi đã xong trong Kho tạm sang NAS rồi xác minh SHA-256")
+                                .clicked()
+                        {
+                            let n = vault.enqueue_all_pending();
+                            self.push_log(format!("Đã xếp hàng chuyển {n} tệp vào NAS."));
+                        }
                     }
 
                     if let Some(ref rec) = self.recorder_session {
@@ -3593,8 +3951,42 @@ impl LanStreamApp {
                             .size(11.0),
                     );
                 });
+                if rec_active && rec_status.finalizing {
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new("Đang chốt tệp MP4 (flush + fsync + cập nhật thời lượng)...")
+                            .color(AMBER)
+                            .size(11.0),
+                    );
+                }
+                if let Some(ref err) = rec_status.last_error {
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new(format!("Cảnh báo ghi hình: {err}"))
+                            .color(RED_TEXT)
+                            .size(11.0),
+                    );
+                }
+                if let Some((free_b, total_b)) = query_disk_space(&vault_local) {
+                    let free_gb = free_b as f64 / (1024.0 * 1024.0 * 1024.0);
+                    let low = total_b > 0 && free_gb < 15.0;
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Ổ đệm local {}: còn trống {:.1} GB",
+                            if low { "(SẮP ĐẦY!)" } else { "" },
+                            free_gb
+                        ))
+                        .color(if low { AMBER } else { FG_MUTE })
+                        .size(10.5),
+                    );
+                }
             });
         });
+
+        let _ = dir_changed;
+        ui.add_space(8.0);
+        self.draw_vault_panel(ui);
     }
 
     fn draw_nas_tab(&mut self, ui: &mut egui::Ui) {
@@ -3798,12 +4190,15 @@ impl LanStreamApp {
                 }
             });
         });
+        ui.add_space(8.0);
+        self.draw_vault_panel(ui);
     }
 }
 
 impl eframe::App for LanStreamApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
+        self.tick_recorder_watchdog();
         if self.settings.mode == TabMode::Receiver {
             if let Some(ref reader) = self.shm_reader {
                 self.vcam_telemetry = reader.peek_telemetry();
@@ -3927,6 +4322,7 @@ impl eframe::App for LanStreamApp {
             || self.sender_busy
             || self.receiver_busy
             || self.recorder_stopping
+            || self.vault.as_ref().is_some_and(|v| v.is_busy())
             || self.nas_server.is_some()
             || !matches!(
                 self.update_state,
@@ -3938,6 +4334,9 @@ impl eframe::App for LanStreamApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(ref vault) = self.vault {
+            vault.stop();
+        }
         self.stop_recorder_blocking();
         if let Some(sess) = self.receiver_session.take() {
             sess.stop();
