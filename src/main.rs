@@ -3533,19 +3533,15 @@ impl LanStreamApp {
                             ui.add_space(4.0);
                             let (msg, col) = match self.caps.virtual_mic {
                                 virtual_mic::VirtualMicState::Missing => (
-                                    "Máy 2 chưa có cáp ảo. Bấm Cài mic ảo để app tự tải và cài Hi-Fi Cable chính thức của VB-Audio (cần quyền Admin và một lần khởi động lại).",
-                                    AMBER,
-                                ),
-                                virtual_mic::VirtualMicState::OnlyPrimaryCable => (
-                                    "Máy 2 chỉ có cáp VB-CABLE gốc, mà TikTok chặn sẵn tên này nên không chọn được. Bấm Cài mic ảo để thêm Hi-Fi Cable — TikTok chọn được tên này.",
+                                    "Máy 2 chưa có Voicemeeter. Bấm Cài mic ảo để app tự tải và cài Voicemeeter chính thức của VB-Audio (cần quyền Admin và một lần khởi động lại).",
                                     AMBER,
                                 ),
                                 virtual_mic::VirtualMicState::DriverInstalledRebootPending => (
-                                    "Đã cài driver mic ảo nhưng Windows chưa tạo thiết bị. Hãy khởi động lại máy rồi bấm Quét lại.",
+                                    "Đã cài Voicemeeter nhưng Windows chưa tạo thiết bị. Hãy khởi động lại máy rồi bấm Quét lại.",
                                     AMBER,
                                 ),
                                 virtual_mic::VirtualMicState::Ready => (
-                                    "Đã có cáp ảo riêng nhưng đang bận. Đóng ứng dụng khác đang dùng cáp ảo rồi bấm Quét lại.",
+                                    "Đã sẵn sàng: Voicemeeter AUX Input -> Out B2 (không dùng VB-CABLE).",
                                     AMBER,
                                 ),
                             };
@@ -3565,7 +3561,7 @@ impl LanStreamApp {
                             ui.add_space(2.0);
                             ui.label(
                                 RichText::new(
-                                    "Dùng VB-Audio Hi-Fi Cable (donationware) vì TikTok LIVE Studio chặn sẵn tên \"CABLE Output (VB-Audio Virtual Cable)\". LANStream chỉ tải gói gốc từ vb-audio.com và chạy bộ cài của tác giả.",
+                                    "Dùng VB-Audio Voicemeeter (AUX -> Out B2, miễn phí/donationware). TRUONGPHATDPI dùng kênh Input -> Out B1 nên không bao giờ lẫn tiếng.",
                                 )
                                 .color(FG_MUTE)
                                 .size(9.5),

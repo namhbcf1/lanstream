@@ -920,141 +920,123 @@ fn split_endpoint_adapter(name: &str) -> Option<(&str, &str)> {
     Some((desc, adapter))
 }
 
-pub fn is_primary_standard_vb_cable(name: &str) -> bool {
+pub fn is_primary_standard_vb_cable(_name: &str) -> bool {
+    false
+}
+
+/// True when `name` is the Voicemeeter AUX render endpoint reserved for LANStream.
+pub fn is_voicemeeter_aux_render(name: &str) -> bool {
     let Some((desc, adapter)) = split_endpoint_adapter(name) else {
         return false;
     };
     let d = desc.to_ascii_lowercase();
     let a = adapter.to_ascii_lowercase();
-    a == "vb-audio virtual cable" && (d == "cable input" || d == "cable in 16ch")
+    a.contains("voicemeeter") && d == "voicemeeter aux input"
 }
 
 pub fn is_secondary_virtual_cable_render(name: &str) -> bool {
-    let low = name.trim().to_ascii_lowercase();
-    if is_primary_standard_vb_cable(name) {
-        return false;
-    }
-    let Some((desc, adapter)) = split_endpoint_adapter(name) else {
-        return false;
-    };
-    let d = desc.to_ascii_lowercase();
-    let a = adapter.to_ascii_lowercase();
-    if a.contains("vb-audio hi-fi cable")
-        || a.contains("vb-audio cable a")
-        || a.contains("vb-audio cable b")
-        || a.contains("vb-audio cable c")
-        || a.contains("vb-audio cable d")
-    {
-        return d.contains("input") || d.contains("in ");
-    }
-    if a.contains("vb-audio voicemeeter") {
-        return d.contains("input");
-    }
-    if a.contains("virtual audio cable") && d.starts_with("line ") {
-        return true;
-    }
-    low.contains("steam streaming speakers")
+    is_voicemeeter_aux_render(name)
 }
 
 pub fn virtual_cable_mic_name(render_name: &str) -> Option<String> {
     let (desc, adapter) = split_endpoint_adapter(render_name)?;
     let a_low = adapter.to_ascii_lowercase();
     let d_low = desc.to_ascii_lowercase();
-    if a_low == "vb-audio virtual cable" && (d_low == "cable input" || d_low == "cable in 16ch") {
-        return Some(format!("CABLE Output ({adapter})"));
-    }
-    if a_low.contains("vb-audio hi-fi cable") {
-        return Some(format!("Hi-Fi Cable Output ({adapter})"));
-    }
-    if a_low.contains("vb-audio cable a") {
-        return Some(format!("CABLE-A Output ({adapter})"));
-    }
-    if a_low.contains("vb-audio cable b") {
-        return Some(format!("CABLE-B Output ({adapter})"));
-    }
-    if a_low.contains("vb-audio cable c") {
-        return Some(format!("CABLE-C Output ({adapter})"));
-    }
-    if a_low.contains("vb-audio cable d") {
-        return Some(format!("CABLE-D Output ({adapter})"));
-    }
-    if a_low.contains("vb-audio voicemeeter") {
-        let out_desc = desc.replace("Input", "Output").replace("input", "Output");
-        return Some(format!("{out_desc} ({adapter})"));
-    }
-    if a_low.contains("virtual audio cable") && d_low.starts_with("line ") {
-        return Some(format!("{desc} ({adapter})"));
-    }
-    if render_name.to_ascii_lowercase().contains("steam streaming speakers") {
-        return Some("Steam Streaming Microphone".to_owned());
+    if a_low.contains("voicemeeter") && d_low == "voicemeeter aux input" {
+        return Some(format!("Voicemeeter Out B2 ({adapter})"));
     }
     None
-}
-
-fn secondary_cable_priority(name: &str) -> u8 {
-    let low = name.to_ascii_lowercase();
-    if low.contains("vb-audio cable a") {
-        0
-    } else if low.contains("vb-audio hi-fi cable") {
-        1
-    } else if low.contains("vb-audio cable b") {
-        2
-    } else if low.contains("vb-audio cable c") || low.contains("vb-audio cable d") {
-        3
-    } else if low.contains("voicemeeter aux input") {
-        4
-    } else if low.contains("voicemeeter input") {
-        5
-    } else if low.contains("virtual audio cable") {
-        6
-    } else {
-        7
-    }
 }
 
 pub fn pick_preferred_dedicated_mic_cable(
     endpoints: &[AudioRenderEndpointInfo],
-    preferred_label: &str,
+    _preferred_label: &str,
 ) -> Option<AudioRenderEndpointInfo> {
-    // Keep the previously renamed cable paired across rescans and restarts. Prefer a
-    // dedicated cable: on machines that have both, the primary VB-CABLE must stay available
-    // for whatever LANStream itself routes, while the secondary cable is the one TikTok uses.
-    let wanted = preferred_label.trim();
-    if !wanted.is_empty() {
-        let matches = |ep: &AudioRenderEndpointInfo| {
-            ep.is_virtual_cable
-                && ep
-                    .mic_pair_name
-                    .as_deref()
-                    .is_some_and(|name| name.trim() == wanted)
-        };
-        if let Some(ep) = endpoints
-            .iter()
-            .find(|e| e.is_secondary_cable && matches(e))
-        {
-            return Some(ep.clone());
-        }
-        if let Some(ep) = endpoints.iter().find(|e| matches(e)) {
-            return Some(ep.clone());
-        }
-    }
-    if let Some(ep) = endpoints
+    endpoints
         .iter()
-        .filter(|e| e.is_secondary_cable && !e.in_use_by_other)
-        .min_by_key(|e| secondary_cable_priority(&e.name))
-    {
-        return Some(ep.clone());
+        .find(|e| is_voicemeeter_aux_render(&e.name))
+        .cloned()
+}
+
+/// Builds the Voicemeeter Remote API parameter string that routes ONLY the AUX strip to bus B2.
+/// - Potato (`edition == 3`): Strip[6] (VAIO3=7, AUX=6, VAIO=5), A1..A5=0, B1=0, B2=1, B3=0.
+/// - Banana (`edition == 2`): Strip[4] (AUX=4, VAIO=3), A1..A3=0, B1=0, B2=1.
+pub fn build_voicemeeter_aux_routing_params(edition: u32) -> Option<String> {
+    match edition {
+        3 => Some(
+            "Strip[6].A1=0;Strip[6].A2=0;Strip[6].A3=0;Strip[6].A4=0;Strip[6].A5=0;\
+             Strip[6].B1=0;Strip[6].B2=1;Strip[6].B3=0;"
+                .to_owned(),
+        ),
+        2 => Some(
+            "Strip[4].A1=0;Strip[4].A2=0;Strip[4].A3=0;Strip[4].B1=0;Strip[4].B2=1;".to_owned(),
+        ),
+        _ => None,
     }
-    if let Some(ep) = endpoints
-        .iter()
-        .filter(|e| e.is_secondary_cable)
-        .min_by_key(|e| secondary_cable_priority(&e.name))
-    {
-        return Some(ep.clone());
+}
+
+/// Loads `VoicemeeterRemote64.dll` dynamically and ensures AUX routes ONLY to bus B2.
+pub fn apply_voicemeeter_aux_routing() -> Result<String, String> {
+    let base = Path::new(r"C:\Program Files (x86)\VB\Voicemeeter");
+    let dll = base.join("VoicemeeterRemote64.dll");
+    if !dll.is_file() {
+        return Err("Chưa tìm thấy VoicemeeterRemote64.dll.".to_owned());
     }
-    // Never auto-use the primary CABLE Input: it belongs to TRUONGPHATDPI ("Mic đã lọc").
-    // Two writers on one cable would mix both sounds into a single microphone.
-    None
+    let edition = if base.join("voicemeeter8x64.exe").is_file() || base.join("voicemeeter8.exe").is_file() {
+        3u32
+    } else if base.join("voicemeeterpro.exe").is_file() {
+        2u32
+    } else {
+        1u32
+    };
+    let params = build_voicemeeter_aux_routing_params(edition)
+        .ok_or_else(|| "Bản Voicemeeter Standard không có kênh AUX/B2.".to_owned())?;
+
+    extern "system" {
+        fn LoadLibraryW(lpLibFileName: *const u16) -> *mut c_void;
+        fn GetProcAddress(hModule: *mut c_void, lpProcName: *const u8) -> *mut c_void;
+        fn FreeLibrary(hLibModule: *mut c_void) -> i32;
+    }
+
+    unsafe {
+        let wide = to_wide(&dll.display().to_string());
+        let h = LoadLibraryW(wide.as_ptr());
+        if h.is_null() {
+            return Err("Không nạp được VoicemeeterRemote64.dll.".to_owned());
+        }
+        let login_p = GetProcAddress(h, b"VBVMR_Login\0".as_ptr());
+        let logout_p = GetProcAddress(h, b"VBVMR_Logout\0".as_ptr());
+        let run_p = GetProcAddress(h, b"VBVMR_RunVoicemeeter\0".as_ptr());
+        let set_p = GetProcAddress(h, b"VBVMR_SetParameters\0".as_ptr());
+        if login_p.is_null() || logout_p.is_null() || set_p.is_null() {
+            FreeLibrary(h);
+            return Err("Thiếu hàm API trong VoicemeeterRemote64.dll.".to_owned());
+        }
+        let login: extern "system" fn() -> i32 = std::mem::transmute(login_p);
+        let logout: extern "system" fn() -> i32 = std::mem::transmute(logout_p);
+        let set_params: extern "system" fn(*const u8) -> i32 = std::mem::transmute(set_p);
+
+        let lr = login();
+        if lr < 0 {
+            FreeLibrary(h);
+            return Err(format!("VBVMR_Login thất bại ({lr})."));
+        }
+        if lr == 1 && !run_p.is_null() {
+            let run_vm: extern "system" fn(i32) -> i32 = std::mem::transmute(run_p);
+            let _ = run_vm(edition as i32);
+            std::thread::sleep(std::time::Duration::from_millis(600));
+        }
+        let mut cstr = params.clone().into_bytes();
+        cstr.push(0);
+        let rc = set_params(cstr.as_ptr());
+        let _ = logout();
+        FreeLibrary(h);
+        if rc >= 0 {
+            Ok(format!("Đã định tuyến Voicemeeter AUX -> B2 (edition={edition})."))
+        } else {
+            Err(format!("VBVMR_SetParameters thất bại ({rc})."))
+        }
+    }
 }
 
 unsafe fn mmdevice_get_id_string(dev: *mut c_void) -> Option<String> {
@@ -1577,31 +1559,37 @@ pub fn default_capture_desc_for_render(render_name: &str) -> Option<String> {
     split_endpoint_adapter(&paired).map(|(desc, _)| desc.to_owned())
 }
 
-/// Resolves the capture endpoint id that carries audio for `render_name`.
+/// Resolves the capture endpoint id (`Voicemeeter Out B2`) paired with `Voicemeeter AUX Input`.
 pub fn find_capture_endpoint_id_for_render(render_name: &str) -> Result<String, String> {
+    if !is_voicemeeter_aux_render(render_name) {
+        return Err(format!(
+            "Chỉ hỗ trợ ghép đầu thu cho \"Voicemeeter AUX Input\", không phải \"{render_name}\"."
+        ));
+    }
     let captures = list_audio_capture_endpoints_detailed();
-    captures
-        .into_iter()
-        .find(|(_, _, iface)| capture_matches_render_adapter(render_name, iface))
-        .map(|(id, _, _)| id)
-        .ok_or_else(|| format!("Không tìm thấy đầu micro tương ứng với \"{render_name}\"."))
+    if let Some((id, _, _)) = captures.iter().find(|(_, desc, iface)| {
+        let i_low = strip_pnp_adapter_index(iface).to_ascii_lowercase();
+        let d_low = desc.trim().to_ascii_lowercase();
+        i_low.contains("voicemeeter")
+            && (d_low == "voicemeeter out b2" || d_low == "voicemeeter aux output")
+    }) {
+        return Ok(id.clone());
+    }
+    Err(format!(
+        "Không tìm thấy đầu micro Voicemeeter Out B2 cho \"{render_name}\"."
+    ))
 }
 
-/// Finds the capture endpoint paired with a virtual-cable render endpoint and renames it.
-///
-/// Supports both the dedicated secondary cable and the primary `VB-Audio Virtual Cable`.
-/// Renaming the primary capture endpoint is what lets Machine 2 present Machine 1's audio
-/// as its own microphone (e.g. `Mic May 1`) to TikTok LIVE Studio / OBS, instead of the
-/// generic `CABLE Output (VB-Audio Virtual Cable)` label that looks like the raw VB device.
-///
-/// Note: Windows always appends the adapter name, so TikTok shows
-/// `Mic May 1 (VB-Audio Virtual Cable)`. That is expected and unambiguous.
+/// Finds the `Voicemeeter Out B2` capture endpoint paired with `Voicemeeter AUX Input` and renames it.
 pub fn rename_paired_mic_for_render(
     render_name: &str,
     new_label: &str,
 ) -> Result<bool, String> {
-    if !is_secondary_virtual_cable_render(render_name) {
-        return Err("Chỉ đổi tên cho cáp phụ (Hi-Fi / Cable A-D). Cáp chính CABLE dành cho TRUONGPHATDPI (\"Mic đã lọc\").".to_owned());
+    if !is_voicemeeter_aux_render(render_name) {
+        return Err(
+            "Chỉ đổi tên cho đầu ra B2 của Voicemeeter AUX Input (B1 dành cho TRUONGPHATDPI)."
+                .to_owned(),
+        );
     }
     let cap_id = find_capture_endpoint_id_for_render(render_name)?;
     rename_audio_capture_endpoint_by_id(&cap_id, new_label)
@@ -3080,77 +3068,56 @@ mod tests {
 
     #[test]
     fn virtual_cable_priority_protects_busy_primary_and_matches_capture_pair() {
-        let primary_busy = AudioRenderEndpointInfo {
+        let aux = AudioRenderEndpointInfo {
+            id: "{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}".to_owned(),
+            name: "Voicemeeter AUX Input (VB-Audio Voicemeeter VAIO)".to_owned(),
+            is_virtual_cable: true,
+            is_secondary_cable: true,
+            in_use_by_other: false,
+            mic_pair_name: Some("Voicemeeter Out B2 (VB-Audio Voicemeeter VAIO)".to_owned()),
+        };
+        let vaio = AudioRenderEndpointInfo {
+            id: "{0.0.0.00000000}.{aaaaaaaa-2222-3333-4444-555555555555}".to_owned(),
+            name: "Voicemeeter Input (VB-Audio Voicemeeter VAIO)".to_owned(),
+            is_virtual_cable: false,
+            is_secondary_cable: false,
+            in_use_by_other: false,
+            mic_pair_name: None,
+        };
+        let cable = AudioRenderEndpointInfo {
             id: "{0.0.0.00000000}.{f7eeb8f1-cd2e-4fb0-ab43-e05376d8b583}".to_owned(),
             name: "CABLE Input (VB-Audio Virtual Cable)".to_owned(),
-            is_virtual_cable: true,
+            is_virtual_cable: false,
             is_secondary_cable: false,
-            in_use_by_other: true,
-            mic_pair_name: Some("CABLE Output (VB-Audio Virtual Cable)".to_owned()),
-        };
-        let primary_free = AudioRenderEndpointInfo {
             in_use_by_other: false,
-            ..primary_busy.clone()
-        };
-        let hifi_free = AudioRenderEndpointInfo {
-            id: "{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}".to_owned(),
-            name: "Hi-Fi Cable Input (VB-Audio Hi-Fi Cable)".to_owned(),
-            is_virtual_cable: true,
-            is_secondary_cable: true,
-            in_use_by_other: false,
-            mic_pair_name: Some("Hi-Fi Cable Output (VB-Audio Hi-Fi Cable)".to_owned()),
-        };
-        let cable_a_free = AudioRenderEndpointInfo {
-            id: "{0.0.0.00000000}.{aaaaaaaa-2222-3333-4444-555555555555}".to_owned(),
-            name: "CABLE-A Input (2- VB-Audio Cable A)".to_owned(),
-            is_virtual_cable: true,
-            is_secondary_cable: true,
-            in_use_by_other: false,
-            mic_pair_name: Some("CABLE-A Output (2- VB-Audio Cable A)".to_owned()),
+            mic_pair_name: None,
         };
 
-        assert!(is_primary_standard_vb_cable(&primary_busy.name));
-        assert!(!is_secondary_virtual_cable_render(&primary_busy.name));
-        assert!(is_secondary_virtual_cable_render(&hifi_free.name));
-        assert!(is_secondary_virtual_cable_render(&cable_a_free.name));
+        assert!(!is_primary_standard_vb_cable(&cable.name));
+        assert!(is_voicemeeter_aux_render(&aux.name));
+        assert!(!is_voicemeeter_aux_render(&vaio.name));
+        assert!(!is_voicemeeter_aux_render(&cable.name));
+        assert!(is_secondary_virtual_cable_render(&aux.name));
+        assert!(!is_secondary_virtual_cable_render(&vaio.name));
+        assert_eq!(
+            virtual_cable_mic_name(&aux.name),
+            Some("Voicemeeter Out B2 (VB-Audio Voicemeeter VAIO)".to_owned())
+        );
+        assert_eq!(
+            pick_preferred_dedicated_mic_cable(&[cable, vaio, aux.clone()], "").map(|e| e.name),
+            Some(aux.name)
+        );
 
-        // When only primary CABLE Input exists and TRUONGPHATDPI holds it, return None.
-        assert!(pick_preferred_dedicated_mic_cable(&[primary_busy.clone()], "").is_none());
-        let mut named = hifi_free.clone();
-        named.mic_pair_name = Some("VB-MicMay1".to_owned());
-        assert_eq!(
-            pick_preferred_dedicated_mic_cable(&[cable_a_free.clone(), named.clone()], "VB-MicMay1")
-                .map(|ep| ep.id),
-            Some(named.id)
-        );
-        // Secondary cables win over even a free primary cable; CABLE-A wins over Hi-Fi.
-        assert_eq!(
-            pick_preferred_dedicated_mic_cable(&[primary_free.clone(), hifi_free.clone()], "")
-                .map(|e| e.name),
-            Some(hifi_free.name.clone())
-        );
-        assert_eq!(
-            pick_preferred_dedicated_mic_cable(
-                &[primary_busy, hifi_free, cable_a_free.clone()],
-                ""
-            )
-            .map(|e| e.name),
-            Some(cable_a_free.name.clone())
-        );
-        // Cáp chính luôn dành cho TRUONGPHATDPI: không bao giờ tự chọn, dù đang rảnh.
-        assert!(pick_preferred_dedicated_mic_cable(&[primary_free], "").is_none());
+        let p3 = build_voicemeeter_aux_routing_params(3).unwrap();
+        assert!(p3.contains("Strip[6].B2=1;") && p3.contains("Strip[6].B1=0;"));
+        let p2 = build_voicemeeter_aux_routing_params(2).unwrap();
+        assert!(p2.contains("Strip[4].B2=1;") && p2.contains("Strip[4].B1=0;"));
+        assert!(build_voicemeeter_aux_routing_params(1).is_none());
+
         assert_eq!(
             extract_mmdevice_guid(r"SWD\MMDEVAPI\{0.0.1.00000000}.{BCAF92EB-7D48-4489-969B-5229D69B9777}"),
             Some("{bcaf92eb-7d48-4489-969b-5229d69b9777}".to_owned())
         );
-        assert!(capture_matches_render_adapter(
-            "CABLE-A Input (2- VB-Audio Cable A)",
-            "VB-Audio Cable A"
-        ));
-        assert!(!capture_matches_render_adapter(
-            "Hi-Fi Cable Input (VB-Audio Hi-Fi Cable)",
-            "VB-Audio Virtual Cable"
-        ));
     }
 
     #[test]
