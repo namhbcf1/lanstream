@@ -127,16 +127,11 @@ pub fn window_title(slot: u8) -> String {
     }
 }
 
-/// Default LANStream audio render route for a fresh profile.
-/// - P1/legacy: `mic_auto` -> Voicemeeter AUX -> B2 (existing behaviour).
-/// - P2: VB-CABLE input/output (independent, no Voicemeeter strip needed).
-/// - P3: Voicemeeter VAIO3 -> B3 (requires Voicemeeter Potato).
-pub fn default_audio_device(slot: u8) -> &'static str {
-    match slot {
-        2 => "CABLE Input (VB-Audio Virtual Cable)",
-        3 => "Voicemeeter VAIO3 Input (VB-Audio Voicemeeter VAIO)",
-        _ => "mic_auto",
-    }
+/// Audio route for every profile (P1/P2/P3): the LANStream virtual Capture Card's shared
+/// PCM ring (`vcam`), consumed by TP Audio Router / OBS / TikTok LIVE.
+/// The old Voicemeeter / VB-Cable render routes were removed.
+pub fn default_audio_device(_slot: u8) -> &'static str {
+    "vcam"
 }
 
 /// Default recordings folder suffix for profiles 2/3; P1 keeps the legacy folder.
@@ -344,10 +339,10 @@ mod tests {
         assert_eq!(window_title(1), "LANStream [P1]");
         assert_eq!(window_title(2), "LANStream [P2]");
         assert_eq!(window_title(3), "LANStream [P3]");
-        assert_eq!(default_audio_device(0), "mic_auto");
-        assert_eq!(default_audio_device(1), "mic_auto");
-        assert!(default_audio_device(2).starts_with("CABLE Input"));
-        assert!(default_audio_device(3).starts_with("Voicemeeter VAIO3 Input"));
+        assert_eq!(default_audio_device(0), "vcam");
+        assert_eq!(default_audio_device(1), "vcam");
+        assert_eq!(default_audio_device(2), "vcam");
+        assert_eq!(default_audio_device(3), "vcam");
         assert_eq!(record_profile_subfolder(0), None);
         assert_eq!(record_profile_subfolder(1), None);
         assert_eq!(record_profile_subfolder(2).as_deref(), Some("P2"));

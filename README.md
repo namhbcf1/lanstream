@@ -10,20 +10,19 @@ Cầu nối truyền hình ảnh & âm thanh Dual-PC qua mạng LAN biến toàn
   - Âm thanh Máy 1 giữ nguyên **0ms (Song song)**, đồng thời truyền sang Máy 2 qua LAN.
 
 - **Máy 2: Capture Card Không Dây (PC Stream -> OBS / TikTok LIVE Studio)**
-  - Mở tab **Máy 2: Capture Card Không Dây**, LANStream tự quét máy phát trong mạng LAN (hoặc nhập tay **IP Máy 1** rồi bấm **Kết nối IP**).
-  - Chọn độ phân giải & FPS (`1920x1080 @ 60 FPS`, `1920x1080 @ 120 FPS`, `1280x720 @ 60 FPS`, `2560x1440 @ 60 FPS`), băng thông tùy chỉnh lên tới **`500 Mbps`** (`35` - `500 Mbps`), chuẩn nén (`H.264 CAVLC` / `HEVC`) và chế độ **Capture Card Ảo (Ẩn cửa sổ)**.
+  - Mở tab **Nhận**, LANStream tự quét máy phát trong mạng LAN (hoặc nhập tay IP Máy 1 rồi bấm **Kết nối**).
+  - Chọn độ phân giải (`1600x900` / `1920x1080` @ 60 FPS), bitrate **10–500 Mbps** (mặc định 60 Mbps), chuẩn nén (`H.264` / **`HEVC (H.265)` mặc định** / Tự động), giải mã (**GPU mặc định** / CPU) và chế độ **Capture Card ảo**.
   - Tối ưu độ trễ siêu thấp (`v1.4.1`): tắt `--no-vsync` / `--no-frame-pacing` khi chạy Capture Card Ảo, hạ `fec_percentage = 10`, đồng bộ khung hình qua Win32 `FrameReadyEvent` (`<0.3 ms` SHM -> DirectShow), SIMD `1:1 YUY2`, đệm âm thanh thích ứng `20 ms`, vòng đệm SHM `8` khe (`128 MiB` packet ring), tự nâng `SO_RCVBUF` UDP lên `16 MiB` và khóa tiến trình P-core (`EcoQoS` off).
-  - Bấm **Bắt Đầu Thu**: máy thu hỗ trợ giải mã **CPU đa luồng (An toàn iGPU)** hoặc **GPU phần cứng (`D3D11VA` tự fallback khi xung đột iGPU)**, đẩy khung hình (`YUY2` / `NV12` / `MJPEG`) và âm thanh (`44.1 / 48 kHz PCM`) trực tiếp vào driver ảo DirectShow.
+  - Bấm **Bắt đầu**: máy thu giải mã **GPU phần cứng** (mặc định; máy chỉ có Intel iGPU tự dùng CPU đa luồng cho an toàn), đẩy khung hình (`NV12` @ 60 FPS) và âm thanh (`44.1 / 48 kHz PCM`) trực tiếp vào driver ảo DirectShow.
   - Trong **OBS Studio** (`Video Capture Device`) hoặc **TikTok LIVE Studio** (`Add source -> Capture card`):
     - **Video device**: chọn **`LANStream Capture Card`**.
     - **Audio capture**: tự động khớp **`LANStream Capture Card`** (giống Capture Card cắm dây UVC).
-  - **Ghi lưu tự động FHD không giới hạn (`0%` nén lại, Crash-proof `fMP4` phân mảnh mịn `250 ms`)**: hỗ trợ chế độ **Chống trễ Wi-Fi (Đệm SSD Máy 2 -> NAS)** giúp `0%` xung đột phát Wi-Fi trong lúc Live rồi tự đẩy sang **Máy 3: Kho Lưu Trữ NAS** ngay khi ngắt, giới hạn cứng hàng đợi RAM `<= 64 MiB`, kết hợp `64 MB` đệm ghi DDR RAM + TCP BBR + bộ nhớ đệm phát lại Intel N150 QuickSync VAAPI `6 Mbps` trên NAS. Nếu Máy 1 ngắt hoặc bấm **Ngắt Thu**, file `.mp4` tự động chốt hoàn chỉnh; nếu NAS/SMB tạm mất mạng, **Spool dự phòng** (`%LOCALAPPDATA%\LANStream\Spool`) tự giữ frame và đồng bộ lại khi NAS trực tuyến.
-  - Bấm **`Lỗi Online`** hoặc **`Gửi Lỗi`** ở thanh trên để đẩy và xem nhật ký chẩn đoán đa tiến trình trực tuyến tại **`https://lanstream-logs.bangachieu2.workers.dev`**.
+  - **Ghi lưu tự động FHD không giới hạn (`0%` nén lại, Crash-proof `fMP4` phân mảnh mịn `250 ms`)**: bật **Tự lưu** trong thẻ **Ghi MP4** để tự ghi mỗi phiên thu. Thư mục lưu hiển thị ngay trong thẻ (**Lưu tại**) và đổi được bằng nút **Đổi thư mục** (hộp thoại chọn thư mục của Windows, lưu vào `settings.json`). Nếu Máy 1 ngắt hoặc bấm **Dừng**, file `.mp4` tự động chốt hoàn chỉnh.
+  - **Tên tệp ghi hình:** `LANSTREAM_<ngày_tháng_năm>_<MÁY>.mp4`, ví dụ `LANSTREAM_27_12_2026_MAY1.mp4` (phần 1 không có `_p0001`); các phần xoay vòng thêm `_p0002`, `_p0003`… `<MÁY>` lấy từ tên Máy 1 đang phát (in hoa, bỏ dấu, chỉ chữ/số; không có thì dùng `MAY1`/tên máy). Ghi trùng tên trong cùng ngày sẽ thêm `_1`, `_2`… chứ không ghi đè. File cũ `LANStream_*.mp4` vẫn được nhận diện khi tự dọn/chọn tệp mới nhất.
+  - Giao diện mới dùng **GPUI Kit** (một cửa sổ duy nhất, nền tối, ít chữ): tab **Gửi** / **Nhận**, cài đặt gọn trong thẻ **Cài đặt**, nhật ký thu gọn ở chân cửa sổ.
+  - Mặc định mới: **HEVC (H.265)** + **giải mã GPU** (máy chỉ có Intel iGPU tự fallback CPU); âm thanh luôn đi qua **Capture Card ảo · PCM ring** (không cần Voicemeeter/VB-Cable).
 
-- **Máy 3: Kho Lưu Trữ NAS (Windows 1-Click hoặc Linux Server cổng TCP `48197` / UDP `48198` / Replay Web `48199`)**
-  - Trên Windows: mở tab **Máy 3: Kho Lưu Trữ NAS** và bấm **Bật Kho Lưu Trữ NAS**.
-  - Trên Linux / NAS riêng (`Debian`/`CasaOS`): chạy dịch vụ `nas-linux/lanstream_nas_daemon.py` qua `nas-linux/lanstream-nas.service` (lưu thẳng `/DATA/LANStream`, tự phát hiện qua UDP `48198`, giữ trống SSD NVMe theo ngưỡng cấu hình).
-  - Bấm **Xem Replay** ngay trên Máy 2 hoặc truy cập `http://<IP-NAS>:48199` để tua xem lại video FHD `60FPS` (HTTP `Range`), tải MP4 gốc hoặc dọn tệp cũ trực tiếp trên trình duyệt.
+- **Kho NAS đã bị gỡ bỏ hoàn toàn (v2.0.0)**: không còn tab **Kho NAS**, NAS server/vault/Replay/Spool/NAS TCP client, thư mục `nas-linux/`; video được ghi trực tiếp vào thư mục local (hoặc SMB `\\server\share` nhập tay) bạn chọn. Voicemeeter/VB-Cable cũng đã bị xoá khỏi mã nguồn.
 
 ## Kiến trúc Zero-Auth / Zero-Password
 
@@ -37,7 +36,7 @@ Cầu nối truyền hình ảnh & âm thanh Dual-PC qua mạng LAN biến toàn
   - Bộ cài `LANStream-Setup-<version>.exe`
   - Tệp manifest `latest.json` chứa `version`, `tag`, `url`, `sha256` và `size` để kiểm tra và cập nhật trực tuyến.
 
-## Multi-profile: 3 phiên thu độc lập trên một PC (v1.9.0)
+## Multi-profile: 3 phiên thu độc lập trên một PC (v1.9.0, UI GPUI v2.0.0)
 
 LANStream hỗ trợ chạy **tối đa 3 profile thu (P1/P2/P3) cùng lúc**, mỗi profile là một tiến trình/cửa sổ riêng với dữ liệu, shared memory, virtual camera, âm thanh, thư mục ghi và Moonlight riêng:
 
@@ -53,9 +52,9 @@ LANStream hỗ trợ chạy **tối đa 3 profile thu (P1/P2/P3) cùng lúc**, m
 - Mở nhanh: `LANStream-Multi.bat` (menu chọn 1/2/3/cả 3) hoặc `Mo-LANStream-P1.bat` … `Mo-LANStream-P3.bat`. Cờ CLI: `LANStream.exe --profile=1|2|3 --mode=receiver`.
 - Không mở trùng một slot: bản thứ hai tự thoát và đưa cửa sổ đang chạy lên trước.
 - P1 giữ nguyên CLSID/tên camera cũ để tương thích cấu hình đã có; P2/P3 dùng CLSID riêng `{B842F6E1-9D31-4E5C-A7F0-19C8E3405003/5004}` và `...5005/5006`. Chạy `regsvr32 /s lanstream_vcam64.dll` (quyền Admin) hoặc script `Cai-dat-LANStream-3Profile.bat` để đăng ký đủ 3 camera dưới HKLM.
-- P2/P3 chỉ dùng để thu hình: không chạy updater, vault, NAS server, đổi tên micro hệ thống hay Tailscale; nút gửi chỉ hoạt động ở P1.
+- P2/P3 chỉ dùng để thu hình: không chạy updater hay Tailscale; nút gửi chỉ hoạt động ở P1.
 - Có thể chạy cùng `tp-audio-router` (repo tiktokrust) để đọc trực tiếp PCM ring shared memory của LANStream và phát PCM cho 3 phiên tiktokTP mà không cần Voicemeeter/VB-Cable; khi đó đặt đầu ra âm thanh LANStream là **Capture Card Ảo (Tắt loa Máy 2)**.
-- Chi tiết triển khai/kiểm chứng: xem `CHANGELOG.md` mục v1.9.0.
+- Chi tiết triển khai/kiểm chứng: xem `CHANGELOG.md` mục v2.0.0 và v1.9.0.
 
 ## Build & kiểm thử cục bộ
 

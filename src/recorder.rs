@@ -1,9 +1,7 @@
-use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{BufWriter, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -11,13 +9,12 @@ use std::time::{Duration, Instant, SystemTime};
 use lanstream_shm::{now_tick_ms as now_epoch_ms, PacketReadCursor, ShmAudioReader, ShmPacketReader};
 
 use crate::aac_mft::{AacEncoder, AAC_FRAME_SAMPLES};
-use crate::discovery::{DISCOVERY_PROTO, LAN_NAS_PORT};
 use crate::fmp4::{
     build_fmp4_fragment, build_fmp4_init_segment, parse_access_unit, parse_h264_sps_dimensions,
     parse_hevc_sps_dimensions, split_annexb_nals, BitstreamCodec, Fmp4TrackConfig, ParsedAccessUnit,
     VideoSample,
 };
-use crate::win_native::{connect_smb_share_if_needed, list_lan_interfaces, query_disk_space};
+use crate::win_native::{connect_smb_share_if_needed, query_disk_space};
 
 const FAT32_MAX_SEGMENT_BYTES: u64 = 3_800_000_000;
 /// Global counter of fragments that could not be queued to the writer (should stay 0).
@@ -26,15 +23,11 @@ pub static DROPPED_FRAGMENTS: AtomicU64 = AtomicU64::new(0);
 /// editors and file transfer while avoiding the old "only split on a keyframe after 3.8 GB" drift.
 const DEFAULT_SPLIT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const WRITER_CHANNEL_DEPTH: usize = 96;
-const MAX_WRITER_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 const WRITER_BUF_BYTES: usize = 1024 * 1024;
 const FMP4_TARGET_FRAG_DUR_90K: u64 = 90_000;
 const FMP4_KEYFRAME_EARLY_DUR_90K: u64 = 45_000;
 const FMP4_MAX_FRAG_FRAMES: usize = 64;
 const MAX_SILENCE_PAD_FRAMES_PER_TICK: usize = 16;
-const NAS_TCP_CHUNK_BYTES: usize = 32 * 1024;
-const NAS_TCP_FLUSH_BYTES: usize = 64 * 1024;
-const NAS_TCP_PACE_BYTES: usize = 512 * 1024;
 
 #[repr(C)]
 #[derive(Default)]
@@ -53,98 +46,107 @@ unsafe extern "system" {
     fn GetLocalTime(lp_system_time: *mut WinSystemTime);
 }
 
-fn local_timestamp_filename_stamp() -> String {
+/// Local calendar date as `dd_mm_yyyy` (used in recording file names).
+pub fn local_date_dd_mm_yyyy() -> String {
     let mut st = WinSystemTime::default();
     unsafe {
         GetLocalTime(&mut st);
     }
+    format!("{:02}_{:02}_{:04}", st.day, st.month, st.year)
+}
+
+/// Uppercases `raw` and folds Vietnamese diacritics to plain ASCII letters so machine names
+/// such as "Máy 1 của Tùng" stay readable in file names.
+fn fold_ascii_upper(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let up = ch.to_uppercase().next().unwrap_or(ch);
+        let mapped: &str = match up {
+            'À' | 'Á' | 'Ạ' | 'Ả' | 'Ã' | 'Â' | 'Ầ' | 'Ấ' | 'Ậ' | 'Ẩ' | 'Ẫ' | 'Ă' | 'Ằ' | 'Ắ'
+            | 'Ặ' | 'Ẳ' | 'Ẵ' => "A",
+            'È' | 'É' | 'Ẹ' | 'Ẻ' | 'Ẽ' | 'Ê' | 'Ề' | 'Ế' | 'Ệ' | 'Ể' | 'Ễ' => "E",
+            'Ì' | 'Í' | 'Ị' | 'Ỉ' | 'Ĩ' => "I",
+            'Ò' | 'Ó' | 'Ọ' | 'Ỏ' | 'Õ' | 'Ô' | 'Ồ' | 'Ố' | 'Ộ' | 'Ổ' | 'Ỗ' | 'Ơ' | 'Ờ' | 'Ớ'
+            | 'Ợ' | 'Ở' | 'Ỡ' => "O",
+            'Ù' | 'Ú' | 'Ụ' | 'Ủ' | 'Ũ' | 'Ư' | 'Ừ' | 'Ứ' | 'Ự' | 'Ử' | 'Ữ' => "U",
+            'Ỳ' | 'Ý' | 'Ỵ' | 'Ỷ' | 'Ỹ' => "Y",
+            'Đ' => "D",
+            other => {
+                if other.is_ascii() {
+                    out.push(other);
+                }
+                continue;
+            }
+        };
+        out.push_str(mapped);
+    }
+    out
+}
+
+/// Machine identifier for recording file names: uppercase ASCII letters/digits only, max 24
+/// chars. Falls back to `MAY1` when nothing usable remains.
+pub fn sanitize_machine_label(raw: &str) -> String {
+    let folded = fold_ascii_upper(raw);
+    let mut label: String = folded
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(24)
+        .collect();
+    if label.is_empty() {
+        label = "MAY1".to_owned();
+    }
+    label
+}
+
+/// Session prefix shared by every part of one recording: `<dd_mm_yyyy>_<MAY>`.
+/// The full file name becomes `LANSTREAM_<prefix>.mp4` (first part) or
+/// `LANSTREAM_<prefix>_pNNNN.mp4` (rotated parts).
+pub fn recording_session_prefix(machine_label: &str) -> String {
     format!(
-        "{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
-        st.year, st.month, st.day, st.hour, st.minute, st.second
+        "{}_{}",
+        local_date_dd_mm_yyyy(),
+        sanitize_machine_label(machine_label)
     )
 }
 
-/// Returns a filename-safe timestamp (`YYYY-MM-DD_HH-MM-SS`) used as a recording session id.
-pub fn local_session_stamp() -> String {
-    local_timestamp_filename_stamp()
+fn sanitize_session_id(session_id: &str) -> String {
+    fold_ascii_upper(session_id)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(64)
+        .collect()
 }
 
 fn make_segment_filename(seq_idx: u32) -> String {
-    let stamp = local_timestamp_filename_stamp();
+    let base = format!("LANSTREAM_{}_MAY1", local_date_dd_mm_yyyy());
     if seq_idx <= 1 {
-        format!("LANStream_{stamp}.mp4")
+        format!("{base}.mp4")
     } else {
-        format!("LANStream_{stamp}_part{seq_idx}.mp4")
+        format!("{base}_p{seq_idx:04}.mp4")
     }
 }
 
-/// Session-scoped segment name: every part of one recording session shares the same prefix and
-/// an incrementing `pNNNN` counter, so parts are trivially grouped/sorted even if the machine
-/// clock jumps or the app restarts mid-session.
+/// Session-scoped segment name: every part of one recording session shares the same prefix,
+/// `LANSTREAM_<dd_mm_yyyy>_<MAY>`, so parts group/sort together even if the machine clock jumps
+/// or the app restarts mid-session. Part 1 has no suffix; rotated parts get `_p0002`, `_p0003`, …
 fn make_session_segment_filename(session_id: &str, part_idx: u32) -> String {
-    let sid: String = session_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .take(48)
-        .collect();
+    let sid = sanitize_session_id(session_id);
     let prefix = if sid.is_empty() {
-        format!("LANStream_{}", local_timestamp_filename_stamp())
+        format!("LANSTREAM_{}_MAY1", local_date_dd_mm_yyyy())
     } else {
-        format!("LANStream_{sid}")
+        format!("LANSTREAM_{sid}")
     };
-    format!("{prefix}_p{part_idx:04}.mp4")
+    if part_idx <= 1 {
+        format!("{prefix}.mp4")
+    } else {
+        format!("{prefix}_p{part_idx:04}.mp4")
+    }
 }
 
+/// True for the current `LANSTREAM_*.mp4` names and for legacy `LANStream_*.mp4` files, so
+/// auto-prune keeps recognising old recordings.
 fn is_lanstream_mp4_name(name: &str) -> bool {
-    name.starts_with("LANStream_") && name.ends_with(".mp4")
-}
-
-fn count_lanstream_mp4_files(dir: &Path) -> u32 {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return 0;
-    };
-    rd.flatten()
-        .filter(|e| {
-            e.file_type().map(|t| t.is_file()).unwrap_or(false)
-                && e.file_name()
-                    .to_str()
-                    .map(is_lanstream_mp4_name)
-                    .unwrap_or(false)
-        })
-        .count() as u32
-}
-
-pub fn sanitize_vault_filename(raw: &str) -> String {
-    let base = raw
-        .trim()
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or("")
-        .trim();
-    let mut cleaned = String::with_capacity(base.len() + 16);
-    for ch in base.chars() {
-        if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
-            cleaned.push('_');
-        } else {
-            cleaned.push(ch);
-        }
-    }
-    let cleaned = cleaned.replace("..", "_");
-    let mut out = if cleaned.is_empty() {
-        make_segment_filename(1)
-    } else {
-        cleaned
-    };
-    if !out.starts_with("LANStream_") {
-        out = format!("LANStream_{out}");
-    }
-    if !out.to_ascii_lowercase().ends_with(".mp4") {
-        out.push_str(".mp4");
-    } else if !out.ends_with(".mp4") {
-        let len = out.len();
-        out.replace_range(len - 4..len, ".mp4");
-    }
-    out
+    (name.starts_with("LANSTREAM_") || name.starts_with("LANStream_")) && name.ends_with(".mp4")
 }
 
 fn unique_dest_path(dir: &Path, filename: &str) -> PathBuf {
@@ -215,406 +217,12 @@ pub fn prune_vault_dir(dir: &Path, min_free_bytes: u64, protected: Option<&Path>
 }
 
 #[derive(Debug, Clone)]
-pub struct NasVaultStats {
-    pub tcp_port: u16,
-    pub vault_dir: PathBuf,
-    pub active_streams: u32,
-    pub files_saved: u32,
-    pub bytes_received: u64,
-    pub free_bytes: u64,
-    pub total_bytes: u64,
-    pub recent_files: Vec<String>,
-}
-
-struct NasVaultInnerStats {
-    files_saved: u32,
-    recent_files: VecDeque<String>,
-}
-
-struct ActiveStreamGuard(Arc<AtomicU32>, PathBuf, Arc<Mutex<HashSet<PathBuf>>>);
-
-impl Drop for ActiveStreamGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-        if let Ok(mut set) = self.2.lock() {
-            set.remove(&self.1);
-        }
-    }
-}
-
-pub struct NasVaultServer {
-    pub tcp_port: u16,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub udp_port: u16,
-    pub vault_dir: PathBuf,
-    stop_flag: Arc<AtomicBool>,
-    stats: Arc<Mutex<NasVaultInnerStats>>,
-    bytes_total: Arc<AtomicU64>,
-    active_streams: Arc<AtomicU32>,
-    threads: Vec<thread::JoinHandle<()>>,
-}
-
-impl NasVaultServer {
-    pub fn start(
-        vault_dir: PathBuf,
-        host_id: String,
-        host_name: String,
-        tcp_port: u16,
-        udp_port: u16,
-        min_free_gb: u64,
-        on_log: Arc<dyn Fn(String) + Send + Sync>,
-    ) -> Result<Self, String> {
-        fs::create_dir_all(&vault_dir).map_err(|e| {
-            format!(
-                "Không tạo được thư mục Kho Lưu Trữ NAS ({}): {e}",
-                vault_dir.display()
-            )
-        })?;
-
-        let listener = TcpListener::bind(("0.0.0.0", tcp_port))
-            .map_err(|e| format!("Không mở được cổng Kho NAS TCP {tcp_port}: {e}"))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("set_nonblocking NAS TCP failed: {e}"))?;
-        let actual_tcp_port = listener
-            .local_addr()
-            .map_err(|e| format!("local_addr NAS TCP failed: {e}"))?
-            .port();
-
-        let udp = UdpSocket::bind(("0.0.0.0", udp_port))
-            .map_err(|e| format!("Không mở được cổng dò Kho NAS UDP {udp_port}: {e}"))?;
-        let _ = udp.set_broadcast(true);
-        let _ = udp.set_read_timeout(Some(Duration::from_millis(220)));
-        let actual_udp_port = udp
-            .local_addr()
-            .map_err(|e| format!("local_addr NAS UDP failed: {e}"))?
-            .port();
-
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let stats = Arc::new(Mutex::new(NasVaultInnerStats {
-            files_saved: count_lanstream_mp4_files(&vault_dir),
-            recent_files: VecDeque::new(),
-        }));
-        let bytes_total = Arc::new(AtomicU64::new(0));
-        let active_streams = Arc::new(AtomicU32::new(0));
-        let active_paths = Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
-
-        let build_here_json = {
-            let vdir = vault_dir.clone();
-            let hid = host_id.clone();
-            let hname = host_name.clone();
-            move || -> String {
-                let (free_b, total_b) = query_disk_space(&vdir).unwrap_or((0, 0));
-                let file_count = count_lanstream_mp4_files(&vdir);
-                serde_json::json!({
-                    "ok": true,
-                    "proto": DISCOVERY_PROTO,
-                    "type": "NAS_HERE",
-                    "host_id": hid,
-                    "host_name": hname,
-                    "nas_port": actual_tcp_port,
-                    "free_gb": free_b / (1024 * 1024 * 1024),
-                    "total_gb": total_b / (1024 * 1024 * 1024),
-                    "file_count": file_count,
-                })
-                .to_string()
-            }
-        };
-
-        let udp_stop = Arc::clone(&stop_flag);
-        let udp_build = build_here_json.clone();
-        let udp_thread = thread::spawn(move || {
-            let mut buf = [0u8; 2048];
-            let mut last_bcast = now_epoch_ms().saturating_sub(2000);
-            while !udp_stop.load(Ordering::Relaxed) {
-                let now = now_epoch_ms();
-                if now.saturating_sub(last_bcast) >= 1500 {
-                    last_bcast = now;
-                    let pkt = udp_build();
-                    let mut targets: HashSet<Ipv4Addr> = HashSet::new();
-                    targets.insert(Ipv4Addr::new(255, 255, 255, 255));
-                    for nic in list_lan_interfaces() {
-                        targets.insert(nic.broadcast);
-                    }
-                    for target in targets {
-                        let _ = udp.send_to(pkt.as_bytes(), SocketAddr::from((target, actual_udp_port)));
-                    }
-                }
-                if let Ok((n, src)) = udp.recv_from(&mut buf) {
-                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf[..n]) {
-                        let proto = val.get("proto").and_then(|v| v.as_str()).unwrap_or("");
-                        let typ = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                        if proto == DISCOVERY_PROTO && typ == "NAS_DISCOVER" {
-                            let reply = udp_build();
-                            let _ = udp.send_to(reply.as_bytes(), src);
-                        }
-                    }
-                }
-            }
-        });
-
-        let tcp_stop = Arc::clone(&stop_flag);
-        let tcp_dir = vault_dir.clone();
-        let tcp_stats = Arc::clone(&stats);
-        let tcp_bytes = Arc::clone(&bytes_total);
-        let tcp_active = Arc::clone(&active_streams);
-        let tcp_paths = Arc::clone(&active_paths);
-        let tcp_build = build_here_json;
-        let tcp_log = Arc::clone(&on_log);
-        let min_free_bytes = min_free_gb.saturating_mul(1024 * 1024 * 1024);
-
-        let tcp_thread = thread::spawn(move || {
-            while !tcp_stop.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream, peer)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let dir = tcp_dir.clone();
-                        let st = Arc::clone(&tcp_stats);
-                        let btot = Arc::clone(&tcp_bytes);
-                        let act = Arc::clone(&tcp_active);
-                        let apaths = Arc::clone(&tcp_paths);
-                        let bjson = tcp_build.clone();
-                        let log_fn = Arc::clone(&tcp_log);
-                        let stop_inner = Arc::clone(&tcp_stop);
-                        thread::spawn(move || {
-                            handle_nas_tcp_client(
-                                stream,
-                                peer,
-                                &dir,
-                                min_free_bytes,
-                                st,
-                                btot,
-                                act,
-                                apaths,
-                                bjson,
-                                log_fn,
-                                stop_inner,
-                            );
-                        });
-                    }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(30));
-                    }
-                    Err(_) => {
-                        thread::sleep(Duration::from_millis(80));
-                    }
-                }
-            }
-        });
-
-        on_log(format!(
-            "Kho Lưu Trữ NAS đã bật: cổng {} (thư mục {})",
-            actual_tcp_port,
-            vault_dir.display()
-        ));
-
-        Ok(Self {
-            tcp_port: actual_tcp_port,
-            udp_port: actual_udp_port,
-            vault_dir,
-            stop_flag,
-            stats,
-            bytes_total,
-            active_streams,
-            threads: vec![udp_thread, tcp_thread],
-        })
-    }
-
-    pub fn stats(&self) -> NasVaultStats {
-        let (free_bytes, total_bytes) = query_disk_space(&self.vault_dir).unwrap_or((0, 0));
-        let (files_saved, recent_files) = self
-            .stats
-            .lock()
-            .map(|g| (g.files_saved, g.recent_files.iter().cloned().collect()))
-            .unwrap_or((0, Vec::new()));
-        NasVaultStats {
-            tcp_port: self.tcp_port,
-            vault_dir: self.vault_dir.clone(),
-            active_streams: self.active_streams.load(Ordering::Acquire),
-            files_saved,
-            bytes_received: self.bytes_total.load(Ordering::Acquire),
-            free_bytes,
-            total_bytes,
-            recent_files,
-        }
-    }
-
-    pub fn stop(self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
-        for h in self.threads {
-            let _ = h.join();
-        }
-    }
-}
-
-fn read_command_line(stream: &mut TcpStream) -> Option<String> {
-    let mut line = Vec::with_capacity(256);
-    let mut byte = [0u8; 1];
-    while line.len() < 512 {
-        match stream.read(&mut byte) {
-            Ok(0) => break,
-            Ok(_) => {
-                if byte[0] == b'\n' {
-                    break;
-                }
-                if byte[0] != b'\r' {
-                    line.push(byte[0]);
-                }
-            }
-            Err(_) => return None,
-        }
-    }
-    if line.is_empty() {
-        None
-    } else {
-        Some(String::from_utf8_lossy(&line).into_owned())
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_nas_tcp_client(
-    mut stream: TcpStream,
-    peer: SocketAddr,
-    vault_dir: &Path,
-    min_free_bytes: u64,
-    stats: Arc<Mutex<NasVaultInnerStats>>,
-    bytes_total: Arc<AtomicU64>,
-    active_streams: Arc<AtomicU32>,
-    active_paths: Arc<Mutex<HashSet<PathBuf>>>,
-    build_here_json: impl Fn() -> String,
-    on_log: Arc<dyn Fn(String) + Send + Sync>,
-    stop_flag: Arc<AtomicBool>,
-) {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(2000)));
-    let Some(cmd) = read_command_line(&mut stream) else {
-        return;
-    };
-
-    if cmd == "PING" {
-        let mut resp = build_here_json();
-        resp.push('\n');
-        let _ = stream.write_all(resp.as_bytes());
-        let _ = stream.flush();
-        return;
-    }
-
-    let Some(raw_name) = cmd.strip_prefix("LSNAS1 ") else {
-        let _ = stream.write_all(b"ERR unknown command\n");
-        return;
-    };
-
-    let clean_name = sanitize_vault_filename(raw_name);
-    let _ = fs::create_dir_all(vault_dir);
-    prune_vault_dir(vault_dir, min_free_bytes, None);
-
-    let dest_path = unique_dest_path(vault_dir, &clean_name);
-    let saved_name = dest_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| clean_name.clone());
-
-    let Ok(file) = File::create(&dest_path) else {
-        let _ = stream.write_all(b"ERR create file failed\n");
-        on_log(format!("Kho NAS lỗi mở tệp {}", dest_path.display()));
-        return;
-    };
-
-    if let Ok(mut set) = active_paths.lock() {
-        set.insert(dest_path.clone());
-    }
-    active_streams.fetch_add(1, Ordering::AcqRel);
-    let _guard = ActiveStreamGuard(active_streams, dest_path.clone(), active_paths);
-
-    if stream.write_all(b"OK\n").is_err() || stream.flush().is_err() {
-        return;
-    }
-
-    on_log(format!(
-        "Kho NAS đang nhận luồng từ {}: {}",
-        peer.ip(),
-        saved_name
-    ));
-
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
-    let mut writer = BufWriter::with_capacity(256 * 1024, file);
-    let mut buf = [0u8; 64 * 1024];
-    let mut bytes_this_file = 0u64;
-    let mut since_flush = 0u64;
-    let mut since_prune = 0u64;
-
-    loop {
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if writer.write_all(&buf[..n]).is_err() {
-                    break;
-                }
-                let n64 = n as u64;
-                bytes_this_file += n64;
-                since_flush += n64;
-                since_prune += n64;
-                bytes_total.fetch_add(n64, Ordering::AcqRel);
-                if since_flush >= 1024 * 1024 {
-                    let _ = writer.flush();
-                    since_flush = 0;
-                }
-                if since_prune >= 64 * 1024 * 1024 {
-                    prune_vault_dir(vault_dir, min_free_bytes, Some(&dest_path));
-                    since_prune = 0;
-                }
-            }
-            Err(ref e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                if stop_flag.load(Ordering::Relaxed) {
-                    break;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-
-    let _ = writer.flush();
-    drop(writer);
-
-    if bytes_this_file > 0 {
-        if let Ok(mut g) = stats.lock() {
-            g.files_saved = count_lanstream_mp4_files(vault_dir);
-            g.recent_files.push_front(format!(
-                "{} ({:.1} MB)",
-                saved_name,
-                bytes_this_file as f64 / (1024.0 * 1024.0)
-            ));
-            while g.recent_files.len() > 12 {
-                g.recent_files.pop_back();
-            }
-        }
-        on_log(format!(
-            "Kho NAS đã lưu xong {} ({:.2} MB).",
-            saved_name,
-            bytes_this_file as f64 / (1024.0 * 1024.0)
-        ));
-        let ack = format!("DONE {bytes_this_file} {saved_name}\n");
-        let _ = stream.write_all(ack.as_bytes());
-        let _ = stream.flush();
-    } else {
-        let _ = stream.write_all(b"ERR empty stream\n");
-        let _ = stream.flush();
-        let _ = fs::remove_file(&dest_path);
-    }
-}
-
-#[derive(Debug, Clone)]
 pub enum RecordTarget {
+    /// Local folder, or an SMB share path (`\\server\share`) typed by the user.
     LocalOrSmb {
         folder: String,
         smb_user: String,
         smb_pass: String,
-    },
-    LanStreamNas {
-        endpoint: String,
     },
 }
 
@@ -623,11 +231,9 @@ pub struct RecorderOpts {
     pub target: RecordTarget,
     pub min_free_gb: u64,
     pub split_minutes: u32,
-    pub spool_dir: PathBuf,
     pub host_label: String,
-    pub wifi_zero_lag_spool: bool,
-    /// Session prefix used for segment file names (`LANStream_<session>_p0001.mp4`). Empty ->
-    /// legacy timestamp naming.
+    /// Session prefix `<dd_mm_yyyy>_<MAY>` (see [`recording_session_prefix`]). Segment files are
+    /// `LANSTREAM_<session>.mp4`; rotated parts get `_p0002`, `_p0003`, … Empty -> `MAY1` + today.
     pub session_id: String,
     /// Rotate the current file once it reaches this many bytes (0 = never rotate by size).
     pub split_bytes: u64,
@@ -646,9 +252,7 @@ impl Default for RecorderOpts {
             },
             min_free_gb: 0,
             split_minutes: 0,
-            spool_dir: PathBuf::new(),
             host_label: String::new(),
-            wifi_zero_lag_spool: false,
             session_id: String::new(),
             split_bytes: 0,
             source_gap_warn_secs: 0,
@@ -660,11 +264,7 @@ impl Default for RecorderOpts {
 pub struct RecorderLiveStatus {
     pub recording: bool,
     pub waiting_stream: bool,
-    pub using_spool_failover: bool,
-    pub using_wifi_zero_lag_spool: bool,
-    pub pending_spool_files: u32,
     pub active_file: String,
-    pub target_display: String,
     pub bytes_written: u64,
     pub segments_saved: u32,
     pub elapsed_secs: u64,
@@ -679,7 +279,7 @@ pub struct RecorderLiveStatus {
     pub last_close_reason: String,
     /// True while the writer is actively closing/finalizing a segment.
     pub finalizing: bool,
-    /// Number of video frames dropped because neither the primary sink nor spool accepted them.
+    /// Number of video frames dropped because the writer could not accept them.
     pub dropped_frames: u64,
 }
 
@@ -711,13 +311,11 @@ enum WriterCmd {
     OpenSegment {
         file_name: String,
         init_bytes: Vec<u8>,
-        force_spool: bool,
     },
     WriteFragment(QueuedFrag),
     CloseSegment {
         reason: Option<String>,
     },
-    SyncSpoolNow,
     Shutdown,
 }
 
@@ -725,37 +323,25 @@ enum ActiveSink {
     File {
         writer: BufWriter<File>,
         path: PathBuf,
-        is_spool: bool,
-    },
-    NasTcp {
-        stream: BufWriter<TcpStream>,
-        file_name: String,
-        bytes_sent: u64,
     },
 }
 
 pub struct RecorderSession {
     stop_flag: Arc<AtomicBool>,
-    live_stream_active: Arc<AtomicBool>,
-    force_sync_now: Arc<AtomicBool>,
-    tx: mpsc::SyncSender<WriterCmd>,
     live_status: Arc<Mutex<RecorderLiveStatus>>,
     target_summary_label: String,
     mux_thread: Option<thread::JoinHandle<()>>,
     writer_thread: Option<thread::JoinHandle<()>>,
 }
 
-fn format_target_summary_label(target: &RecordTarget) -> String {
+fn target_folder(target: &RecordTarget) -> &str {
     match target {
-        RecordTarget::LocalOrSmb { folder, .. } => folder.trim().to_owned(),
-        RecordTarget::LanStreamNas { endpoint } => {
-            if Path::new(r"Z:\LANStream").exists() {
-                format!(r"NAS {endpoint} (Z:\LANStream)")
-            } else {
-                format!("NAS {endpoint}")
-            }
-        }
+        RecordTarget::LocalOrSmb { folder, .. } => folder,
     }
+}
+
+fn format_target_summary_label(target: &RecordTarget) -> String {
+    target_folder(target).trim().to_owned()
 }
 
 fn format_bytes_compact(bytes: u64) -> String {
@@ -774,20 +360,12 @@ impl RecorderSession {
         on_log: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<Self, String> {
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let live_stream_active = Arc::new(AtomicBool::new(false));
-        let force_sync_now = Arc::new(AtomicBool::new(false));
         let queued_bytes = Arc::new(AtomicUsize::new(0));
-        let target_display = match &opts.target {
-            RecordTarget::LocalOrSmb { folder, .. } => folder.clone(),
-            RecordTarget::LanStreamNas { endpoint } => format!("NAS {endpoint}"),
-        };
         let target_summary_label = format_target_summary_label(&opts.target);
 
         let live_status = Arc::new(Mutex::new(RecorderLiveStatus {
             recording: false,
             waiting_stream: true,
-            target_display,
-            pending_spool_files: count_pending_spool_files(&opts.spool_dir, None),
             ..Default::default()
         }));
 
@@ -796,53 +374,27 @@ impl RecorderSession {
         let writer_opts = opts.clone();
         let writer_status = Arc::clone(&live_status);
         let writer_log = Arc::clone(&on_log);
-        let writer_live = Arc::clone(&live_stream_active);
-        let writer_sync = Arc::clone(&force_sync_now);
         let writer_thread = thread::spawn(move || {
-            run_writer_thread(
-                rx,
-                writer_opts,
-                writer_live,
-                writer_sync,
-                writer_status,
-                writer_log,
-            );
+            run_writer_thread(rx, writer_opts, writer_status, writer_log);
         });
 
         let mux_stop = Arc::clone(&stop_flag);
-        let mux_live = Arc::clone(&live_stream_active);
         let mux_qbytes = Arc::clone(&queued_bytes);
         let mux_status = Arc::clone(&live_status);
         let mux_log = Arc::clone(&on_log);
         let mux_opts = opts;
         let mux_tx = tx.clone();
         let mux_thread = thread::spawn(move || {
-            run_mux_thread(
-                mux_stop,
-                mux_live,
-                mux_qbytes,
-                mux_tx,
-                mux_opts,
-                mux_status,
-                mux_log,
-            );
+            run_mux_thread(mux_stop, mux_qbytes, mux_tx, mux_opts, mux_status, mux_log);
         });
 
         Ok(Self {
             stop_flag,
-            live_stream_active,
-            force_sync_now,
-            tx,
             live_status,
             target_summary_label,
             mux_thread: Some(mux_thread),
             writer_thread: Some(writer_thread),
         })
-    }
-
-    pub fn trigger_spool_sync(&self) {
-        self.force_sync_now.store(true, Ordering::Release);
-        let _ = self.tx.try_send(WriterCmd::SyncSpoolNow);
     }
 
     pub fn status(&self) -> RecorderLiveStatus {
@@ -853,7 +405,6 @@ impl RecorderSession {
     }
 
     fn stop_inner(&mut self) {
-        self.live_stream_active.store(false, Ordering::Release);
         self.stop_flag.store(true, Ordering::Relaxed);
         if let Some(h) = self.mux_thread.take() {
             let _ = h.join();
@@ -874,7 +425,6 @@ impl RecorderSession {
         if st.last_saved_file.is_empty() {
             return None;
         }
-        crate::win_native::refresh_known_nas_explorer_dirs(None);
         Some(format!(
             "ĐÃ LƯU XONG: {} ({}) -> {}",
             st.last_saved_file,
@@ -895,263 +445,53 @@ fn open_primary_sink(
     file_name: &str,
     min_free_bytes: u64,
 ) -> Result<ActiveSink, String> {
-    match target {
-        RecordTarget::LocalOrSmb {
-            folder,
-            smb_user,
-            smb_pass,
-        } => {
-            if folder.trim().is_empty() {
-                return Err("Chưa chọn thư mục lưu video.".to_owned());
-            }
-            connect_smb_share_if_needed(folder, smb_user, smb_pass)?;
-            let dir = Path::new(folder);
-            fs::create_dir_all(dir)
-                .map_err(|e| format!("Không tạo được thư mục lưu ({folder}): {e}"))?;
-            prune_vault_dir(dir, min_free_bytes, None);
-            let dest = unique_dest_path(dir, file_name);
-            let file = File::create(&dest)
-                .map_err(|e| format!("Không tạo được tệp ghi ({}): {e}", dest.display()))?;
-            Ok(ActiveSink::File {
-                writer: BufWriter::with_capacity(WRITER_BUF_BYTES, file),
-                path: dest,
-                is_spool: false,
-            })
-        }
-        RecordTarget::LanStreamNas { endpoint } => {
-            let (ip, port) = crate::transport::resolve_host_and_port(endpoint, LAN_NAS_PORT)?;
-            let addr = SocketAddr::from((ip, port));
-            let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(1200))
-                .map_err(|e| format!("Kho NAS {ip}:{port} không phản hồi: {e}"))?;
-            let _ = stream.set_nodelay(true);
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(900)));
-            let cmd = format!("LSNAS1 {file_name}\n");
-            stream
-                .write_all(cmd.as_bytes())
-                .and_then(|_| stream.flush())
-                .map_err(|e| format!("Lỗi gửi lệnh ghi tới NAS {ip}:{port}: {e}"))?;
-            let reply = read_command_line(&mut stream).unwrap_or_default();
-            if !reply.starts_with("OK") {
-                return Err(format!("Kho NAS từ chối nhận tệp: {reply}"));
-            }
-            Ok(ActiveSink::NasTcp {
-                stream: BufWriter::with_capacity(NAS_TCP_FLUSH_BYTES, stream),
-                file_name: file_name.to_owned(),
-                bytes_sent: 0,
-            })
-        }
+    let RecordTarget::LocalOrSmb {
+        folder,
+        smb_user,
+        smb_pass,
+    } = target;
+    if folder.trim().is_empty() {
+        return Err("Chưa chọn thư mục lưu video.".to_owned());
     }
-}
-
-fn open_spool_sink(spool_dir: &Path, file_name: &str) -> Result<ActiveSink, String> {
-    fs::create_dir_all(spool_dir)
-        .map_err(|e| format!("Không tạo được thư mục đệm Spool ({}): {e}", spool_dir.display()))?;
-    let dest = unique_dest_path(spool_dir, file_name);
+    connect_smb_share_if_needed(folder, smb_user, smb_pass)?;
+    let dir = Path::new(folder);
+    fs::create_dir_all(dir).map_err(|e| format!("Không tạo được thư mục lưu ({folder}): {e}"))?;
+    prune_vault_dir(dir, min_free_bytes, None);
+    let dest = unique_dest_path(dir, file_name);
     let file = File::create(&dest)
-        .map_err(|e| format!("Không tạo được tệp đệm Spool ({}): {e}", dest.display()))?;
+        .map_err(|e| format!("Không tạo được tệp ghi ({}): {e}", dest.display()))?;
     Ok(ActiveSink::File {
         writer: BufWriter::with_capacity(WRITER_BUF_BYTES, file),
         path: dest,
-        is_spool: true,
     })
 }
 
-fn write_chunked_nas_tcp(
-    stream: &mut BufWriter<TcpStream>,
-    data: &[u8],
-    pace_every_bytes: usize,
-    sleep_ms: u64,
-) -> std::io::Result<()> {
-    let mut since_flush = 0usize;
-    let mut since_pause = 0usize;
-    for chunk in data.chunks(NAS_TCP_CHUNK_BYTES) {
-        stream.write_all(chunk)?;
-        since_flush += chunk.len();
-        since_pause += chunk.len();
-        if since_flush >= NAS_TCP_FLUSH_BYTES {
-            stream.flush()?;
-            since_flush = 0;
-        }
-        if sleep_ms > 0 && data.len() > pace_every_bytes && since_pause >= pace_every_bytes {
-            thread::sleep(Duration::from_millis(sleep_ms));
-            since_pause = 0;
-        }
-    }
-    Ok(())
-}
-
-fn stream_file_to_nas_tcp(
-    src: &mut File,
-    stream: &mut BufWriter<TcpStream>,
-    gentle_background_pace: bool,
-) -> bool {
-    let mut buf = [0u8; NAS_TCP_CHUNK_BYTES];
-    let (pace_bytes, pause_ms) = if gentle_background_pace {
-        (256 * 1024usize, 16u64) // ~16 MB/s (128 Mbps) so live Wi-Fi UDP never spikes
-    } else {
-        (usize::MAX, 0u64)
-    };
-    let mut since_flush = 0usize;
-    let mut since_pause = 0usize;
-    loop {
-        match src.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if stream.write_all(&buf[..n]).is_err() {
-                    return false;
-                }
-                since_flush += n;
-                since_pause += n;
-                if since_flush >= NAS_TCP_FLUSH_BYTES {
-                    if stream.flush().is_err() {
-                        return false;
-                    }
-                    since_flush = 0;
-                }
-                if pause_ms > 0 && since_pause >= pace_bytes {
-                    thread::sleep(Duration::from_millis(pause_ms));
-                    since_pause = 0;
-                }
-            }
-            Err(_) => return false,
-        }
-    }
-    stream.flush().is_ok()
-}
-
 fn write_bytes_to_sink(sink: &mut ActiveSink, data: &[u8]) -> Result<(), String> {
-    match sink {
-        ActiveSink::File { writer, .. } => writer
-            .write_all(data)
-            .map_err(|e| format!("Lỗi ghi tệp MP4: {e}")),
-        ActiveSink::NasTcp {
-            stream, bytes_sent, ..
-        } => {
-            write_chunked_nas_tcp(stream, data, NAS_TCP_PACE_BYTES, 0)
-                .map_err(|e| format!("Lỗi gửi dữ liệu tới Kho NAS: {e}"))?;
-            *bytes_sent = bytes_sent.saturating_add(data.len() as u64);
-            Ok(())
-        }
-    }
-}
-
-fn read_nas_ack_line(stream: &mut TcpStream) -> Result<Option<String>, std::io::Error> {
-    let mut line = Vec::with_capacity(256);
-    let mut byte = [0u8; 1];
-    while line.len() < 512 {
-        match stream.read(&mut byte) {
-            Ok(0) => break,
-            Ok(_) => {
-                if byte[0] == b'\n' {
-                    break;
-                }
-                if byte[0] != b'\r' {
-                    line.push(byte[0]);
-                }
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    if line.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(String::from_utf8_lossy(&line).into_owned()))
-    }
-}
-
-fn finish_nas_tcp_sink(
-    mut stream: BufWriter<TcpStream>,
-    file_name: &str,
-    fallback_bytes: u64,
-) -> Result<(String, u64), String> {
-    stream
-        .flush()
-        .map_err(|e| format!("Lỗi đẩy đệm TCP tới Kho NAS: {e}"))?;
-    let mut inner = stream
-        .into_inner()
-        .map_err(|e| format!("Lỗi hoàn tất luồng TCP NAS: {}", e.error()))?;
-    let _ = inner.shutdown(std::net::Shutdown::Write);
-    let _ = inner.set_read_timeout(Some(Duration::from_secs(15)));
-
-    match read_nas_ack_line(&mut inner) {
-        Ok(Some(line)) => {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("DONE ") {
-                let mut parts = rest.splitn(2, char::is_whitespace);
-                let bytes_str = parts.next().unwrap_or("0").trim();
-                let ack_bytes = bytes_str.parse::<u64>().unwrap_or(0);
-                if ack_bytes == 0 {
-                    return Err("Kho NAS báo tệp rỗng (0 bytes).".to_owned());
-                }
-                let ack_name = parts
-                    .next()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(file_name)
-                    .to_owned();
-                Ok((ack_name, ack_bytes))
-            } else if trimmed.starts_with("ERR") {
-                Err(format!("Kho NAS báo lỗi ghi đĩa: {trimmed}"))
-            } else {
-                Ok((file_name.to_owned(), fallback_bytes))
-            }
-        }
-        Ok(None) => Ok((file_name.to_owned(), fallback_bytes)),
-        Err(e) => Err(format!("Chưa nhận được xác nhận ghi đĩa từ Kho NAS: {e}")),
-    }
+    let ActiveSink::File { writer, .. } = sink;
+    writer
+        .write_all(data)
+        .map_err(|e| format!("Lỗi ghi tệp MP4: {e}"))
 }
 
 fn close_sink(sink: ActiveSink) -> Result<Option<(String, u64)>, String> {
-    match sink {
-        ActiveSink::File {
-            mut writer,
-            path,
-            is_spool,
-        } => {
-            writer
-                .flush()
-                .map_err(|e| format!("Lỗi chốt tệp MP4 ({}): {e}", path.display()))?;
-            // Make the written fragments durable before we finalize metadata or report success.
-            writer
-                .get_ref()
-                .sync_all()
-                .map_err(|e| format!("Lỗi đồng bộ đĩa tệp MP4 ({}): {e}", path.display()))?;
-            drop(writer);
-            if is_spool {
-                Ok(None)
-            } else {
-                // Patch moov/mvhd/tkhd/mdhd durations in place so the file reports its real length.
-                if let Some(d) = crate::fmp4::finalize_fmp4_file(&path) {
-                    if d.video_ms > 0 {
-                        // Keep this in the regular log only when a caller asked for detail; the
-                        // recorder's own status already tracks bytes/elapsed. Nothing to do here.
-                    }
-                }
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                Ok(Some((name, bytes)))
-            }
-        }
-        ActiveSink::NasTcp {
-            stream,
-            file_name,
-            bytes_sent,
-        } => finish_nas_tcp_sink(stream, &file_name, bytes_sent).map(Some),
-    }
-}
-
-fn primary_refresh_dir(target: &RecordTarget) -> Option<PathBuf> {
-    match target {
-        RecordTarget::LocalOrSmb { folder, .. } => {
-            let trimmed = folder.trim();
-            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
-        }
-        RecordTarget::LanStreamNas { .. } => None,
-    }
+    let ActiveSink::File { mut writer, path } = sink;
+    writer
+        .flush()
+        .map_err(|e| format!("Lỗi chốt tệp MP4 ({}): {e}", path.display()))?;
+    // Make the written fragments durable before we finalize metadata or report success.
+    writer
+        .get_ref()
+        .sync_all()
+        .map_err(|e| format!("Lỗi đồng bộ đĩa tệp MP4 ({}): {e}", path.display()))?;
+    drop(writer);
+    // Patch moov/mvhd/tkhd/mdhd durations in place so the file reports its real length.
+    let _ = crate::fmp4::finalize_fmp4_file(&path);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    Ok(Some((name, bytes)))
 }
 
 fn record_saved_status(status: &Arc<Mutex<RecorderLiveStatus>>, saved: Option<(String, u64)>) {
@@ -1163,241 +503,19 @@ fn record_saved_status(status: &Arc<Mutex<RecorderLiveStatus>>, saved: Option<(S
     }
 }
 
-fn active_spool_path(sink: &Option<ActiveSink>) -> Option<PathBuf> {
-    match sink {
-        Some(ActiveSink::File {
-            path,
-            is_spool: true,
-            ..
-        }) => Some(path.clone()),
-        _ => None,
-    }
-}
-
-fn flush_spool_dir(
-    spool_dir: &Path,
-    target: &RecordTarget,
-    min_free_bytes: u64,
-    active_spool: Option<&Path>,
-    on_log: &Arc<dyn Fn(String) + Send + Sync>,
-) -> (usize, Option<(String, u64)>) {
-    if !spool_dir.exists() {
-        return (0, None);
-    }
-    let active_name = active_spool
-        .and_then(|p| p.file_name())
-        .map(|n| n.to_os_string());
-    let mut files: Vec<PathBuf> = fs::read_dir(spool_dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let meta = e.metadata().ok()?;
-            if !meta.is_file() || meta.len() == 0 {
-                return None;
-            }
-            let name = e.file_name();
-            if let Some(ref a) = active_name {
-                if &name == a {
-                    return None;
-                }
-            }
-            let s = name.to_str()?;
-            is_lanstream_mp4_name(s).then(|| e.path())
-        })
-        .collect();
-
-    files.sort();
-    let mut pushed = 0usize;
-    let mut last_saved: Option<(String, u64)> = None;
-    for spool_file in files {
-        let fname = spool_file
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| make_segment_filename(1));
-
-        match target {
-            RecordTarget::LocalOrSmb {
-                folder,
-                smb_user,
-                smb_pass,
-            } => {
-                if folder.trim().is_empty() {
-                    break;
-                }
-                if connect_smb_share_if_needed(folder, smb_user, smb_pass).is_err() {
-                    break;
-                }
-                let dir = Path::new(folder);
-                if fs::create_dir_all(dir).is_err() {
-                    break;
-                }
-                prune_vault_dir(dir, min_free_bytes, None);
-                let dest = unique_dest_path(dir, &fname);
-                let part = dest.with_extension("mp4.part");
-                if fs::copy(&spool_file, &part).is_ok() && fs::rename(&part, &dest).is_ok() {
-                    // The spool copy is byte-identical; patch its duration metadata now that it
-                    // lives in its final home.
-                    let _ = crate::fmp4::finalize_fmp4_file(&dest);
-                    let saved_bytes = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-                    let saved_name = dest
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| fname.clone());
-                    let _ = fs::remove_file(&spool_file);
-                    pushed += 1;
-                    last_saved = Some((saved_name, saved_bytes));
-                    crate::win_native::refresh_known_nas_explorer_dirs(Some(dir));
-                    on_log(format!(
-                        "Đã đẩy bản ghi dự phòng Spool sang đích chính: {}",
-                        fname
-                    ));
-                } else {
-                    let _ = fs::remove_file(&part);
-                    break;
-                }
-            }
-            RecordTarget::LanStreamNas { endpoint } => {
-                let Ok(mut src) = File::open(&spool_file) else {
-                    continue;
-                };
-                let local_bytes = src.metadata().map(|m| m.len()).unwrap_or(0);
-                let Ok(mut sink) = open_primary_sink(target, &fname, min_free_bytes) else {
-                    break;
-                };
-                let ok = match sink {
-                    ActiveSink::NasTcp { ref mut stream, .. } => {
-                        stream_file_to_nas_tcp(&mut src, stream, active_spool.is_some())
-                    }
-                    _ => false,
-                };
-                drop(src);
-                if !ok {
-                    drop(sink);
-                    break;
-                }
-                match close_sink(sink) {
-                    Ok(ack) => {
-                        let (saved_name, ack_bytes) =
-                            ack.unwrap_or_else(|| (fname.clone(), local_bytes));
-                        let saved_bytes = if ack_bytes > 0 { ack_bytes } else { local_bytes };
-                        let _ = fs::remove_file(&spool_file);
-                        pushed += 1;
-                        last_saved = Some((saved_name.clone(), saved_bytes));
-                        crate::win_native::refresh_known_nas_explorer_dirs(None);
-                        on_log(format!(
-                            "Kho NAS {} đã nhận & ghi xong tệp Spool: {}",
-                            endpoint, saved_name
-                        ));
-                    }
-                    Err(err) => {
-                        on_log(format!(
-                            "Kho NAS {} chưa xác nhận ghi xong tệp {} ({}). Giữ lại Spool để thử lại.",
-                            endpoint, fname, err
-                        ));
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    (pushed, last_saved)
-}
-
-fn is_network_target(target: &RecordTarget) -> bool {
-    match target {
-        RecordTarget::LanStreamNas { .. } => true,
-        RecordTarget::LocalOrSmb { folder, .. } => folder.trim().starts_with(r"\\"),
-    }
-}
-
-fn count_pending_spool_files(spool_dir: &Path, active_spool: Option<&Path>) -> u32 {
-    if !spool_dir.exists() {
-        return 0;
-    }
-    let active_name = active_spool
-        .and_then(|p| p.file_name())
-        .map(|n| n.to_os_string());
-    fs::read_dir(spool_dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| {
-            let Ok(meta) = e.metadata() else {
-                return false;
-            };
-            if !meta.is_file() || meta.len() == 0 {
-                return false;
-            }
-            if let Some(ref a) = active_name {
-                if e.file_name() == *a {
-                    return false;
-                }
-            }
-            e.file_name()
-                .to_str()
-                .map(is_lanstream_mp4_name)
-                .unwrap_or(false)
-        })
-        .count() as u32
-}
-
-fn has_remaining_spool_files(spool_dir: &Path, active_spool: Option<&Path>) -> bool {
-    count_pending_spool_files(spool_dir, active_spool) > 0
-}
-
 fn run_writer_thread(
     rx: mpsc::Receiver<WriterCmd>,
     opts: RecorderOpts,
-    live_stream_active: Arc<AtomicBool>,
-    force_sync_now: Arc<AtomicBool>,
     status: Arc<Mutex<RecorderLiveStatus>>,
     on_log: Arc<dyn Fn(String) + Send + Sync>,
 ) {
     let min_free_bytes = opts.min_free_gb.saturating_mul(1024 * 1024 * 1024);
     let mut sink: Option<ActiveSink> = None;
-    let mut current_file_name = String::new();
-    let mut current_init_bytes: Vec<u8> = Vec::new();
     let mut last_flush = Instant::now();
-    let mut last_recovery = Instant::now()
-        .checked_sub(Duration::from_secs(10))
-        .unwrap_or_else(Instant::now);
-    let network_target = is_network_target(&opts.target);
 
-    let maybe_flush_spool = |cur_sink: &Option<ActiveSink>,
-                             allow_during_live: bool,
-                             status: &Arc<Mutex<RecorderLiveStatus>>| {
-        let act = active_spool_path(cur_sink);
-        if has_remaining_spool_files(&opts.spool_dir, act.as_deref()) {
-            let is_live = live_stream_active.load(Ordering::Acquire);
-            if allow_during_live || !opts.wifi_zero_lag_spool || !is_live {
-                let (_, flushed_saved) = flush_spool_dir(
-                    &opts.spool_dir,
-                    &opts.target,
-                    min_free_bytes,
-                    act.as_deref(),
-                    &on_log,
-                );
-                record_saved_status(status, flushed_saved);
-            }
-        }
-        let rem = count_pending_spool_files(&opts.spool_dir, act.as_deref());
-        if let Ok(mut g) = status.lock() {
-            g.pending_spool_files = rem;
-            if rem == 0 && act.is_none() {
-                g.using_spool_failover = false;
-                g.using_wifi_zero_lag_spool = false;
-                g.last_error = None;
-            }
-        }
-    };
-
-    // Pending close reason is carried in the writer's status struct so `CloseSegment` can log
-    // the real reason after the sink has been flushed/fsynced/finalized.
-    let mut pending_close_reason: Option<String> = None;
-    let finalize_status = |g: &mut RecorderLiveStatus, saved: Result<Option<(String, u64)>, String>, reason: Option<&str>| {
+    let finalize_status = |g: &mut RecorderLiveStatus,
+                           saved: Result<Option<(String, u64)>, String>,
+                           reason: Option<&str>| {
         match saved {
             Ok(Some((name, bytes))) => {
                 g.recording = false;
@@ -1425,7 +543,6 @@ fn run_writer_thread(
             Ok(WriterCmd::OpenSegment {
                 file_name,
                 init_bytes,
-                force_spool,
             }) => {
                 if let Some(prev) = sink.take() {
                     let saved = close_sink(prev);
@@ -1439,105 +556,36 @@ fn run_writer_thread(
                         }
                         _ => {}
                     }
-                    crate::win_native::refresh_known_nas_explorer_dirs(
-                        primary_refresh_dir(&opts.target).as_deref(),
-                    );
                 }
-                let sync_req = force_sync_now.swap(false, Ordering::AcqRel);
-                let use_zero_lag = opts.wifi_zero_lag_spool && network_target;
-                if !force_spool
-                    && (sync_req || !use_zero_lag || !live_stream_active.load(Ordering::Acquire))
+
+                let mut new_sink = match open_primary_sink(&opts.target, &file_name, min_free_bytes)
                 {
-                    maybe_flush_spool(&None, sync_req, &status);
-                }
-
-                current_file_name = file_name.clone();
-                current_init_bytes = init_bytes;
-
-                let mut new_sink = if use_zero_lag || force_spool {
-                    match open_spool_sink(&opts.spool_dir, &file_name) {
-                        Ok(sp) => {
-                            if force_spool && !use_zero_lag {
-                                on_log(format!(
-                                    "Đích lưu mạng chậm (hàng đợi >64 MB); chuyển tạm sang đệm SSD cho đoạn mới ({file_name})."
-                                ));
-                            }
-                            if let Ok(mut g) = status.lock() {
-                                g.using_wifi_zero_lag_spool = use_zero_lag;
-                                g.using_spool_failover = force_spool && !use_zero_lag;
-                                g.last_error = None;
-                                g.active_file = file_name.clone();
-                            }
-                            sp
+                    Ok(s) => {
+                        if let Ok(mut g) = status.lock() {
+                            g.last_error = None;
+                            g.active_file = file_name.clone();
                         }
-                        Err(sp_err) => {
-                            on_log(format!("Lỗi mở Spool SSD: {sp_err}"));
-                            if let Ok(mut g) = status.lock() {
-                                g.last_error = Some(sp_err);
-                            }
-                            continue;
-                        }
+                        s
                     }
-                } else {
-                    match open_primary_sink(&opts.target, &file_name, min_free_bytes) {
-                        Ok(s) => {
-                            if let Ok(mut g) = status.lock() {
-                                g.using_spool_failover = false;
-                                g.using_wifi_zero_lag_spool = false;
-                                g.last_error = None;
-                                g.active_file = file_name.clone();
-                            }
-                            s
+                    Err(primary_err) => {
+                        on_log(format!(
+                            "Không mở được tệp ghi MP4 ({file_name}): {primary_err}"
+                        ));
+                        if let Ok(mut g) = status.lock() {
+                            g.last_error = Some(primary_err);
                         }
-                        Err(primary_err) => {
-                            on_log(format!(
-                                "Đích lưu chính tạm ngắt ({}). Chuyển ngay sang Spool dự phòng để không mất khung hình.",
-                                primary_err
-                            ));
-                            match open_spool_sink(&opts.spool_dir, &file_name) {
-                                Ok(sp) => {
-                                    if let Ok(mut g) = status.lock() {
-                                        g.using_spool_failover = true;
-                                        g.using_wifi_zero_lag_spool = false;
-                                        g.last_error = Some(primary_err);
-                                        g.active_file = file_name.clone();
-                                    }
-                                    sp
-                                }
-                                Err(sp_err) => {
-                                    on_log(format!("Lỗi mở Spool dự phòng: {sp_err}"));
-                                    if let Ok(mut g) = status.lock() {
-                                        g.last_error = Some(sp_err);
-                                    }
-                                    continue;
-                                }
-                            }
-                        }
+                        continue;
                     }
                 };
 
-                if !current_init_bytes.is_empty() {
-                    if let Err(err) = write_bytes_to_sink(&mut new_sink, &current_init_bytes) {
-                        if !matches!(new_sink, ActiveSink::File { is_spool: true, .. }) {
-                            drop(new_sink);
-                            if let Ok(mut sp) = open_spool_sink(&opts.spool_dir, &file_name) {
-                                let _ = write_bytes_to_sink(&mut sp, &current_init_bytes);
-                                sink = Some(sp);
-                                if let Ok(mut g) = status.lock() {
-                                    g.using_spool_failover = true;
-                                    g.using_wifi_zero_lag_spool = false;
-                                    g.last_error = Some(err);
-                                }
-                            }
-                            continue;
-                        } else {
-                            on_log(format!("Lỗi ghi phần mở đầu tệp MP4 ({file_name}): {err}"));
-                            if let Ok(mut g) = status.lock() {
-                                g.last_error = Some(err);
-                            }
+                if !init_bytes.is_empty() {
+                    if let Err(err) = write_bytes_to_sink(&mut new_sink, &init_bytes) {
+                        on_log(format!("Lỗi ghi phần mở đầu tệp MP4 ({file_name}): {err}"));
+                        if let Ok(mut g) = status.lock() {
+                            g.last_error = Some(err);
                         }
                     } else if let Ok(mut g) = status.lock() {
-                        g.bytes_written += current_init_bytes.len() as u64;
+                        g.bytes_written += init_bytes.len() as u64;
                     }
                 }
                 sink = Some(new_sink);
@@ -1550,63 +598,19 @@ fn run_writer_thread(
                         Ok(()) => {
                             write_ok = true;
                             if last_flush.elapsed() >= Duration::from_millis(1000) {
-                                match s {
-                                    ActiveSink::File { writer, .. } => {
-                                        let _ = writer.flush();
-                                    }
-                                    ActiveSink::NasTcp { stream, .. } => {
-                                        let _ = stream.flush();
-                                    }
-                                }
+                                let ActiveSink::File { writer, .. } = s;
+                                let _ = writer.flush();
                                 last_flush = Instant::now();
                             }
                         }
                         Err(err) => {
-                            let is_already_spool =
-                                matches!(s, ActiveSink::File { is_spool: true, .. });
-                            if !is_already_spool {
-                                on_log(format!(
-                                    "Mất kết nối đích lưu giữa phiên ({}). Tự động tạo đoạn MP4 dự phòng trong Spool.",
-                                    err
-                                ));
-                                let old = sink.take();
-                                drop(old);
-                                let mut spool_recovered = false;
-                                if let Ok(mut sp) = open_spool_sink(&opts.spool_dir, &current_file_name)
-                                {
-                                    if !current_init_bytes.is_empty()
-                                        && write_bytes_to_sink(&mut sp, &current_init_bytes).is_ok()
-                                        && write_bytes_to_sink(&mut sp, &frag.bytes).is_ok()
-                                    {
-                                        sink = Some(sp);
-                                        write_ok = true;
-                                        spool_recovered = true;
-                                        if let Ok(mut g) = status.lock() {
-                                            g.using_spool_failover = true;
-                                            g.using_wifi_zero_lag_spool = false;
-                                            g.last_error = Some(err.clone());
-                                        }
-                                    }
-                                }
-                                if !spool_recovered {
-                                    on_log(format!(
-                                        "KHÔNG GHI ĐƯỢC khung hình vào cả đích chính lẫn Spool ({}). Ghi lỗi vào nhật ký.",
-                                        err
-                                    ));
-                                    if let Ok(mut g) = status.lock() {
-                                        g.last_error = Some(format!("Mất khung hình: {err}"));
-                                    }
-                                }
-                            } else {
-                                on_log(format!("Lỗi ghi khung hình vào Spool SSD: {err}"));
-                                if let Ok(mut g) = status.lock() {
-                                    g.last_error = Some(err);
-                                }
+                            on_log(format!("KHÔNG GHI ĐƯỢC khung hình vào tệp MP4 ({err})."));
+                            if let Ok(mut g) = status.lock() {
+                                g.last_error = Some(format!("Mất khung hình: {err}"));
                             }
                         }
                     }
                 }
-
                 if write_ok {
                     if let Ok(mut g) = status.lock() {
                         g.bytes_written += frag.bytes.len() as u64;
@@ -1615,22 +619,16 @@ fn run_writer_thread(
                 } else if let Ok(mut g) = status.lock() {
                     g.dropped_frames = DROPPED_FRAGMENTS.load(Ordering::Relaxed) + 1;
                 }
-                if last_recovery.elapsed() >= Duration::from_secs(5) {
-                    let allow = force_sync_now.swap(false, Ordering::AcqRel);
-                    maybe_flush_spool(&sink, allow, &status);
-                    last_recovery = Instant::now();
-                }
             }
             Ok(WriterCmd::CloseSegment { reason }) => {
                 if let Ok(mut g) = status.lock() {
                     g.finalizing = true;
                 }
                 if let Some(prev) = sink.take() {
-                    let close_reason = reason.clone().or_else(|| pending_close_reason.take());
                     let saved = close_sink(prev);
                     match &saved {
                         Ok(Some((name, bytes))) => {
-                            let why = close_reason
+                            let why = reason
                                 .clone()
                                 .filter(|s| !s.is_empty())
                                 .unwrap_or_else(|| "đóng đoạn".to_owned());
@@ -1638,9 +636,6 @@ fn run_writer_thread(
                                 "Đã chốt hoàn chỉnh tệp MP4 ({why}): {name} ({:.2} MB)",
                                 *bytes as f64 / (1024.0 * 1024.0)
                             ));
-                            crate::win_native::refresh_known_nas_explorer_dirs(
-                                primary_refresh_dir(&opts.target).as_deref(),
-                            );
                         }
                         Ok(None) => {}
                         Err(e) => {
@@ -1648,39 +643,23 @@ fn run_writer_thread(
                         }
                     }
                     if let Ok(mut g) = status.lock() {
-                        finalize_status(&mut g, saved, close_reason.as_deref());
+                        finalize_status(&mut g, saved, reason.as_deref());
                         g.segments_saved += 1;
-                        g.using_wifi_zero_lag_spool = false;
                         g.finalizing = false;
                     }
                 } else if let Ok(mut g) = status.lock() {
                     g.finalizing = false;
                 }
-                let sync_req = force_sync_now.swap(false, Ordering::AcqRel);
-                maybe_flush_spool(&None, sync_req, &status);
-            }
-            Ok(WriterCmd::SyncSpoolNow) => {
-                let allow = force_sync_now.swap(false, Ordering::AcqRel);
-                maybe_flush_spool(&sink, allow || !live_stream_active.load(Ordering::Acquire), &status);
-                last_recovery = Instant::now();
             }
             Ok(WriterCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 if let Some(prev) = sink.take() {
-                    let close_reason = pending_close_reason.take();
                     let saved = close_sink(prev);
                     match &saved {
                         Ok(Some((name, bytes))) => {
-                            let why = close_reason
-                                .clone()
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or_else(|| "kết thúc phiên".to_owned());
                             on_log(format!(
-                                "Đã chốt hoàn chỉnh tệp MP4 ({why}): {name} ({:.2} MB)",
+                                "Đã chốt hoàn chỉnh tệp MP4 (kết thúc phiên): {name} ({:.2} MB)",
                                 *bytes as f64 / (1024.0 * 1024.0)
                             ));
-                            crate::win_native::refresh_known_nas_explorer_dirs(
-                                primary_refresh_dir(&opts.target).as_deref(),
-                            );
                         }
                         Ok(None) => {}
                         Err(e) => {
@@ -1688,27 +667,15 @@ fn run_writer_thread(
                         }
                     }
                     if let Ok(mut g) = status.lock() {
-                        finalize_status(&mut g, saved, close_reason.as_deref());
+                        finalize_status(&mut g, saved, None);
                     }
                 }
-                live_stream_active.store(false, Ordering::Release);
-                let (_, flushed_saved) =
-                    flush_spool_dir(&opts.spool_dir, &opts.target, min_free_bytes, None, &on_log);
-                record_saved_status(&status, flushed_saved);
                 if let Ok(mut g) = status.lock() {
                     g.recording = false;
-                    g.pending_spool_files = count_pending_spool_files(&opts.spool_dir, None);
-                    g.using_wifi_zero_lag_spool = false;
                 }
                 break;
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if last_recovery.elapsed() >= Duration::from_millis(1200) {
-                    let allow = force_sync_now.swap(false, Ordering::AcqRel);
-                    maybe_flush_spool(&sink, allow, &status);
-                    last_recovery = Instant::now();
-                }
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
 }
@@ -1726,7 +693,6 @@ struct ActiveSegmentState {
     segment_seq_num: u32,
     started_at: Instant,
     segment_bytes: u64,
-    forced_spool: bool,
     frag_seq: u32,
     video_base_dts_90k: u64,
     audio_base_dts_48k: u64,
@@ -1921,7 +887,6 @@ fn close_active_segment(
 
 fn run_mux_thread(
     stop_flag: Arc<AtomicBool>,
-    live_stream_active: Arc<AtomicBool>,
     queued_bytes: Arc<AtomicUsize>,
     tx: mpsc::SyncSender<WriterCmd>,
     opts: RecorderOpts,
@@ -2034,9 +999,10 @@ fn run_mux_thread(
                 // Size-based rotation: configurable threshold, default 4 GiB for local NTFS files.
                 // The FAT32 hard ceiling only matters for network/USB targets; local NTFS no
                 // longer inherits the old 3.8 GB keyframe-only split that caused multi-GB jumps.
+                let smb_target = target_folder(&opts.target).trim().starts_with(r"\\");
                 let size_threshold = if opts.split_bytes > 0 {
                     opts.split_bytes
-                } else if is_network_target(&opts.target) {
+                } else if smb_target {
                     FAT32_MAX_SEGMENT_BYTES
                 } else {
                     DEFAULT_SPLIT_BYTES
@@ -2044,23 +1010,14 @@ fn run_mux_thread(
                 let size_hit = size_threshold > 0
                     && seg.segment_bytes >= size_threshold
                     && au.is_keyframe;
-                let backpressure_hit = !seg.forced_spool
-                    && !opts.wifi_zero_lag_spool
-                    && is_network_target(&opts.target)
-                    && queued_bytes.load(Ordering::Acquire) >= MAX_WRITER_QUEUE_BYTES
-                    && au.is_keyframe;
-
                 if au.codec != seg.cfg.codec
                     || w != seg.cfg.width
                     || h != seg.cfg.height
                     || sps_changed
                     || split_hit
                     || size_hit
-                    || backpressure_hit
                 {
-                    let reason = if backpressure_hit {
-                        "chuyển đệm SSD giữ RAM <=64MB"
-                    } else if split_hit {
+                    let reason = if split_hit {
                         "chuyển đoạn theo thời lượng"
                     } else if size_hit {
                         "chuyển đoạn theo dung lượng"
@@ -2068,8 +1025,6 @@ fn run_mux_thread(
                         "thay đổi độ phân giải luồng"
                     };
                     let mut closing = active_seg.take().unwrap();
-                    let next_force_spool = backpressure_hit
-                        || (closing.forced_spool && (split_hit || size_hit));
                     close_active_segment(
                         &mut closing,
                         &mut aac,
@@ -2115,11 +1070,9 @@ fn run_mux_thread(
                                     if opts.session_id.is_empty() { "mốc thời gian" } else { opts.session_id.as_str() }
                                 ));
                             }
-                            live_stream_active.store(true, Ordering::Release);
                             let _ = tx.send(WriterCmd::OpenSegment {
                                 file_name: fname.clone(),
                                 init_bytes: init,
-                                force_spool: next_force_spool,
                             });
                             let aud_cur = 0u64;
                             let dur = compute_duration_90k(0, meta.ts_us);
@@ -2128,7 +1081,6 @@ fn run_mux_thread(
                                 segment_seq_num: segment_counter,
                                 started_at: Instant::now(),
                                 segment_bytes: 0,
-                                forced_spool: next_force_spool,
                                 frag_seq: 1,
                                 video_base_dts_90k: 0,
                                 audio_base_dts_48k: 0,
@@ -2254,11 +1206,9 @@ fn run_mux_thread(
                 } else {
                     make_session_segment_filename(&opts.session_id, segment_counter)
                 };
-                live_stream_active.store(true, Ordering::Release);
                 let _ = tx.send(WriterCmd::OpenSegment {
                     file_name: fname.clone(),
                     init_bytes,
-                    force_spool: false,
                 });
 
                 let aud_cur = 0u64;
@@ -2286,7 +1236,6 @@ fn run_mux_thread(
                     segment_seq_num: segment_counter,
                     started_at: Instant::now(),
                     segment_bytes: 0,
-                    forced_spool: false,
                     frag_seq: 1,
                     video_base_dts_90k: 0,
                     audio_base_dts_48k: 0,
@@ -2314,10 +1263,7 @@ fn run_mux_thread(
                 on_log(format!(
                     "Bắt đầu ghi tự động {}x{} ({}): {} (đích: {}, host: {})",
                     w, h, codec_lbl, fname,
-                    match &opts.target {
-                        RecordTarget::LocalOrSmb { folder, .. } => folder.clone(),
-                        RecordTarget::LanStreamNas { endpoint } => format!("NAS {endpoint}"),
-                    },
+                    target_folder(&opts.target),
                     opts.host_label
                 ));
             }
@@ -2336,7 +1282,6 @@ fn run_mux_thread(
             if !stream_active
                 && (!got_packet || seg.last_packet_rx.elapsed() >= Duration::from_millis(2500))
             {
-                live_stream_active.store(false, Ordering::Release);
                 let mut closing = active_seg.take().unwrap();
                 close_active_segment(
                     &mut closing,
@@ -2383,7 +1328,6 @@ fn run_mux_thread(
         }
     }
 
-    live_stream_active.store(false, Ordering::Release);
     if let Some(mut closing) = active_seg.take() {
         let _ = closing.segment_seq_num;
         close_active_segment(
@@ -2402,199 +1346,7 @@ fn run_mux_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::discovery::{probe_manual_nas_ip, NasScanner};
     use crate::fmp4::Fmp4TrackConfig;
-
-    #[test]
-    fn nas_vault_server_streams_and_persists_fmp4_and_handles_ping() {
-        let base = std::env::temp_dir().join(format!("lanstream_nas_test_{}", now_epoch_ms()));
-        let vault_dir = base.join("vault");
-        let _ = fs::remove_dir_all(&base);
-
-        let srv = NasVaultServer::start(
-            vault_dir.clone(),
-            "nas-test-id".to_owned(),
-            "TEST-NAS-PC3".to_owned(),
-            0,
-            0,
-            0,
-            Arc::new(|_| {}),
-        )
-        .expect("NasVaultServer should bind ephemeral ports");
-
-        let scanner =
-            NasScanner::start(srv.udp_port, srv.tcp_port).expect("NasScanner should start");
-
-        let mut udp_found = None;
-        for _ in 0..25 {
-            if let Some(node) = scanner
-                .nodes()
-                .into_iter()
-                .find(|n| n.host_id == "nas-test-id")
-            {
-                udp_found = Some(node);
-                break;
-            }
-            thread::sleep(Duration::from_millis(80));
-        }
-        let discovered = udp_found.expect("NasScanner should find NasVaultServer over UDP");
-        assert_eq!(discovered.nas_port, srv.tcp_port);
-
-        let probed = probe_manual_nas_ip(&format!("127.0.0.1:{}", srv.tcp_port), LAN_NAS_PORT)
-            .expect("probe_manual_nas_ip PING should succeed");
-        assert_eq!(probed.host_name, "TEST-NAS-PC3");
-
-        let sample_payload = build_fmp4_init_segment(&Fmp4TrackConfig {
-            codec: BitstreamCodec::H264,
-            width: 1920,
-            height: 1080,
-            vps: Vec::new(),
-            sps: vec![0x67, 0x64, 0x00, 0x2A, 0xAC, 0xD9, 0x40, 0x78, 0x02, 0x27, 0xE5],
-            pps: vec![0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0],
-            audio_specific_config: [0x11, 0x90],
-        });
-
-        let target = RecordTarget::LanStreamNas {
-            endpoint: format!("127.0.0.1:{}", srv.tcp_port),
-        };
-        let mut sink =
-            open_primary_sink(&target, "LANStream_Test_Ping.mp4", 0).expect("LSNAS1 open ok");
-        write_bytes_to_sink(&mut sink, &sample_payload).expect("write fMP4 init ok");
-        let ack = close_sink(sink).expect("close_sink DONE ACK ok");
-        let (ack_name, ack_bytes) = ack.expect("NasTcp close_sink should return saved summary");
-        assert_eq!(ack_name, "LANStream_Test_Ping.mp4");
-        assert_eq!(ack_bytes, sample_payload.len() as u64);
-
-        thread::sleep(Duration::from_millis(120));
-        let stats = srv.stats();
-        assert_eq!(stats.files_saved, 1);
-        assert_eq!(stats.bytes_received, sample_payload.len() as u64);
-        assert!(vault_dir.join("LANStream_Test_Ping.mp4").exists());
-
-        scanner.stop();
-        srv.stop();
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn spool_failover_saves_locally_when_nas_offline_and_recovers() {
-        let base = std::env::temp_dir().join(format!("lanstream_spool_test_{}", now_epoch_ms()));
-        let spool_dir = base.join("spool");
-        let vault_dir = base.join("vault");
-        let _ = fs::remove_dir_all(&base);
-
-        // Pick a free ephemeral port, close the listener so it is guaranteed offline.
-        let closed_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = closed_listener.local_addr().unwrap().port();
-        drop(closed_listener);
-
-        let cfg = Fmp4TrackConfig {
-            codec: BitstreamCodec::H264,
-            width: 1920,
-            height: 1080,
-            vps: Vec::new(),
-            sps: vec![0x67, 0x64, 0x00, 0x2A, 0xAC, 0xD9, 0x40, 0x78, 0x02, 0x27, 0xE5],
-            pps: vec![0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0],
-            audio_specific_config: [0x11, 0x90],
-        };
-        let init = build_fmp4_init_segment(&cfg);
-        let frag = build_fmp4_fragment(
-            1,
-            0,
-            &[VideoSample {
-                avcc_payload: vec![0, 0, 0, 4, 0x65, 0x88, 0x84, 0x21],
-                duration_90k: 1500,
-                is_keyframe: true,
-            }],
-            0,
-            &[],
-        );
-
-        let (tx, rx) = mpsc::sync_channel::<WriterCmd>(16);
-        let qbytes = Arc::new(AtomicUsize::new(0));
-        let live_flag = Arc::new(AtomicBool::new(false));
-        let sync_flag = Arc::new(AtomicBool::new(false));
-        let opts = RecorderOpts {
-            target: RecordTarget::LanStreamNas {
-                endpoint: format!("127.0.0.1:{port}"),
-            },
-            min_free_gb: 0,
-            split_minutes: 0,
-            spool_dir: spool_dir.clone(),
-            host_label: "SP-TEST".to_owned(),
-            wifi_zero_lag_spool: false,
-            ..Default::default()
-        };
-        let live_status = Arc::new(Mutex::new(RecorderLiveStatus::default()));
-        let w_status = Arc::clone(&live_status);
-        let w_handle = thread::spawn(move || {
-            run_writer_thread(rx, opts, live_flag, sync_flag, w_status, Arc::new(|_| {}));
-        });
-
-        tx.send(WriterCmd::OpenSegment {
-            file_name: "LANStream_Spool_Failover.mp4".to_owned(),
-            init_bytes: init.clone(),
-            force_spool: false,
-        })
-        .unwrap();
-        tx.send(WriterCmd::WriteFragment(QueuedFrag::new(
-            frag.clone(),
-            Arc::clone(&qbytes),
-        )))
-        .unwrap();
-        tx.send(WriterCmd::CloseSegment { reason: None }).unwrap();
-
-        let spool_path = spool_dir.join("LANStream_Spool_Failover.mp4");
-        let mut spooled = false;
-        for _ in 0..50 {
-            let st = live_status.lock().unwrap().clone();
-            if st.using_spool_failover && st.segments_saved >= 1 && spool_path.exists() {
-                spooled = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-        assert!(spooled, "Writer must fail over cleanly to local spool when NAS is offline");
-
-        let raw_spool = fs::read(&spool_path).unwrap();
-        assert_eq!(raw_spool.len(), init.len() + frag.len());
-        assert!(raw_spool.windows(4).any(|w| w == b"ftyp"));
-        assert!(raw_spool.windows(4).any(|w| w == b"moov"));
-        assert!(raw_spool.windows(4).any(|w| w == b"moof"));
-        assert!(raw_spool.windows(4).any(|w| w == b"mdat"));
-
-        // Bring NasVaultServer online on that same port -> writer thread must auto-recover spool file.
-        let srv = NasVaultServer::start(
-            vault_dir.clone(),
-            "nas-recover".to_owned(),
-            "RECOVER-NAS".to_owned(),
-            port,
-            0,
-            0,
-            Arc::new(|_| {}),
-        )
-        .expect("NasVaultServer should bind recovery port");
-
-        let mut recovered = false;
-        for _ in 0..40 {
-            if vault_dir.join("LANStream_Spool_Failover.mp4").exists()
-                && !spool_dir.join("LANStream_Spool_Failover.mp4").exists()
-            {
-                recovered = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(150));
-        }
-        assert!(recovered, "Writer should automatically flush spooled MP4 once NAS comes online");
-
-        let uploaded = fs::read(vault_dir.join("LANStream_Spool_Failover.mp4")).unwrap();
-        assert_eq!(uploaded, raw_spool);
-
-        let _ = tx.send(WriterCmd::Shutdown);
-        let _ = w_handle.join();
-        srv.stop();
-        let _ = fs::remove_dir_all(&base);
-    }
 
     #[test]
     fn auto_prune_removes_only_oldest_lanstream_mp4_files() {
@@ -2604,10 +1356,12 @@ mod tests {
 
         let protected = base.join("LANStream_2026_active.mp4");
         let old1 = base.join("LANStream_2026_old1.mp4");
+        let old_new_scheme = base.join("LANSTREAM_01_01_2026_MAY1.mp4");
         let keep_personal = base.join("personal_movie.mp4");
         let keep_txt = base.join("notes.txt");
 
         fs::write(&old1, vec![0xABu8; 4096]).unwrap();
+        fs::write(&old_new_scheme, vec![0xAEu8; 4096]).unwrap();
         thread::sleep(Duration::from_millis(25));
         fs::write(&protected, vec![0xCDu8; 4096]).unwrap();
         fs::write(&keep_personal, b"keep-me").unwrap();
@@ -2618,8 +1372,12 @@ mod tests {
         let impossible_threshold = free_now.saturating_add(total_now.min(1024 * 1024 * 1024)).max(u64::MAX / 2);
         let removed = prune_vault_dir(&base, impossible_threshold, Some(&protected));
 
-        assert_eq!(removed, 1, "Only unprotected LANStream_*.mp4 should be pruned");
+        assert_eq!(
+            removed, 2,
+            "Only unprotected LANSTREAM_*.mp4 / legacy LANStream_*.mp4 should be pruned"
+        );
         assert!(!old1.exists());
+        assert!(!old_new_scheme.exists(), "new uppercase LANSTREAM_* names must prune too");
         assert!(protected.exists(), "Active/protected file must never be deleted");
         assert!(keep_personal.exists(), "Unrelated user MP4 must never be deleted");
         assert!(keep_txt.exists(), "Unrelated text file must never be deleted");
@@ -2628,192 +1386,80 @@ mod tests {
     }
 
     #[test]
-    fn chunked_nas_tcp_streaming_preserves_exact_fmp4_payload_at_500mbps_headroom() {
-        let base = std::env::temp_dir().join(format!("lanstream_chunked_nas_{}", now_epoch_ms()));
-        let vault_dir = base.join("vault");
-        let _ = fs::remove_dir_all(&base);
+    fn recording_filenames_follow_lanstream_date_machine_scheme() {
+        // Local date is dd_mm_yyyy.
+        let date = local_date_dd_mm_yyyy();
+        let parts: Vec<&str> = date.split('_').collect();
+        assert_eq!(parts.len(), 3, "date must be dd_mm_yyyy: {date}");
+        assert_eq!(parts[0].len(), 2);
+        assert_eq!(parts[1].len(), 2);
+        assert_eq!(parts[2].len(), 4);
 
-        let srv = NasVaultServer::start(
-            vault_dir.clone(),
-            "nas-chunk-id".to_owned(),
-            "CHUNK-NAS".to_owned(),
-            0,
-            0,
-            0,
-            Arc::new(|_| {}),
-        )
-        .expect("NasVaultServer should bind ephemeral ports");
-
-        let cfg = Fmp4TrackConfig {
-            codec: BitstreamCodec::H264,
-            width: 1920,
-            height: 1080,
-            vps: Vec::new(),
-            sps: vec![0x67, 0x64, 0x00, 0x2A, 0xAC, 0xD9, 0x40, 0x78, 0x02, 0x27, 0xE5],
-            pps: vec![0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0],
-            audio_specific_config: [0x11, 0x90],
-        };
-        let init = build_fmp4_init_segment(&cfg);
-        let big_idr = vec![0x5Au8; 1_750_000];
-        let frag = build_fmp4_fragment(
-            1,
-            0,
-            &[VideoSample {
-                avcc_payload: big_idr,
-                duration_90k: 1500,
-                is_keyframe: true,
-            }],
-            0,
-            &[],
-        );
-
-        let target = RecordTarget::LanStreamNas {
-            endpoint: format!("127.0.0.1:{}", srv.tcp_port),
-        };
-        let mut sink =
-            open_primary_sink(&target, "LANStream_Chunk_Test.mp4", 0).expect("open chunk sink ok");
-        write_bytes_to_sink(&mut sink, &init).expect("write init ok");
-        write_bytes_to_sink(&mut sink, &frag).expect("write multi-chunk 1.75MB frag ok");
-        let ack = close_sink(sink).expect("chunked NasTcp close_sink DONE ACK ok");
-        let (ack_name, ack_bytes) = ack.expect("NasTcp close_sink must confirm disk write");
-        assert_eq!(ack_name, "LANStream_Chunk_Test.mp4");
-        assert_eq!(ack_bytes, (init.len() + frag.len()) as u64);
-
-        let dest = vault_dir.join("LANStream_Chunk_Test.mp4");
-        let expected_len = init.len() + frag.len();
-        for _ in 0..30 {
-            if fs::metadata(&dest).map(|m| m.len() as usize).unwrap_or(0) == expected_len {
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-
-        let actual = fs::read(&dest).expect("saved MP4 must exist on NAS");
-        let mut expected = init;
-        expected.extend_from_slice(&frag);
-        assert_eq!(actual.len(), expected.len());
-        assert_eq!(actual, expected);
-
-        srv.stop();
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn wifi_zero_lag_spool_holds_nas_tx_during_live_stream_and_flushes_after_stop() {
-        let base = std::env::temp_dir().join(format!("lanstream_wifi_spool_test_{}", now_epoch_ms()));
-        let spool_dir = base.join("spool");
-        let vault_dir = base.join("vault");
-        let _ = fs::remove_dir_all(&base);
-
-        let srv = NasVaultServer::start(
-            vault_dir.clone(),
-            "nas-wifi-zero-lag".to_owned(),
-            "ZERO-LAG-NAS".to_owned(),
-            0,
-            0,
-            0,
-            Arc::new(|_| {}),
-        )
-        .expect("NasVaultServer should bind ephemeral port");
-
-        let cfg = Fmp4TrackConfig {
-            codec: BitstreamCodec::H264,
-            width: 1920,
-            height: 1080,
-            vps: Vec::new(),
-            sps: vec![0x67, 0x64, 0x00, 0x2A, 0xAC, 0xD9, 0x40, 0x78, 0x02, 0x27, 0xE5],
-            pps: vec![0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0],
-            audio_specific_config: [0x11, 0x90],
-        };
-        let init = build_fmp4_init_segment(&cfg);
-        let frag = build_fmp4_fragment(
-            1,
-            0,
-            &[VideoSample {
-                avcc_payload: vec![0, 0, 0, 4, 0x65, 0x88, 0x84, 0x21],
-                duration_90k: 1500,
-                is_keyframe: true,
-            }],
-            0,
-            &[],
-        );
-
-        let (tx, rx) = mpsc::sync_channel::<WriterCmd>(16);
-        let qbytes = Arc::new(AtomicUsize::new(0));
-        let live_flag = Arc::new(AtomicBool::new(true));
-        let sync_flag = Arc::new(AtomicBool::new(false));
-        let opts = RecorderOpts {
-            target: RecordTarget::LanStreamNas {
-                endpoint: format!("127.0.0.1:{}", srv.tcp_port),
-            },
-            min_free_gb: 0,
-            split_minutes: 0,
-            spool_dir: spool_dir.clone(),
-            host_label: "WIFI-TEST".to_owned(),
-            wifi_zero_lag_spool: true,
-            ..Default::default()
-        };
-        let live_status = Arc::new(Mutex::new(RecorderLiveStatus::default()));
-        let w_status = Arc::clone(&live_status);
-        let w_live = Arc::clone(&live_flag);
-        let w_handle = thread::spawn(move || {
-            run_writer_thread(rx, opts, w_live, sync_flag, w_status, Arc::new(|_| {}));
-        });
-
-        tx.send(WriterCmd::OpenSegment {
-            file_name: "LANStream_Wifi_ZeroLag.mp4".to_owned(),
-            init_bytes: init.clone(),
-            force_spool: false,
-        })
-        .unwrap();
-        tx.send(WriterCmd::WriteFragment(QueuedFrag::new(
-            frag.clone(),
-            Arc::clone(&qbytes),
-        )))
-        .unwrap();
-
-        let mut spooled_live = false;
-        for _ in 0..30 {
-            let st = live_status.lock().unwrap().clone();
-            if st.using_wifi_zero_lag_spool && st.bytes_written >= (init.len() + frag.len()) as u64 {
-                spooled_live = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        assert!(spooled_live, "Must write locally to SSD spool during live stream");
-        assert_eq!(qbytes.load(Ordering::Acquire), 0);
+        // Fixed-date sample: LANSTREAM_<dd_mm_yyyy>_<MAY>.mp4, parts _p0002, _p0003, ...
         assert_eq!(
-            srv.stats().bytes_received,
-            0,
-            "Must transmit 0 bytes to NAS over Wi-Fi while stream is live"
+            make_session_segment_filename("27_12_2026_MAY1", 1),
+            "LANSTREAM_27_12_2026_MAY1.mp4"
+        );
+        assert_eq!(
+            make_session_segment_filename("27_12_2026_MAY1", 2),
+            "LANSTREAM_27_12_2026_MAY1_p0002.mp4"
+        );
+        assert_eq!(
+            make_session_segment_filename("27_12_2026_MAY1", 10),
+            "LANSTREAM_27_12_2026_MAY1_p0010.mp4"
+        );
+        // Lowercase / accented / spaced session ids are folded into A-Z0-9_.
+        assert_eq!(
+            make_session_segment_filename("27_12_2026_máy 1", 1),
+            "LANSTREAM_27_12_2026_MAY1.mp4"
+        );
+        // Empty session id falls back to today's date + MAY1.
+        assert_eq!(
+            make_session_segment_filename("", 1),
+            format!("LANSTREAM_{date}_MAY1.mp4")
+        );
+        assert_eq!(
+            make_session_segment_filename("", 3),
+            format!("LANSTREAM_{date}_MAY1_p0003.mp4")
         );
 
-        // Simulate Máy 1 disconnect -> segment closes and immediately pushes to NAS at full speed.
-        live_flag.store(false, Ordering::Release);
-        tx.send(WriterCmd::CloseSegment { reason: None }).unwrap();
+        // Machine identifiers: uppercase ASCII letters/digits, Vietnamese diacritics folded.
+        assert_eq!(sanitize_machine_label("Máy 1 của Tùng"), "MAY1CUATUNG");
+        assert_eq!(sanitize_machine_label("máy chủ số 2"), "MAYCHUSO2");
+        assert_eq!(sanitize_machine_label("PC-01 (Win)"), "PC01WIN");
+        assert_eq!(sanitize_machine_label("   "), "MAY1");
+        assert_eq!(
+            recording_session_prefix("PC1-VALORANT"),
+            format!("{date}_PC1VALORANT")
+        );
+        assert_eq!(
+            recording_session_prefix("Máy 1"),
+            format!("{date}_MAY1")
+        );
 
-        let dest = vault_dir.join("LANStream_Wifi_ZeroLag.mp4");
-        let expected_len = init.len() + frag.len();
-        let mut flushed = false;
-        for _ in 0..40 {
-            if fs::metadata(&dest).map(|m| m.len() as usize).unwrap_or(0) == expected_len
-                && !spool_dir.join("LANStream_Wifi_ZeroLag.mp4").exists()
-            {
-                flushed = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        assert!(flushed, "Spool must flush complete MP4 to NAS automatically upon disconnect");
+        // Both the new uppercase scheme and legacy LANStream_* names are recognised (auto-prune).
+        assert!(is_lanstream_mp4_name("LANSTREAM_27_12_2026_MAY1.mp4"));
+        assert!(is_lanstream_mp4_name("LANSTREAM_27_12_2026_MAY1_p0002.mp4"));
+        assert!(is_lanstream_mp4_name("LANStream_2026-12-22_18-00-00_p0001.mp4"));
+        assert!(!is_lanstream_mp4_name("personal_movie.mp4"));
+        assert!(!is_lanstream_mp4_name("LANSTREAM_27_12_2026_MAY1.txt"));
 
-        let _ = tx.send(WriterCmd::Shutdown);
-        let _ = w_handle.join();
-        let final_st = live_status.lock().unwrap().clone();
-        assert_eq!(final_st.last_saved_file, "LANStream_Wifi_ZeroLag.mp4");
-        assert_eq!(final_st.last_saved_bytes, expected_len as u64);
-        srv.stop();
-        let _ = fs::remove_dir_all(&base);
+        // A second recording of the same machine on the same day must not overwrite the first:
+        // unique_dest_path appends _1, _2, ... and the result still matches the prune pattern.
+        let dir = std::env::temp_dir().join(format!("lanstream_name_collision_{}", now_epoch_ms()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let first = unique_dest_path(&dir, "LANSTREAM_27_12_2026_MAY1.mp4");
+        assert_eq!(first.file_name().unwrap().to_string_lossy(), "LANSTREAM_27_12_2026_MAY1.mp4");
+        fs::write(&first, b"first").unwrap();
+        let second = unique_dest_path(&dir, "LANSTREAM_27_12_2026_MAY1.mp4");
+        assert_eq!(
+            second.file_name().unwrap().to_string_lossy(),
+            "LANSTREAM_27_12_2026_MAY1_1.mp4"
+        );
+        assert!(is_lanstream_mp4_name(&second.file_name().unwrap().to_string_lossy()));
+        assert_ne!(first, second);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2854,15 +1500,12 @@ mod tests {
 
         let (tx, rx) = mpsc::sync_channel::<WriterCmd>(64);
         let qbytes = Arc::new(AtomicUsize::new(0));
-        let live_flag = Arc::new(AtomicBool::new(false));
-        let sync_flag = Arc::new(AtomicBool::new(false));
         let opts = RecorderOpts {
             target: RecordTarget::LocalOrSmb {
                 folder: out_dir.to_string_lossy().into_owned(),
                 smb_user: String::new(),
                 smb_pass: String::new(),
             },
-            spool_dir: base.join("spool"),
             host_label: "LOCAL-TEST".to_owned(),
             ..Default::default()
         };
@@ -2878,17 +1521,21 @@ mod tests {
             logs_clone.lock().unwrap().push(m);
         });
         let w_handle = thread::spawn(move || {
-            run_writer_thread(rx, opts, live_flag, sync_flag, status, log_fn);
+            run_writer_thread(rx, opts, status, log_fn);
         });
 
-        let session = "2026-12-22_18-00-00";
-        let fname = make_session_segment_filename(session, 1);
-        assert_eq!(fname, "LANStream_2026-12-22_18-00-00_p0001.mp4");
+        let session = recording_session_prefix("Máy 1");
+        assert_eq!(session, format!("{}_MAY1", local_date_dd_mm_yyyy()));
+        let fname = make_session_segment_filename(&session, 1);
+        assert_eq!(fname, format!("LANSTREAM_{}_MAY1.mp4", local_date_dd_mm_yyyy()));
+        assert!(
+            !fname.contains("_p0001"),
+            "first part must not carry a _p0001 suffix: {fname}"
+        );
         let init_len = init.len();
         tx.send(WriterCmd::OpenSegment {
             file_name: fname.clone(),
             init_bytes: init,
-            force_spool: false,
         })
         .unwrap();
         for frag in frag_vecs {
@@ -2926,48 +1573,6 @@ mod tests {
         assert!(last_packet.elapsed() >= warn_after);
         let fresh = Instant::now();
         assert!(fresh.elapsed() < warn_after);
-    }
-
-    #[test]
-    fn spool_kept_when_nas_reports_err_instead_of_done_ack() {
-        let base = std::env::temp_dir().join(format!("lanstream_ack_err_{}", now_epoch_ms()));
-        let spool_dir = base.join("spool");
-        fs::create_dir_all(&spool_dir).unwrap();
-        let spool_file = spool_dir.join("LANStream_Ack_Keep.mp4");
-        fs::write(&spool_file, vec![0x42u8; 4096]).unwrap();
-
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server_handle = thread::spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
-            let _ = read_command_line(&mut sock);
-            let _ = sock.write_all(b"OK\n");
-            let _ = sock.flush();
-            let mut drain = [0u8; 4096];
-            while let Ok(n) = sock.read(&mut drain) {
-                if n == 0 {
-                    break;
-                }
-            }
-            let _ = sock.write_all(b"ERR simulated disk full\n");
-            let _ = sock.flush();
-        });
-
-        let target = RecordTarget::LanStreamNas {
-            endpoint: format!("127.0.0.1:{port}"),
-        };
-        let log_fn: Arc<dyn Fn(String) + Send + Sync> = Arc::new(|_| {});
-        let (pushed, saved) =
-            flush_spool_dir(&spool_dir, &target, 0, None, &log_fn);
-        assert_eq!(pushed, 0);
-        assert!(saved.is_none());
-        assert!(
-            spool_file.exists(),
-            "Spool file must stay intact when NAS rejects or fails DONE ACK"
-        );
-
-        let _ = server_handle.join();
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

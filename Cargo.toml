@@ -1,6 +1,6 @@
-﻿[package]
+[package]
 name = "lanstream"
-version = "1.9.0"
+version = "2.0.0"
 edition = "2021"
 description = "LANStream - Dual-PC 420Hz Zero-HDMI Wireless Capture Card & Audio Bridge"
 
@@ -18,9 +18,8 @@ members = [
 ]
 
 [dependencies]
-eframe = "0.29"
+gpui-kit = "1.1.0"
 lanstream_shm = { path = "crates/shm" }
-png = "0.18"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 windows = { version = "0.58", features = [

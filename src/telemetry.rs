@@ -1,16 +1,13 @@
 use crate::discovery::now_epoch_ms;
-use crate::win_native::{winhttp_https_post_json, CREATE_NO_WINDOW};
+use crate::win_native::winhttp_https_post_json;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::{Read, Seek, SeekFrom};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
 
-pub const CLOUD_LOGS_URL: &str = "https://lanstream-logs.bangachieu2.workers.dev";
 pub const CLOUD_INGEST_URL: &str = "https://lanstream-logs.bangachieu2.workers.dev/api/ingest";
 
 const TIKTOK_CRASH_MSG: &str = "TikTok LIVE Studio vừa bị treo MediaSDK_Server (0x887A0005 GPU Reset). Hãy bấm Reload trên khung cảnh TikTok.";
@@ -52,17 +49,6 @@ struct IngestPayload<'a> {
     app_version: &'a str,
     status: &'a HostStatusSnapshot,
     events: &'a [PendingDiagEvent],
-}
-
-pub fn open_url_in_browser(url: &str) {
-    let _ = Command::new("cmd.exe")
-        .args(["/C", "start", "", url])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
-}
-
-pub fn open_online_logs_browser() {
-    open_url_in_browser(CLOUD_LOGS_URL);
 }
 
 pub fn tiktok_logs_dir() -> Option<PathBuf> {
@@ -404,10 +390,6 @@ pub fn send_snapshot_sync(
 enum TelemetryCmd {
     UpdateStatus(HostStatusSnapshot),
     Event(PendingDiagEvent),
-    FlushNow(
-        Vec<PendingDiagEvent>,
-        Box<dyn FnOnce(Result<usize, String>) + Send>,
-    ),
     Stop,
 }
 
@@ -446,29 +428,6 @@ impl TelemetryClient {
                             queue.push(ev);
                         }
                     }
-                    Ok(TelemetryCmd::FlushNow(extra, cb)) => {
-                        let new_issue = detect_external_host_issue();
-                        if new_issue != last_issue {
-                            last_issue = new_issue.clone();
-                            on_host_issue(last_issue.clone());
-                        }
-                        status.host_issue = last_issue.clone();
-                        let tail = read_jsonl_tail_incremental(
-                            &jsonl_path,
-                            &mut jsonl_offset,
-                            &mut jsonl_init,
-                        );
-                        queue.extend(tail);
-                        queue.extend(extra);
-                        let res = post_ingest_batches(&status, &queue);
-                        if res.is_ok() {
-                            queue.clear();
-                            last_flush_ms = now_epoch_ms();
-                            last_hb_ms = last_flush_ms;
-                        }
-                        cb(res);
-                        continue;
-                    }
                     Ok(TelemetryCmd::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                     Err(RecvTimeoutError::Timeout) => {}
                 }
@@ -485,22 +444,6 @@ impl TelemetryClient {
                             if queue.len() < 400 {
                                 queue.push(ev);
                             }
-                        }
-                        TelemetryCmd::FlushNow(extra, cb) => {
-                            let tail = read_jsonl_tail_incremental(
-                                &jsonl_path,
-                                &mut jsonl_offset,
-                                &mut jsonl_init,
-                            );
-                            queue.extend(tail);
-                            queue.extend(extra);
-                            let res = post_ingest_batches(&status, &queue);
-                            if res.is_ok() {
-                                queue.clear();
-                                last_flush_ms = now_epoch_ms();
-                                last_hb_ms = last_flush_ms;
-                            }
-                            cb(res);
                         }
                         TelemetryCmd::Stop => return,
                     }
@@ -585,14 +528,6 @@ impl TelemetryClient {
         }));
     }
 
-    pub fn flush_now<F>(&self, extra_events: Vec<PendingDiagEvent>, on_done: F)
-    where
-        F: FnOnce(Result<usize, String>) + Send + 'static,
-    {
-        let _ = self
-            .tx
-            .send(TelemetryCmd::FlushNow(extra_events, Box::new(on_done)));
-    }
 }
 
 impl Drop for TelemetryClient {

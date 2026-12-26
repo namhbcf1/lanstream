@@ -1,5 +1,30 @@
 # Changelog
 
+## v2.0.0 — 27/12/2026 — Giao diện GPUI Kit, bỏ Kho NAS, mặc định H.265 + GPU
+
+### Giao diện mới (GPUI Kit 1.1.0)
+- Thay toàn bộ front-end egui bằng cửa sổ **GPUI Kit** (`src/ui_gpui.rs`, `gpui-kit = "1.1.0"`): nền tối, ít chữ, tiếng Việt; header có tab **Gửi** / **Nhận**, badge profile **P1/P2/P3**, trạng thái và nút copy IP.
+- Tab **Nhận**: danh sách nguồn (Máy 1), nhập IP thủ công, **Bắt đầu/Dừng**, thẻ **Ghi MP4** (Tự lưu, Ghi ngay/Dừng lưu, trạng thái tệp), dòng **Lưu tại** + nút **Đổi thư mục** để chọn thư mục lưu MP4, **Mở thư mục**, thẻ **Cài đặt** (độ phân giải 900p/1080p, bitrate, âm thanh, video, giải mã, xuất hình) và **Thiết bị** (Capture Card, tín hiệu).
+- Tab **Gửi**: trạng thái phát, **Bắt đầu gửi/Dừng gửi**, thông số máy, hướng dẫn 3 bước, chọn màn hình gửi, tự phát khi mở.
+- Nhật ký gọn ở chân cửa sổ (bấm **Nhật ký** để mở rộng). Vẫn hỗ trợ `--profile=1|2|3`, `--mode=sender|receiver`, `--smoke-test`, `--status-file=`.
+- **Tên tệp ghi hình mới:** `LANSTREAM_<dd_mm_yyyy>_<MÁY>.mp4` (phần 1 không có `_p0001`), các phần xoay vòng thêm `_p0002`, `_p0003`… Ví dụ `LANSTREAM_27_12_2026_MAY1.mp4`. `<MÁY>` lấy từ `host_name` của Máy 1 đang phát (in hoa, gộp dấu tiếng Việt, chỉ chữ/số ASCII, tối đa 24 ký tự; rỗng → `MAY1`), fallback tên máy local. `unique_dest_path` thêm `_1`, `_2`… nếu trùng tên. `is_lanstream_mp4_name` / auto-prune / `newest_lanstream_mp4_in_dir` nhận cả `LANSTREAM_*` mới và legacy `LANStream_*`.
+
+### Dọn mã nguồn
+- Xóa nốt toàn bộ nhánh NAS client/Spool trong `src/recorder.rs`: `RecordTarget::LanStreamNas`, `ActiveSink::NasTcp`, `WriterCmd::SyncSpoolNow`, `trigger_spool_sync`, `open_spool_sink`, `flush_spool_dir`, `is_network_target`, `count_pending_spool_files`, `has_remaining_spool_files`, `active_spool_path`, các hằng `NAS_TCP_*`/`MAX_WRITER_QUEUE_BYTES`, trường `spool_dir`/`wifi_zero_lag_spool` trong `RecorderOpts`, `force_sync_now`/`tx`/`live_stream_active` không dùng, các helper NAS TCP (`read_command_line`, `write_chunked_nas_tcp`, `stream_file_to_nas_tcp`, `read_nas_ack_line`, `finish_nas_tcp_sink`). Writer chỉ còn ghi trực tiếp ra tệp local/SMB, vẫn chốt fMP4 + duration như cũ.
+- Xóa `eframe`/`png` khỏi `Cargo.toml` (không còn mã egui); `win_native::refresh_known_nas_explorer_dirs`; các `UiEvent`/`UiAction`/hàm telemetry chỉ dùng bởi nút cũ (`RefreshCaps`, `CheckUpdate`, `OpenErrorLogs`, `SendDiag`, `UsePreset`, `open_online_logs_browser`, `flush_now`…). `cargo check --bin LANStream` sạch cảnh báo.
+- `AGENTS.md` viết lại theo kiến trúc hiện tại (GPUI, recorder local, tên tệp mới, không NAS/Voicemeeter).
+
+### Gỡ bỏ
+- **Kho NAS**: xóa tab Kho NAS, `nas_view`, `vault_transfer`, `vault_hash`, `NasVaultServer` + các test NAS trong `recorder`/`discovery`, `NasScanner`/`DiscoveredNas`/NAS ports, toàn bộ hành động/trạng thái/cài đặt NAS và đích ghi NAS. Video chỉ ghi vào thư mục local (hoặc đường dẫn SMB nhập tay) do người dùng chọn.
+- **Voicemeeter / VB-Cable**: xóa `virtual_mic.rs`, `mic_bridge.rs`, `theme.rs` (egui), lời gọi `apply_profile_voicemeeter_routing`, các hàm nạp `VoicemeeterRemote64.dll`/`VBVMR_*` trong `win_native.rs`, tùy chọn "Mic ảo"/cảnh báo cài mic ảo trong UI. `audio_device` của P1/P2/P3 được ép về `vcam` (Capture Card ảo → PCM ring); `profile::default_audio_device` trả `vcam` cho mọi slot; `engine::resolve_audio_selection` luôn trả `vcam`.
+
+### Mặc định mới
+- Video mặc định **HEVC (H.265)**; giải mã mặc định **GPU phần cứng**. Cờ `migrated_hevc_gpu_default` tự chuyển cấu hình P1/P2/P3 cũ sang HEVC + GPU một lần; máy chỉ có Intel iGPU giữ fallback giải mã CPU. Người dùng vẫn đổi lại H.264/CPU trong Cài đặt.
+- **Chọn thư mục lưu MP4** trực tiếp trong card **Ghi MP4** (`Đổi thư mục`, lưu vào `settings.json`, `Mở thư mục` mở đúng đích).
+- **Tên file ghi hình mới**: `LANSTREAM_<dd_mm_yyyy>_<MÁY>.mp4` (phần cắt thêm `_p0002`, `_p0003`…), `<MÁY>` lấy từ tên máy nguồn đã chọn, chuẩn hoá in hoa không dấu; fallback tên máy hiện tại / `MAY1`. Auto-prune nhận cả prefix cũ `LANStream_`.
+- **Dọn code**: xoá nốt NAS client/spool khỏi recorder, bỏ dependency `eframe` và `png`, bỏ dead code UI/telemetry, cập nhật `README.md` và `AGENTS.md`; `cargo check --bin LANStream` 0 warning; `cargo test --bin LANStream` 37 pass, 0 fail, 2 ignored.
+- **Phát hành**: tag `v2.0.0`, installer `LANStream-Setup-2.0.0.exe` + `latest.json` cho auto-update.
+
 ## v1.9.0 — Multi-profile: 3 phiên LANStream độc lập trên một PC (26/12/2026)
 
 Cho phép chạy **tối đa 3 profile thu (P1/P2/P3) cùng lúc** trên một PC, mỗi profile có cửa sổ, cấu hình, shared memory, virtual camera, âm thanh, thư mục ghi và Moonlight riêng. P1 kế thừa nguyên trạng dữ liệu/CLSID/tên cũ để tương thích ngược.

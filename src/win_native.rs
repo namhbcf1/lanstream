@@ -959,135 +959,6 @@ pub fn pick_preferred_dedicated_mic_cable(
         .cloned()
 }
 
-/// Builds the Voicemeeter Remote API parameter string that routes ONLY the AUX strip to bus B2.
-/// - Potato (`edition == 3`): Strip[6] (VAIO3=7, AUX=6, VAIO=5), A1..A5=0, B1=0, B2=1, B3=0.
-/// - Banana (`edition == 2`): Strip[4] (AUX=4, VAIO=3), A1..A3=0, B1=0, B2=1.
-pub fn build_voicemeeter_aux_routing_params(edition: u32) -> Option<String> {
-    match edition {
-        3 => Some(
-            "Strip[6].A1=0;Strip[6].A2=0;Strip[6].A3=0;Strip[6].A4=0;Strip[6].A5=0;\
-             Strip[6].B1=0;Strip[6].B2=1;Strip[6].B3=0;"
-                .to_owned(),
-        ),
-        2 => Some(
-            "Strip[4].A1=0;Strip[4].A2=0;Strip[4].A3=0;Strip[4].B1=0;Strip[4].B2=1;".to_owned(),
-        ),
-        _ => None,
-    }
-}
-
-/// Full virtual-strip routing for the three-profile layout:
-/// VAIO (shared ME6S mic) -> B1 only, AUX (LANStream P1 audio) -> B2 only,
-/// VAIO3 (LANStream P3 audio, Potato only) -> B3 only.
-pub fn build_voicemeeter_profile_routing_params(edition: u32) -> Option<String> {
-    match edition {
-        3 => Some(
-            "Strip[5].A1=0;Strip[5].A2=0;Strip[5].A3=0;Strip[5].A4=0;Strip[5].A5=0;\
-             Strip[5].B1=1;Strip[5].B2=0;Strip[5].B3=0;\
-             Strip[6].A1=0;Strip[6].A2=0;Strip[6].A3=0;Strip[6].A4=0;Strip[6].A5=0;\
-             Strip[6].B1=0;Strip[6].B2=1;Strip[6].B3=0;\
-             Strip[7].A1=0;Strip[7].A2=0;Strip[7].A3=0;Strip[7].A4=0;Strip[7].A5=0;\
-             Strip[7].B1=0;Strip[7].B2=0;Strip[7].B3=1;"
-                .to_owned(),
-        ),
-        2 => Some(
-            "Strip[3].A1=0;Strip[3].A2=0;Strip[3].A3=0;Strip[3].B1=1;Strip[3].B2=0;\
-             Strip[4].A1=0;Strip[4].A2=0;Strip[4].A3=0;Strip[4].B1=0;Strip[4].B2=1;"
-                .to_owned(),
-        ),
-        _ => None,
-    }
-}
-
-fn detect_voicemeeter_edition(base: &Path) -> u32 {
-    if base.join("voicemeeter8x64.exe").is_file() || base.join("voicemeeter8.exe").is_file() {
-        3
-    } else if base.join("voicemeeterpro.exe").is_file() {
-        2
-    } else {
-        1
-    }
-}
-
-fn apply_voicemeeter_routing(
-    builder: fn(u32) -> Option<String>,
-    missing_msg: &str,
-    label: &str,
-) -> Result<String, String> {
-    let base = Path::new(r"C:\Program Files (x86)\VB\Voicemeeter");
-    let dll = base.join("VoicemeeterRemote64.dll");
-    if !dll.is_file() {
-        return Err("Chưa tìm thấy VoicemeeterRemote64.dll.".to_owned());
-    }
-    let edition = detect_voicemeeter_edition(base);
-    let params = builder(edition).ok_or_else(|| missing_msg.to_owned())?;
-
-    extern "system" {
-        fn LoadLibraryW(lpLibFileName: *const u16) -> *mut c_void;
-        fn GetProcAddress(hModule: *mut c_void, lpProcName: *const u8) -> *mut c_void;
-        fn FreeLibrary(hLibModule: *mut c_void) -> i32;
-    }
-
-    unsafe {
-        let wide = to_wide(&dll.display().to_string());
-        let h = LoadLibraryW(wide.as_ptr());
-        if h.is_null() {
-            return Err("Không nạp được VoicemeeterRemote64.dll.".to_owned());
-        }
-        let login_p = GetProcAddress(h, b"VBVMR_Login\0".as_ptr());
-        let logout_p = GetProcAddress(h, b"VBVMR_Logout\0".as_ptr());
-        let run_p = GetProcAddress(h, b"VBVMR_RunVoicemeeter\0".as_ptr());
-        let set_p = GetProcAddress(h, b"VBVMR_SetParameters\0".as_ptr());
-        if login_p.is_null() || logout_p.is_null() || set_p.is_null() {
-            FreeLibrary(h);
-            return Err("Thiếu hàm API trong VoicemeeterRemote64.dll.".to_owned());
-        }
-        let login: extern "system" fn() -> i32 = std::mem::transmute(login_p);
-        let logout: extern "system" fn() -> i32 = std::mem::transmute(logout_p);
-        let set_params: extern "system" fn(*const u8) -> i32 = std::mem::transmute(set_p);
-
-        let lr = login();
-        if lr < 0 {
-            FreeLibrary(h);
-            return Err(format!("VBVMR_Login thất bại ({lr})."));
-        }
-        if lr == 1 && !run_p.is_null() {
-            let run_vm: extern "system" fn(i32) -> i32 = std::mem::transmute(run_p);
-            let _ = run_vm(edition as i32);
-            std::thread::sleep(std::time::Duration::from_millis(600));
-        }
-        let mut cstr = params.clone().into_bytes();
-        cstr.push(0);
-        let rc = set_params(cstr.as_ptr());
-        let _ = logout();
-        FreeLibrary(h);
-        if rc >= 0 {
-            Ok(format!("Đã định tuyến Voicemeeter {label} (edition={edition})."))
-        } else {
-            Err(format!("VBVMR_SetParameters thất bại ({rc})."))
-        }
-    }
-}
-
-/// Loads `VoicemeeterRemote64.dll` dynamically and ensures AUX routes ONLY to bus B2.
-pub fn apply_voicemeeter_aux_routing() -> Result<String, String> {
-    apply_voicemeeter_routing(
-        build_voicemeeter_aux_routing_params,
-        "Bản Voicemeeter Standard không có kênh AUX/B2.",
-        "AUX -> B2",
-    )
-}
-
-/// Ensures the complete multi-profile routing matrix on the running Voicemeeter.
-/// Banana only has VAIO/AUX (B1/B2); Potato additionally routes VAIO3 -> B3.
-pub fn apply_profile_voicemeeter_routing() -> Result<String, String> {
-    apply_voicemeeter_routing(
-        build_voicemeeter_profile_routing_params,
-        "Bản Voicemeeter Standard không có kênh AUX/B2.",
-        "VAIO -> B1, AUX -> B2, VAIO3 -> B3",
-    )
-}
-
 unsafe fn mmdevice_get_id_string(dev: *mut c_void) -> Option<String> {
     let d_vt = *(dev as *const *const *const c_void);
     let get_id: extern "system" fn(*mut c_void, *mut *mut u16) -> i32 =
@@ -2885,24 +2756,8 @@ pub fn notify_explorer_dir_updated(dir: &Path) {
     }
 }
 
-/// Refreshes File Explorer views for the target recording directory and known mapped NAS paths.
-pub fn refresh_known_nas_explorer_dirs(extra_dir: Option<&Path>) {
-    let mut refreshed: Vec<PathBuf> = Vec::new();
-    let mut try_refresh = |p: &Path| {
-        if !p.exists() || refreshed.iter().any(|prev| prev.as_os_str().eq_ignore_ascii_case(p.as_os_str())) {
-            return;
-        }
-        notify_explorer_dir_updated(p);
-        refreshed.push(p.to_path_buf());
-    };
-    if let Some(extra) = extra_dir {
-        try_refresh(extra);
-    }
-    try_refresh(Path::new(r"Z:\LANStream"));
-    try_refresh(Path::new(r"Z:\Media\LANStream"));
-}
-
-/// Returns the newest non-empty `LANStream_*.mp4` recording inside `dir`.
+/// Returns the newest non-empty `LANSTREAM_*.mp4` (current scheme) or legacy `LANStream_*.mp4`
+/// recording inside `dir`.
 pub fn newest_lanstream_mp4_in_dir(dir: &Path) -> Option<PathBuf> {
     let rd = std::fs::read_dir(dir).ok()?;
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
@@ -2911,7 +2766,9 @@ pub fn newest_lanstream_mp4_in_dir(dir: &Path) -> Option<PathBuf> {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !name_str.starts_with("LANStream_") || !name_str.ends_with(".mp4") {
+        if !(name_str.starts_with("LANSTREAM_") || name_str.starts_with("LANStream_"))
+            || !name_str.ends_with(".mp4")
+        {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -3122,6 +2979,7 @@ mod tests {
         let empty_f = probe_dir.join("LANStream_empty.mp4");
         let older_f = probe_dir.join("LANStream_2026_older.mp4");
         let newer_f = probe_dir.join("LANStream_2026_newer.mp4");
+        let uppercase_f = probe_dir.join("LANSTREAM_27_12_2026_MAY1.mp4");
         let other_f = probe_dir.join("unrelated.mp4");
         std::fs::write(&empty_f, b"").unwrap();
         std::fs::write(&older_f, b"old").unwrap();
@@ -3129,6 +2987,9 @@ mod tests {
         std::fs::write(&newer_f, b"new").unwrap();
         std::fs::write(&other_f, b"other").unwrap();
         assert_eq!(newest_lanstream_mp4_in_dir(&probe_dir), Some(newer_f));
+        std::thread::sleep(Duration::from_millis(25));
+        std::fs::write(&uppercase_f, b"new-uppercase").unwrap();
+        assert_eq!(newest_lanstream_mp4_in_dir(&probe_dir), Some(uppercase_f));
         notify_explorer_dir_updated(&probe_dir);
         let _ = std::fs::remove_dir_all(&probe_dir);
 
@@ -3187,21 +3048,6 @@ mod tests {
             Some(aux.name)
         );
 
-        let p3 = build_voicemeeter_aux_routing_params(3).unwrap();
-        assert!(p3.contains("Strip[6].B2=1;") && p3.contains("Strip[6].B1=0;"));
-        let p2 = build_voicemeeter_aux_routing_params(2).unwrap();
-        assert!(p2.contains("Strip[4].B2=1;") && p2.contains("Strip[4].B1=0;"));
-        assert!(build_voicemeeter_aux_routing_params(1).is_none());
-
-        let potato = build_voicemeeter_profile_routing_params(3).unwrap();
-        assert!(potato.contains("Strip[5].B1=1;") && potato.contains("Strip[5].B2=0;"));
-        assert!(potato.contains("Strip[6].B2=1;") && potato.contains("Strip[6].B1=0;"));
-        assert!(potato.contains("Strip[7].B3=1;") && potato.contains("Strip[7].B2=0;"));
-        let banana = build_voicemeeter_profile_routing_params(2).unwrap();
-        assert!(banana.contains("Strip[3].B1=1;") && banana.contains("Strip[3].B2=0;"));
-        assert!(banana.contains("Strip[4].B2=1;") && banana.contains("Strip[4].B1=0;"));
-        assert!(!banana.contains("Strip[7]"));
-        assert!(build_voicemeeter_profile_routing_params(1).is_none());
 
         assert_eq!(
             extract_mmdevice_guid(r"SWD\MMDEVAPI\{0.0.1.00000000}.{BCAF92EB-7D48-4489-969B-5229D69B9777}"),
