@@ -5,8 +5,9 @@ use crate::convert::{
 };
 use crate::dshow::*;
 use lanstream_shm::{
-    append_diag_event, AudioSmoothState, FrameReadyEvent, ShmAudioReader, ShmVideoReader,
-    AUDIO_SAMPLE_RATE,
+    append_diag_event, append_diag_event_for_slot, profile_scoped_name, AudioSmoothState,
+    FrameReadyEvent, ShmAudioReader, ShmVideoReader, AUDIO_SAMPLE_RATE, AUDIO_SHM_NAME,
+    VIDEO_FRAME_EVENT_NAME, VIDEO_SHM_NAME,
 };
 use std::ffi::c_void;
 use std::mem::{offset_of, size_of, zeroed};
@@ -167,6 +168,22 @@ pub fn active_lock_count() -> u32 {
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Kernel object name of this profile slot's video ring. Slot 1 keeps the
+/// legacy unsuffixed name; slots 2/3 map to `_p2` / `_p3`.
+fn video_shm_name(slot: u8) -> String {
+    profile_scoped_name(VIDEO_SHM_NAME, slot)
+}
+
+/// Kernel event signalled by the video writer of this profile slot.
+fn video_frame_event_name(slot: u8) -> String {
+    profile_scoped_name(VIDEO_FRAME_EVENT_NAME, slot)
+}
+
+/// Kernel object name of this profile slot's audio ring.
+fn audio_shm_name(slot: u8) -> String {
+    profile_scoped_name(AUDIO_SHM_NAME, slot)
 }
 
 #[inline]
@@ -336,6 +353,8 @@ pub struct CapturePin {
     pub buf_neg_vtbl: *const IAMBufferNegotiationVtbl,
     pub filter: *mut CaptureFilter,
     is_audio: bool,
+    /// 1-based profile slot (P1 = 1); selects the SHM namespace in the worker.
+    slot: u8,
     current_video_fmt: Mutex<VideoOutFormat>,
     current_audio_fmt: Mutex<AudioOutFormat>,
     custom_video_fmt_set: AtomicBool,
@@ -358,6 +377,8 @@ pub struct CaptureFilter {
     pub vid_proc_vtbl: *const IAMVideoProcAmpVtbl,
     pub ref_count: AtomicU32,
     is_audio: bool,
+    /// 1-based profile slot (P1 = 1); copied to every pin/worker thread.
+    slot: u8,
     clsid: GUID,
     state: AtomicI32,
     t_start: AtomicI64,
@@ -375,7 +396,7 @@ unsafe impl Sync for CaptureFilter {}
 unsafe impl Send for CapturePin {}
 unsafe impl Sync for CapturePin {}
 
-fn make_pin(filter: *mut CaptureFilter, is_audio: bool) -> *mut CapturePin {
+fn make_pin(filter: *mut CaptureFilter, slot: u8, is_audio: bool) -> *mut CapturePin {
     Box::into_raw(Box::new(CapturePin {
         ipin_vtbl: &IPIN_VTBL,
         stream_cfg_vtbl: &IAM_STREAM_CONFIG_VTBL,
@@ -384,6 +405,7 @@ fn make_pin(filter: *mut CaptureFilter, is_audio: bool) -> *mut CapturePin {
         buf_neg_vtbl: &IAM_BUFFER_NEGOTIATION_VTBL,
         filter,
         is_audio,
+        slot,
         current_video_fmt: Mutex::new(VideoOutFormat::default_900p60()),
         current_audio_fmt: Mutex::new(AudioOutFormat::default_fmt()),
         custom_video_fmt_set: AtomicBool::new(false),
@@ -401,12 +423,19 @@ fn make_pin(filter: *mut CaptureFilter, is_audio: bool) -> *mut CapturePin {
 impl CaptureFilter {
     /// Creates a COM capture filter. `is_audio == false` builds the composite HDMI-style
     /// Capture Card filter exposing both Video (`Pin 0`) and Audio (`Pin 1`) capture pins.
-    pub fn new_boxed(is_audio: bool) -> *mut Self {
+    ///
+    /// `slot` is the 1-based LANStream profile slot (P1 = 1, P2 = 2, P3 = 3). It selects
+    /// the per-slot CLSID / friendly name and is carried down to the push threads, which
+    /// open the SHM objects for that slot explicitly by name.
+    pub fn new_boxed(slot: u8, is_audio: bool) -> *mut Self {
         lock_inc();
-        let clsid = if is_audio {
-            CLSID_LANSTREAM_AUDIO
+        let info = slot_info(slot);
+        let slot = info.slot;
+        let clsid = if is_audio { info.audio_clsid } else { info.video_clsid };
+        let filter_name = if is_audio {
+            info.audio_friendly_name
         } else {
-            CLSID_LANSTREAM_VIDEO
+            info.video_friendly_name
         };
         let pin_count = if is_audio { 1 } else { 2 };
         let filter = Box::into_raw(Box::new(Self {
@@ -415,17 +444,14 @@ impl CaptureFilter {
             vid_proc_vtbl: &IAM_VIDEO_PROC_AMP_VTBL,
             ref_count: AtomicU32::new(1),
             is_audio,
+            slot,
             clsid,
             state: AtomicI32::new(FILTER_STATE_STOPPED),
             t_start: AtomicI64::new(0),
             stream_start_qpc: AtomicI64::new(0),
             clock: Mutex::new(null_mut()),
             graph: Mutex::new(null_mut()),
-            filter_name: Mutex::new(if is_audio {
-                AUDIO_FRIENDLY_NAME.to_owned()
-            } else {
-                VIDEO_FRIENDLY_NAME.to_owned()
-            }),
+            filter_name: Mutex::new(filter_name.to_owned()),
             proc_amp_vals: Mutex::new(default_proc_amp_vals()),
             pin_count,
             pins: [null_mut(), null_mut()],
@@ -433,10 +459,10 @@ impl CaptureFilter {
 
         unsafe {
             if is_audio {
-                (*filter).pins[0] = make_pin(filter, true);
+                (*filter).pins[0] = make_pin(filter, slot, true);
             } else {
-                (*filter).pins[0] = make_pin(filter, false);
-                (*filter).pins[1] = make_pin(filter, true);
+                (*filter).pins[0] = make_pin(filter, slot, false);
+                (*filter).pins[1] = make_pin(filter, slot, true);
             }
         }
         filter
@@ -495,7 +521,11 @@ impl CaptureFilter {
 impl CapturePin {
     fn preferred_video_format(&self) -> VideoOutFormat {
         if !self.custom_video_fmt_set.load(Ordering::Acquire) {
-            let tel = lanstream_shm::peek_default_video_telemetry();
+            // Telemetry must come from THIS slot's ring, never the legacy default
+            // (the DLL can host P1/P2/P3 filters inside the same process).
+            let tel = ShmVideoReader::open_named(&video_shm_name(self.slot))
+                .map(|r| r.peek_telemetry())
+                .unwrap_or_default();
             if tel.active
                 && tel.width >= 16
                 && tel.width <= 3840
@@ -569,6 +599,7 @@ impl CapturePin {
         com_add_ref(mem_in);
 
         let is_audio = self.is_audio;
+        let slot = self.slot;
         let vfmt = conn.video_fmt;
         let afmt = conn.audio_fmt;
         let chunk_frames = conn.audio_chunk_frames;
@@ -581,9 +612,17 @@ impl CapturePin {
             let alloc_ptr = alloc_addr as *mut c_void;
             let mem_in_ptr = mem_in_addr as *mut c_void;
             if is_audio {
-                run_audio_push_loop(th_stop, alloc_ptr, mem_in_ptr, afmt, chunk_frames, start_qpc);
+                run_audio_push_loop(
+                    th_stop,
+                    alloc_ptr,
+                    mem_in_ptr,
+                    afmt,
+                    chunk_frames,
+                    start_qpc,
+                    slot,
+                );
             } else {
-                run_video_push_loop(th_stop, alloc_ptr, mem_in_ptr, vfmt, start_qpc);
+                run_video_push_loop(th_stop, alloc_ptr, mem_in_ptr, vfmt, start_qpc, slot);
             }
             com_release(mem_in_ptr);
             com_release(alloc_ptr);
@@ -837,11 +876,15 @@ unsafe fn run_video_push_loop(
     mem_in: *mut c_void,
     fmt: VideoOutFormat,
     start_qpc: i64,
+    slot: u8,
 ) {
     let _timer_guard = TimePeriodGuard::new(1);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    let shm = ShmVideoReader::open_default().ok();
-    let frame_ev = FrameReadyEvent::open_or_create_default().ok();
+    // Open this profile slot's objects explicitly by name. Do NOT use the
+    // process-global default (env / set_profile_slot): one host process can
+    // instantiate filters for several slots at once.
+    let shm = ShmVideoReader::open_named(&video_shm_name(slot)).ok();
+    let frame_ev = FrameReadyEvent::open_or_create_named(&video_frame_event_name(slot)).ok();
     let standby_nv12 = build_standby_nv12_640x360();
     let mut last_live_nv12 = Vec::new();
     let mut last_w: u32 = 0;
@@ -859,6 +902,7 @@ unsafe fn run_video_push_loop(
     let mut last_push_qpc: i64 = 0;
     let mut last_rt_start: i64 = -interval_100ns;
     let mut logged_first = false;
+    let mut logged_first_live = false;
     let mut logged_push_err = false;
 
     while !stop_flag.load(Ordering::Acquire) {
@@ -983,7 +1027,7 @@ unsafe fn run_video_push_loop(
                 if !logged_first {
                     logged_first = true;
                     let tag = pixel_format_tag(fmt.pix);
-                    append_diag_event(
+                    append_diag_event_for_slot(
                         "lanstream_vcam64",
                         "INFO",
                         "VCamFirstFrame",
@@ -995,16 +1039,35 @@ unsafe fn run_video_push_loop(
                             "{{\"audio\":false,\"width\":{},\"height\":{},\"fps\":{},\"pix\":\"{tag}\",\"live\":{is_live},\"bytes\":{actual_len}}}",
                             fmt.width, fmt.height, fmt.fps
                         ),
-                    );
-                }
-                if rx_hr < 0 && !logged_push_err {
+                        slot,
+                        );
+                    }
+                    if is_live && !logged_first_live {
+                        logged_first_live = true;
+                        append_diag_event_for_slot(
+                            "lanstream_vcam64",
+                            "INFO",
+                            "VCamFirstLiveFrame",
+                            &format!(
+                                "Slot {slot} live SHM frame delivered ({}x{} seq={} bytes={actual_len})",
+                                last_w, last_h, last_seq
+                            ),
+                            &format!(
+                                "{{\"audio\":false,\"slot\":{slot},\"width\":{},\"height\":{},\"seq\":{},\"bytes\":{actual_len}}}",
+                                last_w, last_h, last_seq
+                            ),
+                            slot,
+                        );
+                    }
+                    if rx_hr < 0 && !logged_push_err {
                     logged_push_err = true;
-                    append_diag_event(
+                    append_diag_event_for_slot(
                         "lanstream_vcam64",
                         "ERROR",
                         "VCamPushError",
                         &format!("Video Receive returned hr=0x{:08X}", rx_hr as u32),
                         &format!("{{\"audio\":false,\"hr\":\"0x{:08X}\"}}", rx_hr as u32),
+                        slot,
                     );
                 }
             }
@@ -1022,11 +1085,13 @@ unsafe fn run_audio_push_loop(
     afmt: AudioOutFormat,
     chunk_frames: usize,
     _start_qpc: i64,
+    slot: u8,
 ) {
     let _timer_guard = TimePeriodGuard::new(1);
     let hr_timer = HighResTimer::new();
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-    let shm = ShmAudioReader::open_default().ok();
+    // Same per-filter routing as the video loop: never the process-global default.
+    let shm = ShmAudioReader::open_named(&audio_shm_name(slot)).ok();
     let mut audio_st = AudioSmoothState::default();
     let mut effective_in_rate = AUDIO_SAMPLE_RATE as u64;
     let mut phase_num = 0u64;
@@ -1121,7 +1186,7 @@ unsafe fn run_audio_push_loop(
             let rx_hr = mem_input_receive(mem_in, sample);
             if !logged_first {
                 logged_first = true;
-                append_diag_event(
+                append_diag_event_for_slot(
                     "lanstream_vcam64",
                     "INFO",
                     "VCamFirstFrame",
@@ -1133,16 +1198,18 @@ unsafe fn run_audio_push_loop(
                         "{{\"audio\":true,\"sample_rate\":{},\"channels\":{},\"live\":{is_live},\"bytes\":{byte_len}}}",
                         afmt.sample_rate, afmt.channels
                     ),
+                    slot,
                 );
             }
             if rx_hr < 0 && !logged_push_err {
                 logged_push_err = true;
-                append_diag_event(
+                append_diag_event_for_slot(
                     "lanstream_vcam64",
                     "ERROR",
                     "VCamPushError",
                     &format!("Audio Receive returned hr=0x{:08X}", rx_hr as u32),
                     &format!("{{\"audio\":true,\"hr\":\"0x{:08X}\"}}", rx_hr as u32),
+                    slot,
                 );
             }
         }
@@ -2738,6 +2805,8 @@ struct ClassFactoryObj {
     vtbl: *const IClassFactoryVtbl,
     ref_count: AtomicU32,
     is_audio: bool,
+    /// 1-based profile slot selected by the CLSID passed to DllGetClassObject.
+    slot: u8,
 }
 
 unsafe extern "system" fn cf_qi(this: *mut c_void, riid: *const GUID, ppv: *mut *mut c_void) -> i32 {
@@ -2792,7 +2861,7 @@ unsafe extern "system" fn cf_create_instance(
         &format!("COM filter created (audio={})", cf.is_audio),
         &format!("{{\"audio\":{}}}", cf.is_audio),
     );
-    let filter = CaptureFilter::new_boxed(cf.is_audio);
+    let filter = CaptureFilter::new_boxed(cf.slot, cf.is_audio);
     let hr = filter_qi(filter as *mut c_void, riid, ppv);
     CaptureFilter::release_inner(filter);
     hr
@@ -2824,11 +2893,9 @@ pub unsafe fn com_get_class_object(
         return E_POINTER;
     }
     *ppv = null_mut();
-    let is_audio = if *rclsid == CLSID_LANSTREAM_VIDEO {
-        false
-    } else if *rclsid == CLSID_LANSTREAM_AUDIO {
-        true
-    } else {
+    // One DLL serves the video + audio CLSIDs of all three profile slots. The
+    // CLSID alone determines (slot, is_audio); nothing here is process-global.
+    let Some((slot, is_audio)) = slot_for_filter_clsid(&*rclsid) else {
         return CLASS_E_CLASSNOTAVAILABLE;
     };
 
@@ -2837,6 +2904,7 @@ pub unsafe fn com_get_class_object(
         vtbl: &CLASS_FACTORY_VTBL,
         ref_count: AtomicU32::new(1),
         is_audio,
+        slot,
     }));
     let hr = cf_qi(cf as *mut c_void, riid, ppv);
     cf_release(cf as *mut c_void);
@@ -2916,7 +2984,7 @@ unsafe fn write_hklm_clsid(clsid_str: &str, friendly: &str, dll_path: &str) -> R
     Ok(())
 }
 
-unsafe fn mapper_register_filter(mapper: *mut c_void, is_audio: bool) -> i32 {
+unsafe fn mapper_register_filter(mapper: *mut c_void, slot: u8, is_audio: bool) -> i32 {
     let vt = *(mapper as *const *const *const c_void);
     let reg_fn: extern "system" fn(
         *mut c_void,
@@ -2928,6 +2996,7 @@ unsafe fn mapper_register_filter(mapper: *mut c_void, is_audio: bool) -> i32 {
         *const REGFILTER2,
     ) -> i32 = std::mem::transmute(*vt.add(5));
 
+    let info = slot_info(slot);
     if is_audio {
         let pin_types = REGPINTYPES {
             clsMajorType: &MEDIATYPE_AUDIO,
@@ -2948,10 +3017,10 @@ unsafe fn mapper_register_filter(mapper: *mut c_void, is_audio: bool) -> i32 {
             cPins2: 1,
             rgPins2: &pin_reg,
         };
-        let name_w = to_wide(AUDIO_FRIENDLY_NAME);
+        let name_w = to_wide(info.audio_friendly_name);
         reg_fn(
             mapper,
-            &CLSID_LANSTREAM_AUDIO,
+            &info.audio_clsid,
             name_w.as_ptr(),
             null_mut(),
             &CLSID_AUDIO_INPUT_CATEGORY,
@@ -2995,10 +3064,10 @@ unsafe fn mapper_register_filter(mapper: *mut c_void, is_audio: bool) -> i32 {
             cPins2: pins_reg.len() as u32,
             rgPins2: pins_reg.as_ptr(),
         };
-        let name_w = to_wide(VIDEO_FRIENDLY_NAME);
+        let name_w = to_wide(info.video_friendly_name);
         reg_fn(
             mapper,
-            &CLSID_LANSTREAM_VIDEO,
+            &info.video_clsid,
             name_w.as_ptr(),
             null_mut(),
             &CLSID_VIDEO_INPUT_CATEGORY,
@@ -3024,11 +3093,19 @@ pub unsafe fn register_filters_in_registry() -> i32 {
     }
     let dll_path = String::from_utf16_lossy(&path_buf[..len as usize]);
 
-    if let Err(hr) = write_hklm_clsid(CLSID_LANSTREAM_VIDEO_STR, VIDEO_FRIENDLY_NAME, &dll_path) {
-        return hr;
-    }
-    if let Err(hr) = write_hklm_clsid(CLSID_LANSTREAM_AUDIO_STR, AUDIO_FRIENDLY_NAME, &dll_path) {
-        return hr;
+    // Register every profile slot (P1 legacy + P2/P3) for this DLL. P1 is
+    // written first so the legacy Capture Card is always available unchanged.
+    for info in LANSTREAM_SLOTS.iter() {
+        if let Err(hr) =
+            write_hklm_clsid(info.video_clsid_str, info.video_friendly_name, &dll_path)
+        {
+            return hr;
+        }
+        if let Err(hr) =
+            write_hklm_clsid(info.audio_clsid_str, info.audio_friendly_name, &dll_path)
+        {
+            return hr;
+        }
     }
 
     let co = CoInitializeEx(null(), COINIT_MULTITHREADED);
@@ -3046,18 +3123,21 @@ pub unsafe fn register_filters_in_registry() -> i32 {
         &mut mapper,
     );
     let final_hr = if hr >= 0 && !mapper.is_null() {
-        mapper_unregister_filter(mapper, &CLSID_VIDEO_INPUT_CATEGORY, &CLSID_LANSTREAM_VIDEO);
-        mapper_unregister_filter(mapper, &CLSID_AUDIO_INPUT_CATEGORY, &CLSID_LANSTREAM_AUDIO);
-        let h1 = mapper_register_filter(mapper, false);
-        let h2 = mapper_register_filter(mapper, true);
-        com_release(mapper);
-        if h1 < 0 {
-            h1
-        } else if h2 < 0 {
-            h2
-        } else {
-            S_OK
+        let mut first_err = S_OK;
+        for info in LANSTREAM_SLOTS.iter() {
+            mapper_unregister_filter(mapper, &CLSID_VIDEO_INPUT_CATEGORY, &info.video_clsid);
+            mapper_unregister_filter(mapper, &CLSID_AUDIO_INPUT_CATEGORY, &info.audio_clsid);
+            let h1 = mapper_register_filter(mapper, info.slot, false);
+            let h2 = mapper_register_filter(mapper, info.slot, true);
+            if first_err >= 0 && h1 < 0 {
+                first_err = h1;
+            }
+            if first_err >= 0 && h2 < 0 {
+                first_err = h2;
+            }
         }
+        com_release(mapper);
+        first_err
     } else {
         hr
     };
@@ -3082,15 +3162,20 @@ pub unsafe fn unregister_filters_in_registry() -> i32 {
     ) >= 0
         && !mapper.is_null()
     {
-        mapper_unregister_filter(mapper, &CLSID_VIDEO_INPUT_CATEGORY, &CLSID_LANSTREAM_VIDEO);
-        mapper_unregister_filter(mapper, &CLSID_AUDIO_INPUT_CATEGORY, &CLSID_LANSTREAM_AUDIO);
+        for info in LANSTREAM_SLOTS.iter() {
+            mapper_unregister_filter(mapper, &CLSID_VIDEO_INPUT_CATEGORY, &info.video_clsid);
+            mapper_unregister_filter(mapper, &CLSID_AUDIO_INPUT_CATEGORY, &info.audio_clsid);
+        }
         com_release(mapper);
     }
 
-    let vid_key = to_wide(&format!("SOFTWARE\\Classes\\CLSID\\{CLSID_LANSTREAM_VIDEO_STR}"));
-    let aud_key = to_wide(&format!("SOFTWARE\\Classes\\CLSID\\{CLSID_LANSTREAM_AUDIO_STR}"));
-    let _ = RegDeleteTreeW(HKEY_LOCAL_MACHINE, vid_key.as_ptr());
-    let _ = RegDeleteTreeW(HKEY_LOCAL_MACHINE, aud_key.as_ptr());
+    // Remove every profile slot's CLSID trees, not just the legacy P1 pair.
+    for info in LANSTREAM_SLOTS.iter() {
+        let vid_key = to_wide(&format!("SOFTWARE\\Classes\\CLSID\\{}", info.video_clsid_str));
+        let aud_key = to_wide(&format!("SOFTWARE\\Classes\\CLSID\\{}", info.audio_clsid_str));
+        let _ = RegDeleteTreeW(HKEY_LOCAL_MACHINE, vid_key.as_ptr());
+        let _ = RegDeleteTreeW(HKEY_LOCAL_MACHINE, aud_key.as_ptr());
+    }
 
     if need_uninit {
         CoUninitialize();
@@ -3322,7 +3407,7 @@ mod tests {
         let _guard = COM_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let locks_before = active_lock_count();
 
-        let filter = CaptureFilter::new_boxed(false);
+        let filter = CaptureFilter::new_boxed(1, false);
         let pin0 = unsafe { (*filter).pins[0] };
         let p0_vt = unsafe { &**(&(*pin0).ipin_vtbl as *const *const IPinVtbl) };
         let mut sc_ptr: *mut c_void = null_mut();
@@ -3405,5 +3490,132 @@ mod tests {
             audio_chunk_due_qpc(&mut anchor, stalled_now + 1000, 4, chunk, freq, sr, 1),
             stalled_now + rel_delta
         );
+    }
+
+    #[test]
+    fn profile_slot_mapping_and_friendly_names_cover_three_profiles() {
+        let _guard = COM_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+
+        // P1 keeps the exact legacy CLSIDs and friendly names.
+        assert_eq!(slot_for_filter_clsid(&CLSID_LANSTREAM_VIDEO), Some((1, false)));
+        assert_eq!(slot_for_filter_clsid(&CLSID_LANSTREAM_AUDIO), Some((1, true)));
+        assert_eq!(slot_info(1).video_friendly_name, "LANStream Capture Card");
+        assert_eq!(slot_info(1).audio_friendly_name, "LANStream Capture Card");
+        assert_eq!(slot_info(1).video_clsid_str, "{B842F6E1-9D31-4E5C-A7F0-19C8E3405001}");
+        assert_eq!(slot_info(1).audio_clsid_str, "{B842F6E1-9D31-4E5C-A7F0-19C8E3405002}");
+
+        // P2/P3 CLSIDs map to slots 2/3 with the approved friendly names.
+        assert_eq!(slot_for_filter_clsid(&CLSID_LANSTREAM_VIDEO_P2), Some((2, false)));
+        assert_eq!(slot_for_filter_clsid(&CLSID_LANSTREAM_AUDIO_P2), Some((2, true)));
+        assert_eq!(slot_for_filter_clsid(&CLSID_LANSTREAM_VIDEO_P3), Some((3, false)));
+        assert_eq!(slot_for_filter_clsid(&CLSID_LANSTREAM_AUDIO_P3), Some((3, true)));
+        assert_eq!(slot_info(2).video_friendly_name, "LANStream Capture P2");
+        assert_eq!(slot_info(2).audio_friendly_name, "LANStream Capture P2");
+        assert_eq!(slot_info(3).video_friendly_name, "LANStream Capture P3");
+        assert_eq!(slot_info(3).audio_friendly_name, "LANStream Capture P3");
+
+        // P2/P3 names deliberately do not contain the legacy P1 name, so
+        // tiktokTP's substring fallback can never resolve them to P1.
+        for info in [slot_info(2), slot_info(3)] {
+            assert!(!info.video_friendly_name.contains("LANStream Capture Card"));
+            assert!(!info.audio_friendly_name.contains("LANStream Capture Card"));
+        }
+
+        // Unknown CLSIDs are not mapped; an unknown slot falls back to P1.
+        assert_eq!(slot_for_filter_clsid(&GUID_NULL), None);
+        assert_eq!(slot_info(0).slot, 1);
+        assert_eq!(slot_info(4).slot, 1);
+    }
+
+    #[test]
+    fn worker_shm_and_frame_event_names_are_slot_scoped() {
+        let _guard = COM_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Slot 1 must keep the legacy unsuffixed kernel object names so P1 stays
+        // compatible with the existing writer/readers and an older running profile.
+        assert_eq!(video_shm_name(1), "Local\\LANStream_VCam_Video_v2");
+        assert_eq!(video_frame_event_name(1), "Local\\LANStream_VCam_FrameReady_v1");
+        assert_eq!(audio_shm_name(1), "Local\\LANStream_VCam_Audio_v1");
+
+        // Slots 2/3 use the shm `_p2` / `_p3` suffix.
+        assert_eq!(video_shm_name(2), "Local\\LANStream_VCam_Video_v2_p2");
+        assert_eq!(video_shm_name(3), "Local\\LANStream_VCam_Video_v2_p3");
+        assert_eq!(video_frame_event_name(2), "Local\\LANStream_VCam_FrameReady_v1_p2");
+        assert_eq!(video_frame_event_name(3), "Local\\LANStream_VCam_FrameReady_v1_p3");
+        assert_eq!(audio_shm_name(2), "Local\\LANStream_VCam_Audio_v1_p2");
+        assert_eq!(audio_shm_name(3), "Local\\LANStream_VCam_Audio_v1_p3");
+
+        // No two slot/kind objects may collide.
+        let names = [
+            video_shm_name(1),
+            video_shm_name(2),
+            video_shm_name(3),
+            audio_shm_name(1),
+            audio_shm_name(2),
+            audio_shm_name(3),
+            video_frame_event_name(1),
+            video_frame_event_name(2),
+            video_frame_event_name(3),
+        ];
+        for i in 0..names.len() {
+            for j in (i + 1)..names.len() {
+                assert_ne!(names[i], names[j], "kernel name {i} and {j} collide");
+            }
+        }
+    }
+
+    #[test]
+    fn capture_filters_carry_slot_clsid_name_and_pin_slot() {
+        let _guard = COM_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let locks_before = active_lock_count();
+
+        for info in LANSTREAM_SLOTS.iter().copied() {
+            for is_audio in [false, true] {
+                let filter = CaptureFilter::new_boxed(info.slot, is_audio);
+                unsafe {
+                    let f = &*filter;
+                    assert_eq!(f.slot, info.slot);
+                    assert_eq!(f.is_audio, is_audio);
+                    assert_eq!(
+                        f.clsid,
+                        if is_audio { info.audio_clsid } else { info.video_clsid }
+                    );
+                    let expected_name = if is_audio {
+                        info.audio_friendly_name
+                    } else {
+                        info.video_friendly_name
+                    };
+                    assert_eq!(
+                        f.filter_name.lock().unwrap().as_str(),
+                        expected_name,
+                        "slot {} is_audio={is_audio}",
+                        info.slot
+                    );
+                    // Legacy pin layout: composite video filter = [Video, Audio],
+                    // audio-only filter = [Audio]. Every pin inherits the slot.
+                    assert_eq!(f.pin_count, if is_audio { 1 } else { 2 });
+                    for i in 0..f.pin_count {
+                        let pin = f.pins[i];
+                        assert!(!pin.is_null());
+                        assert_eq!((*pin).slot, info.slot);
+                        assert_eq!((*pin).is_audio, is_audio || i == 1);
+                        assert_eq!((*pin).filter, filter);
+                    }
+                    // Pin 0 of a composite filter is the video worker and Pin 1 the
+                    // audio worker; both must carry the same slot so they read that
+                    // slot's video and audio rings.
+                    if !is_audio {
+                        let video_pin = &*f.pins[0];
+                        let audio_pin = &*f.pins[1];
+                        assert!(!video_pin.is_audio);
+                        assert!(audio_pin.is_audio);
+                        assert_eq!(video_pin.slot, audio_pin.slot);
+                    }
+                    // Freeing the filter must release the module lock and all pins.
+                    assert_eq!(com_release(filter as *mut c_void), 0);
+                }
+            }
+        }
+        assert_eq!(active_lock_count(), locks_before);
     }
 }

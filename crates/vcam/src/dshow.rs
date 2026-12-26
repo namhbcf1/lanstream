@@ -49,6 +49,117 @@ pub const VIDEO_FRIENDLY_NAME: &str = "LANStream Capture Card";
 pub const AUDIO_FRIENDLY_NAME: &str = "LANStream Capture Card";
 pub const LEGACY_AUDIO_FRIENDLY_NAME: &str = "LANStream Audio (Capture Card)";
 
+// -------------------------------------------------------------------------
+// Multi-profile slots (P1/P2/P3): one DLL serves three video + audio CLSID pairs.
+//
+// Slot 1 is the legacy Capture Card and MUST keep the original CLSIDs and
+// names, because `check_vcam_registered` / the installer / existing OBS and
+// TikTok configs depend on them. Slots 2 and 3 use distinct CLSIDs and names
+// that intentionally do NOT contain the legacy "LANStream Capture Card" as a
+// substring: tiktokTP resolves a saved camera by exact id/name and then falls
+// back to substring matching, so a name like "LANStream Capture Card P2" could
+// silently resolve to the P1 camera when P2 is unavailable.
+// -------------------------------------------------------------------------
+pub const CLSID_LANSTREAM_VIDEO_P2: GUID = GUID {
+    data1: 0xB842_F6E1,
+    data2: 0x9D31,
+    data3: 0x4E5C,
+    data4: [0xA7, 0xF0, 0x19, 0xC8, 0xE3, 0x40, 0x50, 0x03],
+};
+pub const CLSID_LANSTREAM_AUDIO_P2: GUID = GUID {
+    data1: 0xB842_F6E1,
+    data2: 0x9D31,
+    data3: 0x4E5C,
+    data4: [0xA7, 0xF0, 0x19, 0xC8, 0xE3, 0x40, 0x50, 0x04],
+};
+pub const CLSID_LANSTREAM_VIDEO_P3: GUID = GUID {
+    data1: 0xB842_F6E1,
+    data2: 0x9D31,
+    data3: 0x4E5C,
+    data4: [0xA7, 0xF0, 0x19, 0xC8, 0xE3, 0x40, 0x50, 0x05],
+};
+pub const CLSID_LANSTREAM_AUDIO_P3: GUID = GUID {
+    data1: 0xB842_F6E1,
+    data2: 0x9D31,
+    data3: 0x4E5C,
+    data4: [0xA7, 0xF0, 0x19, 0xC8, 0xE3, 0x40, 0x50, 0x06],
+};
+pub const CLSID_LANSTREAM_VIDEO_STR_P2: &str = "{B842F6E1-9D31-4E5C-A7F0-19C8E3405003}";
+pub const CLSID_LANSTREAM_AUDIO_STR_P2: &str = "{B842F6E1-9D31-4E5C-A7F0-19C8E3405004}";
+pub const CLSID_LANSTREAM_VIDEO_STR_P3: &str = "{B842F6E1-9D31-4E5C-A7F0-19C8E3405005}";
+pub const CLSID_LANSTREAM_AUDIO_STR_P3: &str = "{B842F6E1-9D31-4E5C-A7F0-19C8E3405006}";
+pub const VIDEO_FRIENDLY_NAME_P2: &str = "LANStream Capture P2";
+pub const VIDEO_FRIENDLY_NAME_P3: &str = "LANStream Capture P3";
+pub const AUDIO_FRIENDLY_NAME_P2: &str = "LANStream Capture P2";
+pub const AUDIO_FRIENDLY_NAME_P3: &str = "LANStream Capture P3";
+
+#[derive(Clone, Copy)]
+pub struct LANStreamSlotInfo {
+    /// 1-based profile slot: P1 = 1 (legacy names), P2 = 2, P3 = 3.
+    pub slot: u8,
+    pub video_clsid: GUID,
+    pub audio_clsid: GUID,
+    pub video_clsid_str: &'static str,
+    pub audio_clsid_str: &'static str,
+    pub video_friendly_name: &'static str,
+    pub audio_friendly_name: &'static str,
+}
+
+/// Complete registry / class-factory table for the three LANStream profiles.
+/// Index 0 is the legacy Capture Card and must never be reordered or renamed.
+pub const LANSTREAM_SLOTS: [LANStreamSlotInfo; 3] = [
+    LANStreamSlotInfo {
+        slot: 1,
+        video_clsid: CLSID_LANSTREAM_VIDEO,
+        audio_clsid: CLSID_LANSTREAM_AUDIO,
+        video_clsid_str: CLSID_LANSTREAM_VIDEO_STR,
+        audio_clsid_str: CLSID_LANSTREAM_AUDIO_STR,
+        video_friendly_name: VIDEO_FRIENDLY_NAME,
+        audio_friendly_name: AUDIO_FRIENDLY_NAME,
+    },
+    LANStreamSlotInfo {
+        slot: 2,
+        video_clsid: CLSID_LANSTREAM_VIDEO_P2,
+        audio_clsid: CLSID_LANSTREAM_AUDIO_P2,
+        video_clsid_str: CLSID_LANSTREAM_VIDEO_STR_P2,
+        audio_clsid_str: CLSID_LANSTREAM_AUDIO_STR_P2,
+        video_friendly_name: VIDEO_FRIENDLY_NAME_P2,
+        audio_friendly_name: AUDIO_FRIENDLY_NAME_P2,
+    },
+    LANStreamSlotInfo {
+        slot: 3,
+        video_clsid: CLSID_LANSTREAM_VIDEO_P3,
+        audio_clsid: CLSID_LANSTREAM_AUDIO_P3,
+        video_clsid_str: CLSID_LANSTREAM_VIDEO_STR_P3,
+        audio_clsid_str: CLSID_LANSTREAM_AUDIO_STR_P3,
+        video_friendly_name: VIDEO_FRIENDLY_NAME_P3,
+        audio_friendly_name: AUDIO_FRIENDLY_NAME_P3,
+    },
+];
+
+/// Maps a filter CLSID to `(slot, is_audio)`. Slots are 1-based (P1=1, P2=2, P3=3).
+pub fn slot_for_filter_clsid(clsid: &GUID) -> Option<(u8, bool)> {
+    for info in LANSTREAM_SLOTS.iter() {
+        if *clsid == info.video_clsid {
+            return Some((info.slot, false));
+        }
+        if *clsid == info.audio_clsid {
+            return Some((info.slot, true));
+        }
+    }
+    None
+}
+
+/// Registration info for a slot; unknown values fall back to the legacy P1 slot
+/// so a bad internal value can never break the existing Capture Card.
+pub fn slot_info(slot: u8) -> LANStreamSlotInfo {
+    LANSTREAM_SLOTS
+        .iter()
+        .find(|info| info.slot == slot)
+        .copied()
+        .unwrap_or(LANSTREAM_SLOTS[0])
+}
+
 pub const CLSID_VIDEO_INPUT_CATEGORY: GUID = GUID {
     data1: 0x860B_B310,
     data2: 0x5D01,

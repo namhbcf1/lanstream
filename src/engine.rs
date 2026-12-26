@@ -104,10 +104,7 @@ pub fn ensure_moonlight_tap_installed(moonlight_exe: &Path, tap_dll: &Path) -> R
 }
 
 pub fn get_app_data_dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("LANStream")
+    crate::profile::app_data_dir(crate::profile::active_slot())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1415,6 +1412,13 @@ impl ReceiverSession {
                 let bin_dir = moonlight_exe.parent().unwrap_or_else(|| Path::new("."));
                 let mut cmd = Command::new(&moonlight_exe);
                 cmd.args(&args).current_dir(bin_dir);
+                let profile_slot = crate::profile::active_slot();
+                if profile_slot > 0 {
+                    // The injected tap DLL inherits this and selects the matching
+                    // per-profile shared-memory/event/diagnostic namespace.
+                    cmd.env(crate::profile::PROFILE_ENV, profile_slot.to_string());
+                    cmd.env(crate::profile::MULTI_PROFILE_ENV, "1");
+                }
                 cmd.env("LANSTREAM_VCAM_MODE", "1");
                 cmd.env(
                     "LANSTREAM_CLOAK_WINDOW",

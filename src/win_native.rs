@@ -524,8 +524,9 @@ pub struct SingleInstanceGuard {
 }
 
 impl SingleInstanceGuard {
-    pub fn try_acquire() -> Option<Self> {
-        let mutex_name = to_wide("Local\\LANStream_SingleInstance_v1");
+    pub fn try_acquire(slot: u8, window_title: &str) -> Option<Self> {
+        let scoped_mutex = crate::profile::instance_mutex_name(slot);
+        let mutex_name = to_wide(&scoped_mutex);
         unsafe {
             let handle = CreateMutexW(null(), 0, mutex_name.as_ptr());
             if handle.is_null() {
@@ -533,7 +534,7 @@ impl SingleInstanceGuard {
             }
             if GetLastError() == 183 {
                 CloseHandle(handle);
-                let title = to_wide("LANStream");
+                let title = to_wide(window_title);
                 let hwnd = FindWindowW(null(), title.as_ptr());
                 if !hwnd.is_null() {
                     ShowWindow(hwnd, 9); // SW_RESTORE
@@ -975,22 +976,51 @@ pub fn build_voicemeeter_aux_routing_params(edition: u32) -> Option<String> {
     }
 }
 
-/// Loads `VoicemeeterRemote64.dll` dynamically and ensures AUX routes ONLY to bus B2.
-pub fn apply_voicemeeter_aux_routing() -> Result<String, String> {
+/// Full virtual-strip routing for the three-profile layout:
+/// VAIO (shared ME6S mic) -> B1 only, AUX (LANStream P1 audio) -> B2 only,
+/// VAIO3 (LANStream P3 audio, Potato only) -> B3 only.
+pub fn build_voicemeeter_profile_routing_params(edition: u32) -> Option<String> {
+    match edition {
+        3 => Some(
+            "Strip[5].A1=0;Strip[5].A2=0;Strip[5].A3=0;Strip[5].A4=0;Strip[5].A5=0;\
+             Strip[5].B1=1;Strip[5].B2=0;Strip[5].B3=0;\
+             Strip[6].A1=0;Strip[6].A2=0;Strip[6].A3=0;Strip[6].A4=0;Strip[6].A5=0;\
+             Strip[6].B1=0;Strip[6].B2=1;Strip[6].B3=0;\
+             Strip[7].A1=0;Strip[7].A2=0;Strip[7].A3=0;Strip[7].A4=0;Strip[7].A5=0;\
+             Strip[7].B1=0;Strip[7].B2=0;Strip[7].B3=1;"
+                .to_owned(),
+        ),
+        2 => Some(
+            "Strip[3].A1=0;Strip[3].A2=0;Strip[3].A3=0;Strip[3].B1=1;Strip[3].B2=0;\
+             Strip[4].A1=0;Strip[4].A2=0;Strip[4].A3=0;Strip[4].B1=0;Strip[4].B2=1;"
+                .to_owned(),
+        ),
+        _ => None,
+    }
+}
+
+fn detect_voicemeeter_edition(base: &Path) -> u32 {
+    if base.join("voicemeeter8x64.exe").is_file() || base.join("voicemeeter8.exe").is_file() {
+        3
+    } else if base.join("voicemeeterpro.exe").is_file() {
+        2
+    } else {
+        1
+    }
+}
+
+fn apply_voicemeeter_routing(
+    builder: fn(u32) -> Option<String>,
+    missing_msg: &str,
+    label: &str,
+) -> Result<String, String> {
     let base = Path::new(r"C:\Program Files (x86)\VB\Voicemeeter");
     let dll = base.join("VoicemeeterRemote64.dll");
     if !dll.is_file() {
         return Err("Chưa tìm thấy VoicemeeterRemote64.dll.".to_owned());
     }
-    let edition = if base.join("voicemeeter8x64.exe").is_file() || base.join("voicemeeter8.exe").is_file() {
-        3u32
-    } else if base.join("voicemeeterpro.exe").is_file() {
-        2u32
-    } else {
-        1u32
-    };
-    let params = build_voicemeeter_aux_routing_params(edition)
-        .ok_or_else(|| "Bản Voicemeeter Standard không có kênh AUX/B2.".to_owned())?;
+    let edition = detect_voicemeeter_edition(base);
+    let params = builder(edition).ok_or_else(|| missing_msg.to_owned())?;
 
     extern "system" {
         fn LoadLibraryW(lpLibFileName: *const u16) -> *mut c_void;
@@ -1032,11 +1062,30 @@ pub fn apply_voicemeeter_aux_routing() -> Result<String, String> {
         let _ = logout();
         FreeLibrary(h);
         if rc >= 0 {
-            Ok(format!("Đã định tuyến Voicemeeter AUX -> B2 (edition={edition})."))
+            Ok(format!("Đã định tuyến Voicemeeter {label} (edition={edition})."))
         } else {
             Err(format!("VBVMR_SetParameters thất bại ({rc})."))
         }
     }
+}
+
+/// Loads `VoicemeeterRemote64.dll` dynamically and ensures AUX routes ONLY to bus B2.
+pub fn apply_voicemeeter_aux_routing() -> Result<String, String> {
+    apply_voicemeeter_routing(
+        build_voicemeeter_aux_routing_params,
+        "Bản Voicemeeter Standard không có kênh AUX/B2.",
+        "AUX -> B2",
+    )
+}
+
+/// Ensures the complete multi-profile routing matrix on the running Voicemeeter.
+/// Banana only has VAIO/AUX (B1/B2); Potato additionally routes VAIO3 -> B3.
+pub fn apply_profile_voicemeeter_routing() -> Result<String, String> {
+    apply_voicemeeter_routing(
+        build_voicemeeter_profile_routing_params,
+        "Bản Voicemeeter Standard không có kênh AUX/B2.",
+        "VAIO -> B1, AUX -> B2, VAIO3 -> B3",
+    )
 }
 
 unsafe fn mmdevice_get_id_string(dev: *mut c_void) -> Option<String> {
@@ -2435,13 +2484,16 @@ pub fn inspect_process_windows_cloaked(pid: u32) -> bool {
     ctx.all_cloaked
 }
 
-unsafe fn read_hklm_reg_sz(subkey: &str, value_name: Option<&str>) -> Option<String> {
-    const HKEY_LOCAL_MACHINE: isize = -2147483646;
+unsafe fn read_hive_reg_sz(
+    hive_root: isize,
+    subkey: &str,
+    value_name: Option<&str>,
+) -> Option<String> {
     const KEY_READ: u32 = 0x20019;
 
     let subkey_w = to_wide(subkey);
     let mut h_key = 0isize;
-    if RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey_w.as_ptr(), 0, KEY_READ, &mut h_key) != 0 {
+    if RegOpenKeyExW(hive_root, subkey_w.as_ptr(), 0, KEY_READ, &mut h_key) != 0 {
         return None;
     }
     let val_w = value_name.map(to_wide);
@@ -2468,54 +2520,81 @@ unsafe fn read_hklm_reg_sz(subkey: &str, value_name: Option<&str>) -> Option<Str
     }
 }
 
-pub fn check_vcam_registered() -> bool {
-    const HKEY_LOCAL_MACHINE: isize = -2147483646;
+unsafe fn read_hklm_reg_sz(subkey: &str, value_name: Option<&str>) -> Option<String> {
+    read_hive_reg_sz(-2147483646, subkey, value_name)
+}
+
+unsafe fn read_hkcu_reg_sz(subkey: &str, value_name: Option<&str>) -> Option<String> {
+    read_hive_reg_sz(-2147483647, subkey, value_name)
+}
+
+/// Reads a `REG_SZ` from HKLM first, then from the per-user HKCU class store.
+/// The production installer registers under HKLM; the per-user fallback lets a
+/// non-elevated multi-profile run verify/register P2/P3 without an admin prompt.
+unsafe fn read_reg_sz_either(subkey: &str, value_name: Option<&str>) -> Option<String> {
+    read_hklm_reg_sz(subkey, value_name).or_else(|| read_hkcu_reg_sz(subkey, value_name))
+}
+
+unsafe fn reg_key_exists_either(subkey: &str) -> bool {
     const KEY_READ: u32 = 0x20019;
+    let subkey_w = to_wide(subkey);
+    for hive in [-2147483646isize, -2147483647isize] {
+        let mut h_key = 0isize;
+        if RegOpenKeyExW(hive, subkey_w.as_ptr(), 0, KEY_READ, &mut h_key) == 0 {
+            RegCloseKey(h_key);
+            return true;
+        }
+    }
+    false
+}
 
+pub fn check_vcam_registered() -> bool {
     unsafe {
-        let Some(vid_dll) = read_hklm_reg_sz(
-            r"SOFTWARE\Classes\CLSID\{B842F6E1-9D31-4E5C-A7F0-19C8E3405001}\InprocServer32",
-            None,
-        ) else {
-            return false;
-        };
-        if !Path::new(&vid_dll).exists() {
-            return false;
+        let slots = [
+            (
+                "{B842F6E1-9D31-4E5C-A7F0-19C8E3405001}",
+                "{B842F6E1-9D31-4E5C-A7F0-19C8E3405002}",
+                "LANStream Capture Card",
+            ),
+            (
+                "{B842F6E1-9D31-4E5C-A7F0-19C8E3405003}",
+                "{B842F6E1-9D31-4E5C-A7F0-19C8E3405004}",
+                "LANStream Capture P2",
+            ),
+            (
+                "{B842F6E1-9D31-4E5C-A7F0-19C8E3405005}",
+                "{B842F6E1-9D31-4E5C-A7F0-19C8E3405006}",
+                "LANStream Capture P3",
+            ),
+        ];
+        for (vid, aud, expected_name) in slots {
+            let vid_proc = format!(r"SOFTWARE\Classes\CLSID\{vid}\InprocServer32");
+            let Some(vid_dll) = read_reg_sz_either(&vid_proc, None) else {
+                return false;
+            };
+            if !Path::new(&vid_dll).exists() {
+                return false;
+            }
+            let aud_proc = format!(r"SOFTWARE\Classes\CLSID\{aud}\InprocServer32");
+            let Some(aud_dll) = read_reg_sz_either(&aud_proc, None) else {
+                return false;
+            };
+            if !Path::new(&aud_dll).exists() {
+                return false;
+            }
+            let vid_cat =
+                format!(r"SOFTWARE\Classes\CLSID\{{860BB310-5D01-11d0-BD3B-00A0C911CE86}}\Instance\{vid}");
+            if !reg_key_exists_either(&vid_cat) {
+                return false;
+            }
+            let aud_cat =
+                format!(r"SOFTWARE\Classes\CLSID\{{33D9A762-90C8-11d0-BD43-00A0C911CE86}}\Instance\{aud}");
+            match read_reg_sz_either(&aud_cat, Some("FriendlyName")) {
+                Some(name) if name == expected_name => {}
+                _ => return false,
+            }
         }
-
-        let Some(aud_dll) = read_hklm_reg_sz(
-            r"SOFTWARE\Classes\CLSID\{B842F6E1-9D31-4E5C-A7F0-19C8E3405002}\InprocServer32",
-            None,
-        ) else {
-            return false;
-        };
-        if !Path::new(&aud_dll).exists() {
-            return false;
-        }
-
-        let vid_cat_subkey = to_wide(
-            r"SOFTWARE\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\{B842F6E1-9D31-4E5C-A7F0-19C8E3405001}",
-        );
-        let mut h_cat = 0isize;
-        if RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            vid_cat_subkey.as_ptr(),
-            0,
-            KEY_READ,
-            &mut h_cat,
-        ) != 0
-        {
-            return false;
-        }
-        RegCloseKey(h_cat);
-
-        match read_hklm_reg_sz(
-            r"SOFTWARE\Classes\CLSID\{33D9A762-90C8-11d0-BD43-00A0C911CE86}\Instance\{B842F6E1-9D31-4E5C-A7F0-19C8E3405002}",
-            Some("FriendlyName"),
-        ) {
-            Some(name) if name == "LANStream Capture Card" => true,
-            _ => false,
-        }
+        true
     }
 }
 
@@ -3113,6 +3192,16 @@ mod tests {
         let p2 = build_voicemeeter_aux_routing_params(2).unwrap();
         assert!(p2.contains("Strip[4].B2=1;") && p2.contains("Strip[4].B1=0;"));
         assert!(build_voicemeeter_aux_routing_params(1).is_none());
+
+        let potato = build_voicemeeter_profile_routing_params(3).unwrap();
+        assert!(potato.contains("Strip[5].B1=1;") && potato.contains("Strip[5].B2=0;"));
+        assert!(potato.contains("Strip[6].B2=1;") && potato.contains("Strip[6].B1=0;"));
+        assert!(potato.contains("Strip[7].B3=1;") && potato.contains("Strip[7].B2=0;"));
+        let banana = build_voicemeeter_profile_routing_params(2).unwrap();
+        assert!(banana.contains("Strip[3].B1=1;") && banana.contains("Strip[3].B2=0;"));
+        assert!(banana.contains("Strip[4].B2=1;") && banana.contains("Strip[4].B1=0;"));
+        assert!(!banana.contains("Strip[7]"));
+        assert!(build_voicemeeter_profile_routing_params(1).is_none());
 
         assert_eq!(
             extract_mmdevice_guid(r"SWD\MMDEVAPI\{0.0.1.00000000}.{BCAF92EB-7D48-4489-969B-5229D69B9777}"),

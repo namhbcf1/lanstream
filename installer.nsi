@@ -1,10 +1,10 @@
-Unicode true
+﻿Unicode true
 SetCompressor /SOLID lzma
 
 !include "MUI2.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "1.7.2"
+  !define APP_VERSION "1.9.0"
 !endif
 
 Name "LANStream v${APP_VERSION}"

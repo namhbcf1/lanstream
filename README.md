@@ -37,6 +37,26 @@ Cầu nối truyền hình ảnh & âm thanh Dual-PC qua mạng LAN biến toàn
   - Bộ cài `LANStream-Setup-<version>.exe`
   - Tệp manifest `latest.json` chứa `version`, `tag`, `url`, `sha256` và `size` để kiểm tra và cập nhật trực tuyến.
 
+## Multi-profile: 3 phiên thu độc lập trên một PC (v1.9.0)
+
+LANStream hỗ trợ chạy **tối đa 3 profile thu (P1/P2/P3) cùng lúc**, mỗi profile là một tiến trình/cửa sổ riêng với dữ liệu, shared memory, virtual camera, âm thanh, thư mục ghi và Moonlight riêng:
+
+| Hạng mục | P1 (legacy) | P2 | P3 |
+|---|---|---|---|
+| Cửa sổ | `LANStream` / `LANStream [P1]` | `LANStream [P2]` | `LANStream [P3]` |
+| Dữ liệu/cấu hình | `%APPDATA%\LANStream` | `%APPDATA%\LANStream\profiles\p2` | `%APPDATA%\LANStream\profiles\p3` |
+| Virtual camera | `LANStream Capture Card` | `LANStream Capture P2` | `LANStream Capture P3` |
+| Video/audio shared memory | tên gốc `..._Video_v2`, `..._Audio_v1`, `..._Packet_v2` | hậu tố `_p2` | hậu tố `_p3` |
+| Thư mục ghi | `Videos\LANStream` | `Videos\LANStream\P2` | `Videos\LANStream\P3` |
+| Moonlight | dùng chung `vendor\moonlight` | bản portable riêng ~103 MB trong hồ sơ P2 | bản portable riêng trong hồ sơ P3 |
+
+- Mở nhanh: `LANStream-Multi.bat` (menu chọn 1/2/3/cả 3) hoặc `Mo-LANStream-P1.bat` … `Mo-LANStream-P3.bat`. Cờ CLI: `LANStream.exe --profile=1|2|3 --mode=receiver`.
+- Không mở trùng một slot: bản thứ hai tự thoát và đưa cửa sổ đang chạy lên trước.
+- P1 giữ nguyên CLSID/tên camera cũ để tương thích cấu hình đã có; P2/P3 dùng CLSID riêng `{B842F6E1-9D31-4E5C-A7F0-19C8E3405003/5004}` và `...5005/5006`. Chạy `regsvr32 /s lanstream_vcam64.dll` (quyền Admin) hoặc script `Cai-dat-LANStream-3Profile.bat` để đăng ký đủ 3 camera dưới HKLM.
+- P2/P3 chỉ dùng để thu hình: không chạy updater, vault, NAS server, đổi tên micro hệ thống hay Tailscale; nút gửi chỉ hoạt động ở P1.
+- Có thể chạy cùng `tp-audio-router` (repo tiktokrust) để đọc trực tiếp PCM ring shared memory của LANStream và phát PCM cho 3 phiên tiktokTP mà không cần Voicemeeter/VB-Cable; khi đó đặt đầu ra âm thanh LANStream là **Capture Card Ảo (Tắt loa Máy 2)**.
+- Chi tiết triển khai/kiểm chứng: xem `CHANGELOG.md` mục v1.9.0.
+
 ## Build & kiểm thử cục bộ
 
 Yêu cầu: Windows, Rust toolchain (`cargo`), PowerShell và NSIS (`makensis.exe`, tùy chọn khi đóng gói bộ cài).

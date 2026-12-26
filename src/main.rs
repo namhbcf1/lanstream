@@ -5,6 +5,7 @@ mod discovery;
 mod engine;
 mod fmp4;
 mod mic_bridge;
+mod profile;
 mod recorder;
 mod telemetry;
 mod theme;
@@ -77,7 +78,7 @@ fn default_mic_display_name() -> String {
 }
 
 fn default_audio_device() -> String {
-    "mic_auto".to_owned()
+    profile::default_audio_device(profile::active_slot()).to_owned()
 }
 
 fn default_mic_gain_pct() -> u32 {
@@ -89,15 +90,19 @@ fn default_true() -> bool {
 }
 
 fn default_videos_dir(sub: &str) -> String {
+    let sub = match profile::record_profile_subfolder(profile::active_slot()) {
+        Some(profile_dir) => format!("{sub}\\{profile_dir}"),
+        None => sub.to_owned(),
+    };
     if let Some(profile) = std::env::var_os("USERPROFILE") {
         return PathBuf::from(profile)
             .join("Videos")
-            .join(sub)
+            .join(&sub)
             .to_string_lossy()
             .into_owned();
     }
     get_app_data_dir()
-        .join(sub)
+        .join(&sub)
         .to_string_lossy()
         .into_owned()
 }
@@ -681,6 +686,14 @@ impl LanStreamApp {
         if settings_migrated && !cli.smoke_test && cli.screenshot_dir.is_none() {
             save_settings(&settings);
         }
+        // Materialize fresh P2/P3 profile folders immediately so each profile's
+        // independent settings file exists even before its first UI change.
+        if profile::is_scoped() && !cli.smoke_test && cli.screenshot_dir.is_none() {
+            let settings_path = get_app_data_dir().join("settings.json");
+            if !settings_path.is_file() {
+                save_settings(&settings);
+            }
+        }
         let (tx, rx) = mpsc::channel();
         let scanner = Arc::new(Mutex::new(None));
         let nas_scanner = Arc::new(Mutex::new(None));
@@ -735,7 +748,9 @@ impl LanStreamApp {
         };
 
         if !app.smoke_mode && app.screenshot.is_none() {
-            app.ensure_vault_started();
+            if !profile::is_scoped() {
+                app.ensure_vault_started();
+            }
             let init_snap = build_snapshot_from(
                 &app.caps,
                 app.settings.mode,
@@ -766,7 +781,7 @@ impl LanStreamApp {
             );
             app.telemetry = Some(tc);
 
-            if !app.caps.firewall_ready && app.caps.elevated {
+            if !profile::is_scoped() && !app.caps.firewall_ready && app.caps.elevated {
                 app.spawn_install_firewall(true);
             }
             if !app.caps.vcam_ready && app.caps.elevated {
@@ -778,7 +793,7 @@ impl LanStreamApp {
             if app.caps.elevated {
                 app.ensure_mic_name_applied(true);
             }
-            {
+            if !profile::is_scoped() {
                 let tx_ts = app.tx.clone();
                 let sc_ts = Arc::clone(&app.scanner);
                 let nas_ts = Arc::clone(&app.nas_scanner);
@@ -801,11 +816,13 @@ impl LanStreamApp {
             if app.settings.mode == TabMode::Receiver || app.settings.mode == TabMode::NasVault {
                 app.ensure_scanner_started();
             }
-            app.spawn_update_check(false);
+            if !profile::is_scoped() {
+                app.spawn_update_check(false);
+            }
             if app.settings.mode == TabMode::Sender && app.settings.auto_start_sender {
                 app.start_sender();
             }
-            if app.settings.nas_auto_start {
+            if app.settings.nas_auto_start && !profile::is_scoped() {
                 app.start_nas_server();
             }
         }
@@ -1040,6 +1057,11 @@ impl LanStreamApp {
     /// Returns whether the endpoint label actually changed.
     fn ensure_mic_name_applied(&mut self, silent: bool) -> bool {
         if self.smoke_mode || self.screenshot.is_some() {
+            return false;
+        }
+        // Only profile 1 owns the shared virtual-cable label. Secondary profiles
+        // must never rename endpoints that another live profile is using.
+        if profile::is_scoped() {
             return false;
         }
         let wanted = self.settings.mic_display_name.trim().to_owned();
@@ -1330,6 +1352,12 @@ impl LanStreamApp {
         if self.sender_busy || self.sender_session.is_some() {
             return;
         }
+        if profile::is_scoped() {
+            self.banner_error = Some(
+                "Profile 2/3 chỉ dùng để thu hình. Hãy phát từ profile chính (P1).".to_owned(),
+            );
+            return;
+        }
 
         self.banner_error = None;
         self.sender_busy = true;
@@ -1348,8 +1376,10 @@ impl LanStreamApp {
         let caps = self.caps.clone();
 
         thread::spawn(move || {
-            if let Some(msg) = ensure_tailscale_lan_access() {
-                let _ = tx.send(UiEvent::Log(msg));
+            if !profile::is_scoped() {
+                if let Some(msg) = ensure_tailscale_lan_access() {
+                    let _ = tx.send(UiEvent::Log(msg));
+                }
             }
             let log_tx = tx.clone();
             let pair_tx = tx.clone();
@@ -1461,8 +1491,37 @@ impl LanStreamApp {
         let scanner = Arc::clone(&self.scanner);
 
         thread::spawn(move || {
-            if let Some(msg) = ensure_tailscale_lan_access() {
-                let _ = tx.send(UiEvent::Log(msg));
+            let moon_exe = match profile::prepare_moonlight_runtime(&moon_exe) {
+                Ok(p) => {
+                    if profile::is_scoped() {
+                        let _ = tx.send(UiEvent::Log(format!(
+                            "P{} dùng Moonlight/cấu hình riêng: {}",
+                            profile::active_slot(),
+                            p.display()
+                        )));
+                    }
+                    p
+                }
+                Err(e) => {
+                    let _ = tx.send(UiEvent::ReceiverFailed(e));
+                    return;
+                }
+            };
+            if !profile::is_scoped() {
+                if let Some(msg) = ensure_tailscale_lan_access() {
+                    let _ = tx.send(UiEvent::Log(msg));
+                }
+            }
+            match win_native::apply_profile_voicemeeter_routing() {
+                Ok(msg) => {
+                    let _ = tx.send(UiEvent::Log(msg));
+                }
+                Err(e) => {
+                    let _ = tx.send(UiEvent::Log(format!(
+                        "Không áp dụng được định tuyến Voicemeeter cho P{}: {e}",
+                        profile::active_slot()
+                    )));
+                }
             }
             let target_host = match host_opt {
                 Some(h) => h,
@@ -3368,9 +3427,14 @@ impl LanStreamApp {
                     },
                 };
 
+                let capture_card_label = match profile::active_slot() {
+                    2 => "LANStream Capture P2",
+                    3 => "LANStream Capture P3",
+                    _ => "LANStream Capture Card",
+                };
                 let rows = vec![
                     ("Driver Capture Card", drv_txt, Some(drv_led)),
-                    ("Thiết bị Hình", "LANStream Capture Card".to_owned(), None),
+                    ("Thiết bị Hình", capture_card_label.to_owned(), None),
                     ("Thiết bị Tiếng", aud_row_txt, aud_row_led),
                     ("Tín hiệu Capture", sig_txt, Some(sig_led)),
                 ];
@@ -4393,7 +4457,46 @@ fn run_elevated_mic_action(cli: &CliArgs) -> i32 {
     }
 }
 
+#[cfg(target_os = "windows")]
+#[link(name = "user32")]
+extern "system" {
+    fn MessageBoxW(
+        hwnd: *mut std::ffi::c_void,
+        text: *const u16,
+        caption: *const u16,
+        utype: u32,
+    ) -> i32;
+}
+
+fn to_wide_for_message(s: &str) -> Vec<u16> {
+    let mut w: Vec<u16> = s.encode_utf16().collect();
+    w.push(0);
+    w
+}
+
 fn main() {
+    if let Err(err) = profile::configure_from_args(std::env::args().skip(1)) {
+        lanstream_shm::append_diag_event(
+            "lanstream_app",
+            "ERROR",
+            "ProfileLaunchRejected",
+            &err,
+            "{}",
+        );
+        let msg = to_wide_for_message(&err);
+        let caption = to_wide_for_message("LANStream - Profile");
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                msg.as_ptr(),
+                caption.as_ptr(),
+                0x10,
+            );
+        }
+        std::process::exit(2);
+    }
+    let slot = profile::active_slot();
+    let title = profile::window_title(slot);
     let cli = parse_cli();
     if cli.set_mic_name.is_some() || cli.restore_mic_name {
         let code = run_elevated_mic_action(&cli);
@@ -4447,7 +4550,7 @@ fn main() {
     let _instance_guard = if cli.smoke_test || cli.screenshot_dir.is_some() {
         None
     } else {
-        match SingleInstanceGuard::try_acquire() {
+        match SingleInstanceGuard::try_acquire(slot, &title) {
             Some(g) => Some(g),
             None => return,
         }
@@ -4457,12 +4560,12 @@ fn main() {
         viewport: ViewportBuilder::default()
             .with_inner_size([920.0, 690.0])
             .with_min_inner_size([840.0, 620.0])
-            .with_title("LANStream"),
+            .with_title(&title),
         ..Default::default()
     };
 
     let _ = eframe::run_native(
-        "LANStream",
+        &title,
         options,
         Box::new(move |cc| Ok(Box::new(LanStreamApp::new(cc, cli)))),
     );
@@ -4474,6 +4577,13 @@ mod tests {
 
     #[test]
     fn loaded_settings_enforce_strict_60fps_and_migrate_legacy_defaults_to_60mbps_900p() {
+        // `normalize_loaded_settings` falls back to `default_audio_device()`, which reads
+        // the process-wide active profile slot. Hold the same lock as profile.rs tests
+        // that temporarily switch the slot so this test always asserts the legacy (P1)
+        // default `<mic_auto>`.
+        let _slot_guard = crate::profile::TEST_STATE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let legacy_json = r#"{"mode":"receiver","resolution":"1280x720","fps":30,"bitrate_mbps":500,"migrated_900p60_default":true}"#;
         let mut legacy_cfg: AppSettings = serde_json::from_str(legacy_json).expect("legacy json parses");
         assert!(!legacy_cfg.migrated_60mbps_default);

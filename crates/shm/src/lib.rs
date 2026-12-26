@@ -3,8 +3,11 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{copy_nonoverlapping, null, null_mut};
-use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
+
+/// Maximum number of independent LANStream profiles which may run together.
+pub const MAX_PROFILE_SLOT: u8 = 3;
 
 pub const VIDEO_SHM_NAME: &str = "Local\\LANStream_VCam_Video_v2";
 pub const VIDEO_SHM_NAME_V1_LEGACY: &str = "Local\\LANStream_VCam_Video_v1";
@@ -50,6 +53,44 @@ pub const MAX_COMPRESSED_PACKET_BYTES: usize = 16 * 1024 * 1024;
 
 pub const TELEMETRY_TIMEOUT_MS: u64 = 1_800;
 pub const PACKET_HEARTBEAT_TIMEOUT_MS: u64 = 3_500;
+
+/// In-process slot override for DLL hosts (virtual camera) that cannot inherit the
+/// LANStream process environment. Zero falls back to `LANSTREAM_PROFILE_SLOT`.
+static PROFILE_SLOT_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+/// Selects the profile slot used by every `open_default()` in this process.
+/// Slot 1 (and the legacy unconfigured slot 0) keep the original unsuffixed names
+/// so the already registered Capture Card and an older running profile remain compatible.
+pub fn set_profile_slot(slot: u8) {
+    PROFILE_SLOT_OVERRIDE.store(slot.min(MAX_PROFILE_SLOT), Ordering::Release);
+}
+
+/// Active LANStream profile slot (1..=3), or 0 for a legacy launch without a slot.
+pub fn profile_slot() -> u8 {
+    let local = PROFILE_SLOT_OVERRIDE.load(Ordering::Acquire);
+    if local != 0 {
+        return local;
+    }
+    std::env::var("LANSTREAM_PROFILE_SLOT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u8>().ok())
+        .filter(|slot| (1..=MAX_PROFILE_SLOT).contains(slot))
+        .unwrap_or(0)
+}
+
+/// Maps a legacy kernel-object name to its profile namespace.
+/// Profile 1 has no suffix (backward compatible); profiles 2 and 3 get `_p2` / `_p3`.
+pub fn profile_scoped_name(base: &str, slot: u8) -> String {
+    if (2..=MAX_PROFILE_SLOT).contains(&slot) {
+        format!("{base}_p{slot}")
+    } else {
+        base.to_owned()
+    }
+}
+
+fn default_object_name(base: &str) -> String {
+    profile_scoped_name(base, profile_slot())
+}
 
 const PAGE_READWRITE: u32 = 0x04;
 const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
@@ -230,7 +271,8 @@ unsafe impl Sync for FrameReadyEvent {}
 impl FrameReadyEvent {
     /// Opens or creates the default global-per-session video frame notification event.
     pub fn open_or_create_default() -> Result<Self, String> {
-        Self::open_or_create_named(VIDEO_FRAME_EVENT_NAME)
+        let name = default_object_name(VIDEO_FRAME_EVENT_NAME);
+        Self::open_or_create_named(&name)
     }
 
     /// Opens or creates a named Win32 auto-reset event (`Local\...`).
@@ -379,22 +421,27 @@ pub struct ShmVideoWriter {
 
 impl ShmVideoWriter {
     pub fn open_default() -> Result<Self, String> {
-        Self::open_named_with_legacy(VIDEO_SHM_NAME, Some(VIDEO_SHM_NAME_V1_LEGACY))
+        let slot = profile_slot();
+        let name = default_object_name(VIDEO_SHM_NAME);
+        let legacy = (slot < 2).then_some(VIDEO_SHM_NAME_V1_LEGACY);
+        Self::open_named_with_legacy(&name, legacy, true)
     }
 
     pub fn open_named(name: &str) -> Result<Self, String> {
-        Self::open_named_with_legacy(name, None)
+        Self::open_named_with_legacy(name, None, false)
     }
 
     fn open_named_with_legacy(
         name: &str,
         legacy_mirror_name: Option<&'static str>,
+        signal_default_event: bool,
     ) -> Result<Self, String> {
         let map = ShmMapping::open_or_create(name, VIDEO_SHM_TOTAL_BYTES)?;
         let hdr = unsafe { &*(map.base() as *const VideoShmHeader) };
         init_video_header_if_needed(hdr);
-        let frame_event = legacy_mirror_name
-            .is_some()
+        // Every profile's writer must wake its own DirectShow video thread. Scoped
+        // profiles (2/3) have no legacy mirror but still need the kernel event.
+        let frame_event = signal_default_event
             .then(FrameReadyEvent::open_or_create_default)
             .transpose()
             .ok()
@@ -501,7 +548,8 @@ pub struct ShmVideoReader {
 
 impl ShmVideoReader {
     pub fn open_default() -> Result<Self, String> {
-        Self::open_named(VIDEO_SHM_NAME)
+        let name = default_object_name(VIDEO_SHM_NAME);
+        Self::open_named(&name)
     }
 
     pub fn open_named(name: &str) -> Result<Self, String> {
@@ -668,7 +716,8 @@ pub struct ShmAudioWriter {
 
 impl ShmAudioWriter {
     pub fn open_default() -> Result<Self, String> {
-        Self::open_named(AUDIO_SHM_NAME)
+        let name = default_object_name(AUDIO_SHM_NAME);
+        Self::open_named(&name)
     }
 
     pub fn open_named(name: &str) -> Result<Self, String> {
@@ -830,7 +879,8 @@ pub struct ShmAudioReader {
 
 impl ShmAudioReader {
     pub fn open_default() -> Result<Self, String> {
-        Self::open_named(AUDIO_SHM_NAME)
+        let name = default_object_name(AUDIO_SHM_NAME);
+        Self::open_named(&name)
     }
 
     pub fn open_named(name: &str) -> Result<Self, String> {
@@ -1117,7 +1167,8 @@ pub struct ShmPacketWriter {
 
 impl ShmPacketWriter {
     pub fn open_default() -> Result<Self, String> {
-        Self::open_named(PACKET_SHM_NAME)
+        let name = default_object_name(PACKET_SHM_NAME);
+        Self::open_named(&name)
     }
 
     pub fn open_named(name: &str) -> Result<Self, String> {
@@ -1232,7 +1283,8 @@ pub struct ShmPacketReader {
 
 impl ShmPacketReader {
     pub fn open_default() -> Result<Self, String> {
-        Self::open_named(PACKET_SHM_NAME)
+        let name = default_object_name(PACKET_SHM_NAME);
+        Self::open_named(&name)
     }
 
     pub fn open_named(name: &str) -> Result<Self, String> {
@@ -1384,11 +1436,32 @@ pub fn peek_default_video_telemetry() -> VideoTelemetry {
 const DIAG_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 pub fn diag_events_file_path() -> std::path::PathBuf {
-    std::env::temp_dir().join("LANStream").join("diag_events.jsonl")
+    diag_events_file_path_for_slot(profile_slot())
+}
+
+/// Diagnostic JSONL path for an explicit profile slot (1 = legacy name,
+/// 2/3 = `_p2`/`_p3` suffix). Used by in-proc COM filters that know their slot
+/// but do not inherit LANStream's environment.
+pub fn diag_events_file_path_for_slot(slot: u8) -> std::path::PathBuf {
+    let name = if (2..=MAX_PROFILE_SLOT).contains(&slot) {
+        format!("diag_events_p{slot}.jsonl")
+    } else {
+        "diag_events.jsonl".to_owned()
+    };
+    std::env::temp_dir().join("LANStream").join(name)
 }
 
 pub fn diag_events_prev_file_path() -> std::path::PathBuf {
-    std::env::temp_dir().join("LANStream").join("diag_events.prev.jsonl")
+    diag_events_prev_file_path_for_slot(profile_slot())
+}
+
+pub fn diag_events_prev_file_path_for_slot(slot: u8) -> std::path::PathBuf {
+    let name = if (2..=MAX_PROFILE_SLOT).contains(&slot) {
+        format!("diag_events_p{slot}.prev.jsonl")
+    } else {
+        "diag_events.prev.jsonl".to_owned()
+    };
+    std::env::temp_dir().join("LANStream").join(name)
 }
 
 pub fn current_host_exe_name() -> String {
@@ -1434,6 +1507,20 @@ pub fn append_diag_event(
 ) {
     let path = diag_events_file_path();
     let prev = diag_events_prev_file_path();
+    append_diag_event_to_paths(&path, &prev, source, level, event, message, details_json);
+}
+
+/// Appends a diagnostic event to the file owned by an explicit profile slot.
+pub fn append_diag_event_for_slot(
+    source: &str,
+    level: &str,
+    event: &str,
+    message: &str,
+    details_json: &str,
+    slot: u8,
+) {
+    let path = diag_events_file_path_for_slot(slot);
+    let prev = diag_events_prev_file_path_for_slot(slot);
     append_diag_event_to_paths(&path, &prev, source, level, event, message, details_json);
 }
 
@@ -1820,5 +1907,136 @@ mod tests {
         reader.set_vcam_pin_muted(false);
         assert!(!reader.is_vcam_pin_muted());
         writer.mark_stopped();
+    }
+
+    #[test]
+    fn profile_scoped_kernel_names_keep_legacy_and_isolate_slots_two_and_three() {
+        assert_eq!(profile_scoped_name(VIDEO_SHM_NAME, 0), VIDEO_SHM_NAME);
+        assert_eq!(profile_scoped_name(VIDEO_SHM_NAME, 1), VIDEO_SHM_NAME);
+        assert_eq!(
+            profile_scoped_name(VIDEO_SHM_NAME, 2),
+            "Local\\LANStream_VCam_Video_v2_p2"
+        );
+        assert_eq!(
+            profile_scoped_name(VIDEO_SHM_NAME, 3),
+            "Local\\LANStream_VCam_Video_v2_p3"
+        );
+        assert_ne!(
+            profile_scoped_name(AUDIO_SHM_NAME, 2),
+            profile_scoped_name(AUDIO_SHM_NAME, 3)
+        );
+        assert_eq!(
+            profile_scoped_name(VIDEO_FRAME_EVENT_NAME, 2),
+            "Local\\LANStream_VCam_FrameReady_v1_p2"
+        );
+        assert_eq!(
+            profile_scoped_name(PACKET_SHM_NAME, 3),
+            "Local\\LANStream_VCam_Packet_v2_p3"
+        );
+        assert_eq!(profile_scoped_name(VIDEO_SHM_NAME, 99), VIDEO_SHM_NAME);
+    }
+
+    #[test]
+    fn diagnostic_paths_follow_profile_slot_without_global_state() {
+        let legacy = diag_events_file_path_for_slot(1);
+        assert_eq!(legacy, diag_events_file_path_for_slot(0));
+        assert_eq!(legacy.file_name().unwrap(), "diag_events.jsonl");
+        let p2 = diag_events_file_path_for_slot(2);
+        let p3 = diag_events_file_path_for_slot(3);
+        assert_eq!(p2.file_name().unwrap(), "diag_events_p2.jsonl");
+        assert_eq!(p3.file_name().unwrap(), "diag_events_p3.jsonl");
+        assert_eq!(
+            diag_events_prev_file_path_for_slot(2).file_name().unwrap(),
+            "diag_events_p2.prev.jsonl"
+        );
+        assert_ne!(p2, p3);
+        assert_ne!(p2, legacy);
+    }
+
+    /// Manual integration probe: feeds synthetic NV12 frames through the same
+    /// profile-scoped writer path used by the Moonlight tap, so a running
+    /// LANStream P2/P3 and its virtual camera can be verified without a second
+    /// physical source PC. Requires `LANSTREAM_PROBE_SLOT=2|3` and optional
+    /// `LANSTREAM_PROBE_SECS` (default 8). Not part of the normal test run.
+    #[test]
+    #[ignore]
+    fn synthetic_profile_feed_probe() {
+        let slot: u8 = std::env::var("LANSTREAM_PROBE_SLOT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|s| (2..=MAX_PROFILE_SLOT).contains(s))
+            .expect("set LANSTREAM_PROBE_SLOT=2 or 3");
+        let secs: u64 = std::env::var("LANSTREAM_PROBE_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8)
+            .clamp(1, 60);
+        set_profile_slot(slot);
+        let writer = ShmVideoWriter::open_default().expect("open scoped video SHM");
+        let (w, h, fps) = (1600u32, 900u32, 60u32);
+        let y: Vec<u8> = (0..(w * h) as usize)
+            .map(|i| {
+                let x = i % w as usize;
+                let row = i / w as usize;
+                (48 + ((x * 90) / w as usize) + ((row * 60) / h as usize)).min(200) as u8
+            })
+            .collect();
+        let uv = vec![128u8; (w * h / 2) as usize];
+        let total = (fps as u64) * secs;
+        println!(
+            "feed slot {slot} name {} for {secs}s ({total} frames)",
+            profile_scoped_name(VIDEO_SHM_NAME, slot)
+        );
+        for _ in 0..total {
+            let ok = unsafe {
+                writer.write_nv12_planes(w, h, fps, y.as_ptr(), w as usize, uv.as_ptr(), w as usize)
+            };
+            assert!(ok, "write_nv12_planes failed");
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        writer.mark_stopped();
+        set_profile_slot(0);
+        println!("synthetic feed stopped");
+    }
+
+    /// Manual integration probe for the audio side of a scoped profile. Writes a
+    /// steady 440 Hz stereo tone into the profile's `Audio_v1_pN` ring so a live
+    /// LANStream P2/P3 window (mic bridge) should show a non-zero dB reading.
+    /// Run with `LANSTREAM_PROBE_SLOT=2|3` and optional `LANSTREAM_PROBE_SECS`.
+    #[test]
+    #[ignore]
+    fn synthetic_profile_audio_probe() {
+        let slot: u8 = std::env::var("LANSTREAM_PROBE_SLOT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|s| (2..=MAX_PROFILE_SLOT).contains(s))
+            .expect("set LANSTREAM_PROBE_SLOT=2 or 3");
+        let secs: u64 = std::env::var("LANSTREAM_PROBE_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8)
+            .clamp(1, 60);
+        set_profile_slot(slot);
+        let writer = ShmAudioWriter::open_default().expect("open scoped audio SHM");
+        let frames = 960usize; // 20 ms at 48 kHz
+        let total = (secs * 50) as usize;
+        let mut pcm = vec![0i16; frames * 2];
+        println!(
+            "audio feed slot {slot} name {} for {secs}s",
+            profile_scoped_name(AUDIO_SHM_NAME, slot)
+        );
+        for chunk in 0..total {
+            for i in 0..frames {
+                let t = ((chunk * frames + i) as f32) / (AUDIO_SAMPLE_RATE as f32);
+                let sample = ((t * 440.0 * std::f32::consts::TAU).sin() * 8_000.0) as i16;
+                pcm[i * 2] = sample;
+                pcm[i * 2 + 1] = sample;
+            }
+            writer.write_s16_stereo(&pcm);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        writer.mark_stopped();
+        set_profile_slot(0);
+        println!("synthetic audio stopped");
     }
 }
