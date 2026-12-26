@@ -4,7 +4,7 @@ SetCompressor /SOLID lzma
 !include "MUI2.nsh"
 
 !ifndef APP_VERSION
-!define APP_VERSION "2.0.0"
+!define APP_VERSION "2.0.1"
 !endif
 
 Name "LANStream v${APP_VERSION}"
