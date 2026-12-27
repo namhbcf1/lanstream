@@ -9,7 +9,6 @@ use std::process::Command;
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const GITHUB_REPO: &str = "namhbcf1/lanstream";
 
-const DETACHED_PROCESS: u32 = 0x0000_0008;
 const MIN_INSTALLER_BYTES: u64 = 65_536;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -580,7 +579,10 @@ pub fn spawn_self_update_and_relaunch(
     Command::new("cmd.exe")
         .arg("/C")
         .arg(&cmd_path)
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        // CREATE_NO_WINDOW alone keeps cmd.exe/powershell hidden. Do NOT add
+        // DETACHED_PROCESS here: Windows ignores CREATE_NO_WINDOW when combined
+        // with it, which made a cmd window flash on every self-update.
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("Không khởi chạy được trình cài đặt cập nhật: {e}"))?;
 

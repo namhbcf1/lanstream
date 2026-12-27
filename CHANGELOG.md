@@ -1,5 +1,9 @@
 # Changelog
 
+## v2.1.1 — 28/12/2026 — Ẩn hoàn toàn cmd khi tự cập nhật
+
+- `src/updater.rs`: bỏ hằng `DETACHED_PROCESS` khỏi `creation_flags` khi chạy `lanstream_apply_update.cmd` — chỉ còn `CREATE_NO_WINDOW`. Kết hợp `CREATE_NO_WINDOW | DETACHED_PROCESS` làm Windows bỏ qua cờ ẩn, khiến cửa sổ cmd (chạy `ping 127.0.0.1 -n 3 >nul` rồi gọi installer ẩn) nhấp nháy mỗi lần tự cập nhật. Nay tiến trình cài đặt chạy nền hoàn toàn; `cargo check --bin LANStream` sạch.
+
 ## v2.1.0 — 27/12/2026 — Nút "Báo lỗi" gửi ngay lên Cloudflare
 
 - Header (cụm bên phải, giữa nút copy IP và badge P1/P2/P3) có nút **Báo lỗi** (`report-error`); đang gửi thì hiện "Đang gửi..." và tạm khoá. Một thanh thông báo ngay dưới header hiện `Đang gửi báo lỗi...` / `Đã gửi báo lỗi lên Cloudflare.` (tự ẩn sau 8 s) / `Gửi báo lỗi thất bại: <lý do>`.
