@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.1.0 — 27/12/2026 — Nút "Báo lỗi" gửi ngay lên Cloudflare
+
+- Header (cụm bên phải, giữa nút copy IP và badge P1/P2/P3) có nút **Báo lỗi** (`report-error`); đang gửi thì hiện "Đang gửi..." và tạm khoá. Một thanh thông báo ngay dưới header hiện `Đang gửi báo lỗi...` / `Đã gửi báo lỗi lên Cloudflare.` (tự ẩn sau 8 s) / `Gửi báo lỗi thất bại: <lý do>`.
+- Bấm nút sẽ gửi **ngay** (không chờ nhịp telemetry): `HostStatusSnapshot` mới (thêm `last_error`) + event `ReportButton` (ERROR kèm lỗi hiện tại nếu có, ngược lại INFO) + toàn bộ event đang xếp hàng + các dòng diag JSONL mới, qua đúng worker `lanstream-logs.bangachieu2.workers.dev/api/ingest` bằng `TelemetryClient::report_now` (xử lý ở luồng nền, UI không bị treo). Nếu telemetry worker chưa chạy thì fallback `send_snapshot_sync` trực tiếp.
+- Ghi log nội bộ mọi trạng thái gửi; tự retry theo cơ chế hàng đợi cũ nếu mạng lỗi. Thêm 5 unit test telemetry (70 test pass toàn workspace, 0 fail).
+
 ## v2.0.0 — 27/12/2026 — Giao diện GPUI Kit, bỏ Kho NAS, mặc định H.265 + GPU
 
 ### Giao diện mới (GPUI Kit 1.1.0)

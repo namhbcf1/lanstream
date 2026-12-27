@@ -29,6 +29,10 @@ pub struct HostStatusSnapshot {
     pub shm_height: u32,
     pub gpu: String,
     pub host_issue: Option<String>,
+    /// Error currently shown/known by the app when the snapshot was taken.
+    /// Omitted from the JSON entirely when there is no error.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 #[derive(Clone, Serialize, Debug)]
@@ -387,10 +391,97 @@ pub fn send_snapshot_sync(
     post_ingest_batches(&status, &extra_events)
 }
 
+/// Name of the explicit diagnostic event attached to every "Báo lỗi" report.
+pub const REPORT_EVENT_NAME: &str = "ReportButton";
+/// Message used when the user reports with no known app error.
+pub const REPORT_IDLE_MESSAGE: &str = "Người dùng gửi báo cáo";
+pub const REPORT_SENDING_MESSAGE: &str = "Đang gửi báo lỗi...";
+pub const REPORT_SUCCESS_MESSAGE: &str = "Đã gửi báo lỗi lên Cloudflare.";
+
+/// Builds the explicit diagnostic event for the "Báo lỗi" (report error) button.
+/// When the app knows a current error it is sent as an ERROR event with that
+/// message; otherwise an INFO event is sent so the report still shows up in the
+/// cloud log. `details` is extended with the role and the report trigger.
+pub fn build_user_report_event(
+    role: &str,
+    last_error: Option<&str>,
+    mut details: Value,
+) -> PendingDiagEvent {
+    if !details.is_object() {
+        details = json!({});
+    }
+    if let Some(obj) = details.as_object_mut() {
+        obj.insert("role".to_owned(), json!(role));
+        obj.entry("trigger".to_owned())
+            .or_insert_with(|| json!("report_button"));
+    }
+    let err = last_error.map(str::trim).filter(|s| !s.is_empty());
+    PendingDiagEvent {
+        ts_ms: now_epoch_ms(),
+        source: "lanstream_app".to_owned(),
+        host_process: "LANStream.exe".to_owned(),
+        level: if err.is_some() { "ERROR" } else { "INFO" }.to_owned(),
+        event: REPORT_EVENT_NAME.to_owned(),
+        message: err.unwrap_or(REPORT_IDLE_MESSAGE).to_owned(),
+        details,
+    }
+}
+
+/// User-facing message for a failed "Báo lỗi" report.
+pub fn report_failure_message(reason: &str) -> String {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        "Gửi báo lỗi thất bại.".to_owned()
+    } else {
+        format!("Gửi báo lỗi thất bại: {reason}")
+    }
+}
+
 enum TelemetryCmd {
     UpdateStatus(HostStatusSnapshot),
     Event(PendingDiagEvent),
+    ReportNow {
+        status: HostStatusSnapshot,
+        event: PendingDiagEvent,
+        reply: Sender<Result<usize, String>>,
+    },
     Stop,
+}
+
+/// Immediately posts the worker's in-memory queue together with the user's
+/// report `event` (and any freshly written diag JSONL events) using the fresh
+/// `status`. Answers on `reply`; returns `true` when the queue was delivered
+/// and cleared.
+fn post_user_report_now(
+    status: &mut HostStatusSnapshot,
+    queue: &mut Vec<PendingDiagEvent>,
+    event: PendingDiagEvent,
+    jsonl_path: &Path,
+    jsonl_offset: &mut u64,
+    jsonl_init: &mut bool,
+    last_issue: &Option<String>,
+    reply: Sender<Result<usize, String>>,
+) -> bool {
+    if status.host_issue.is_none() {
+        status.host_issue = last_issue.clone();
+    }
+    if queue.len() >= 400 {
+        queue.remove(0);
+    }
+    queue.push(event);
+    let tail = read_jsonl_tail_incremental(jsonl_path, jsonl_offset, jsonl_init);
+    for ev in tail {
+        if queue.len() < 400 {
+            queue.push(ev);
+        }
+    }
+    let result = post_ingest_batches(status, queue);
+    let sent = result.is_ok();
+    if sent {
+        queue.clear();
+    }
+    let _ = reply.send(result);
+    sent
 }
 
 pub struct TelemetryClient {
@@ -428,6 +519,23 @@ impl TelemetryClient {
                             queue.push(ev);
                         }
                     }
+                    Ok(TelemetryCmd::ReportNow { status: st, event, reply }) => {
+                        status = st;
+                        if post_user_report_now(
+                            &mut status,
+                            &mut queue,
+                            event,
+                            &jsonl_path,
+                            &mut jsonl_offset,
+                            &mut jsonl_init,
+                            &last_issue,
+                            reply,
+                        ) {
+                            let now = now_epoch_ms();
+                            last_hb_ms = now;
+                            last_flush_ms = now;
+                        }
+                    }
                     Ok(TelemetryCmd::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                     Err(RecvTimeoutError::Timeout) => {}
                 }
@@ -443,6 +551,23 @@ impl TelemetryClient {
                         TelemetryCmd::Event(ev) => {
                             if queue.len() < 400 {
                                 queue.push(ev);
+                            }
+                        }
+                        TelemetryCmd::ReportNow { status: st, event, reply } => {
+                            status = st;
+                            if post_user_report_now(
+                                &mut status,
+                                &mut queue,
+                                event,
+                                &jsonl_path,
+                                &mut jsonl_offset,
+                                &mut jsonl_init,
+                                &last_issue,
+                                reply,
+                            ) {
+                                let now = now_epoch_ms();
+                                last_hb_ms = now;
+                                last_flush_ms = now;
                             }
                         }
                         TelemetryCmd::Stop => return,
@@ -528,6 +653,25 @@ impl TelemetryClient {
         }));
     }
 
+    /// Queues a user-triggered "Báo lỗi" report. The worker immediately posts
+    /// its queued events together with `event` and the fresh `status`, instead
+    /// of waiting for the next periodic flush, and sends the outcome on `reply`.
+    /// Returns `false` when the worker is gone (caller should fall back to
+    /// `send_snapshot_sync`).
+    pub fn report_now(
+        &self,
+        status: HostStatusSnapshot,
+        event: PendingDiagEvent,
+        reply: Sender<Result<usize, String>>,
+    ) -> bool {
+        self.tx
+            .send(TelemetryCmd::ReportNow {
+                status,
+                event,
+                reply,
+            })
+            .is_ok()
+    }
 }
 
 impl Drop for TelemetryClient {
@@ -602,5 +746,99 @@ mod tests {
         assert_eq!(ev.event, "VCamConnectFailed");
         assert_eq!(ev.details["hr"], "0x80040217");
         assert_eq!(ev.details["pid"], 1234);
+    }
+
+    #[test]
+    fn user_report_event_uses_current_error_when_present() {
+        let ev = build_user_report_event(
+            "receiver",
+            Some("  Không kết nối được Máy 1  "),
+            json!({ "banner_visible": true }),
+        );
+        assert_eq!(ev.event, "ReportButton");
+        assert_eq!(ev.level, "ERROR");
+        assert_eq!(ev.message, "Không kết nối được Máy 1");
+        assert_eq!(ev.source, "lanstream_app");
+        assert_eq!(ev.host_process, "LANStream.exe");
+        assert_eq!(ev.details["role"], "receiver");
+        assert_eq!(ev.details["trigger"], "report_button");
+        assert_eq!(ev.details["banner_visible"], true);
+        assert!(ev.ts_ms > 1_700_000_000_000);
+    }
+
+    #[test]
+    fn user_report_event_is_info_when_no_error_is_known() {
+        for empty in [None, Some(""), Some("   ")] {
+            let ev = build_user_report_event("sender", empty, json!(null));
+            assert_eq!(ev.event, "ReportButton");
+            assert_eq!(ev.level, "INFO");
+            assert_eq!(ev.message, "Người dùng gửi báo cáo");
+            assert_eq!(ev.details["role"], "sender");
+            assert_eq!(ev.details["trigger"], "report_button");
+        }
+    }
+
+    #[test]
+    fn report_messages_match_user_facing_wording() {
+        assert_eq!(REPORT_SENDING_MESSAGE, "Đang gửi báo lỗi...");
+        assert_eq!(REPORT_SUCCESS_MESSAGE, "Đã gửi báo lỗi lên Cloudflare.");
+        assert_eq!(
+            report_failure_message("HTTP 500: boom"),
+            "Gửi báo lỗi thất bại: HTTP 500: boom"
+        );
+        assert_eq!(report_failure_message("  "), "Gửi báo lỗi thất bại.");
+    }
+
+    #[test]
+    fn snapshot_status_carries_last_error_only_when_known() {
+        let mut status = HostStatusSnapshot {
+            host: "MAY-1".to_owned(),
+            role: "sender".to_owned(),
+            app_version: "2.0.1".to_owned(),
+            ..Default::default()
+        };
+        let clean = serde_json::to_value(&status).unwrap();
+        assert!(clean.get("last_error").is_none());
+
+        status.last_error = Some("Mất kết nối tới Máy 1".to_owned());
+        let with_err = serde_json::to_value(&status).unwrap();
+        assert_eq!(with_err["last_error"], "Mất kết nối tới Máy 1");
+        assert_eq!(with_err["host"], "MAY-1");
+        assert_eq!(with_err["role"], "sender");
+        assert_eq!(with_err["app_version"], "2.0.1");
+    }
+
+    #[test]
+    fn report_payload_keeps_worker_schema_shape() {
+        let status = HostStatusSnapshot {
+            host: "MAY-1".to_owned(),
+            role: "receiver".to_owned(),
+            app_version: "2.0.1".to_owned(),
+            last_error: Some("Lỗi ghi hình".to_owned()),
+            ..Default::default()
+        };
+        let ev = build_user_report_event(
+            &status.role,
+            status.last_error.as_deref(),
+            json!({ "trigger": "report_button" }),
+        );
+        let payload = IngestPayload {
+            host: &status.host,
+            role: &status.role,
+            app_version: &status.app_version,
+            status: &status,
+            events: std::slice::from_ref(&ev),
+        };
+        let body = serde_json::to_value(&payload).unwrap();
+        assert_eq!(body["host"], "MAY-1");
+        assert_eq!(body["role"], "receiver");
+        assert_eq!(body["app_version"], "2.0.1");
+        assert_eq!(body["status"]["last_error"], "Lỗi ghi hình");
+        assert_eq!(body["events"][0]["event"], "ReportButton");
+        assert_eq!(body["events"][0]["level"], "ERROR");
+        assert_eq!(body["events"][0]["message"], "Lỗi ghi hình");
+        assert_eq!(body["events"][0]["source"], "lanstream_app");
+        assert_eq!(body["events"][0]["host_process"], "LANStream.exe");
+        assert_eq!(body["events"][0]["details"]["trigger"], "report_button");
     }
 }

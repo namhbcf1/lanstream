@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 use win_native::{
     check_firewall_ready, check_vcam_registered, detect_gpus_and_displays,
     ensure_tailscale_lan_access, get_windows_build_number, install_firewall_rules,
@@ -242,6 +243,7 @@ enum UiEvent {
     UpdateFailed(String),
     HostIssueUpdated(Option<String>),
     RecorderStopped(Option<String>),
+    ReportFinished(Result<usize, String>),
 }
 
 pub(crate) struct CliArgs {
@@ -529,6 +531,10 @@ pub(crate) struct LanStreamApp {
     update_state: UpdateUiState,
     telemetry: Option<telemetry::TelemetryClient>,
     host_issue: Option<String>,
+    /// True while a "Báo lỗi" report is being posted on a background thread.
+    report_inflight: bool,
+    /// Inline feedback for the "Báo lỗi" button shown in the notice bar.
+    report_notice: Option<ReportNotice>,
     last_status_push_ms: u64,
     smoke_mode: bool,
     status_file: Option<PathBuf>,
@@ -543,6 +549,7 @@ fn build_snapshot_from(
     mode: TabMode,
     vcam_tel: &lanstream_shm::VideoTelemetry,
     host_issue: Option<String>,
+    last_error: Option<String>,
 ) -> telemetry::HostStatusSnapshot {
     telemetry::HostStatusSnapshot {
         host: local_computer_name(),
@@ -558,6 +565,7 @@ fn build_snapshot_from(
         shm_height: if vcam_tel.active { vcam_tel.height } else { 0 },
         gpu: caps.hw.primary_gpu.clone(),
         host_issue,
+        last_error,
     }
 }
 
@@ -611,6 +619,8 @@ impl LanStreamApp {
             update_state: UpdateUiState::Idle,
             telemetry: None,
             host_issue: None,
+            report_inflight: false,
+            report_notice: None,
             last_status_push_ms: 0,
             smoke_mode: cli.smoke_test,
             status_file: cli.status_file,
@@ -624,6 +634,7 @@ impl LanStreamApp {
                 &app.caps,
                 app.settings.mode,
                 &app.vcam_telemetry,
+                None,
                 None,
             );
             let tx_issue = app.tx.clone();
@@ -693,7 +704,106 @@ impl LanStreamApp {
             self.settings.mode,
             &self.vcam_telemetry,
             self.host_issue.clone(),
+            self.current_app_error(),
         )
+    }
+
+    /// Error currently shown/known by the app, attached to "Báo lỗi" reports.
+    /// Prefers the visible error banner, then the recorder error, then a host issue.
+    fn current_app_error(&self) -> Option<String> {
+        fn non_empty(s: &str) -> Option<String> {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_owned())
+            }
+        }
+        if let Some(err) = self.banner_error.as_deref().and_then(non_empty) {
+            return Some(err);
+        }
+        if let Some(err) = self
+            .recorder_session
+            .as_ref()
+            .and_then(|r| r.status().last_error)
+            .as_deref()
+            .and_then(non_empty)
+        {
+            return Some(err);
+        }
+        self.host_issue.as_deref().and_then(non_empty)
+    }
+
+    /// "Báo lỗi" button: immediately post a report on a background thread so the
+    /// UI never blocks. When the telemetry worker is running, it flushes its
+    /// queued events together with the explicit ReportButton event and the fresh
+    /// status right away; otherwise (telemetry not started) post directly.
+    fn start_report(&mut self) {
+        if self.report_inflight {
+            return;
+        }
+        self.report_inflight = true;
+        self.report_notice = Some(ReportNotice {
+            tone: Tone::Accent,
+            text: telemetry::REPORT_SENDING_MESSAGE.to_owned(),
+            expires_at_ms: 0,
+        });
+        self.push_log(telemetry::REPORT_SENDING_MESSAGE.to_owned());
+
+        let status = self.build_telemetry_status();
+        let last_error = status.last_error.clone();
+        let mut details = serde_json::Map::new();
+        details.insert("trigger".to_owned(), serde_json::json!("report_button"));
+        details.insert(
+            "banner_visible".to_owned(),
+            serde_json::json!(self.banner_error.is_some()),
+        );
+        if let Some(err) = &self.banner_error {
+            details.insert("banner_error".to_owned(), serde_json::json!(err));
+        }
+        if let Some(err) = &self.host_issue {
+            details.insert("host_issue".to_owned(), serde_json::json!(err));
+        }
+        if let Some(err) = self
+            .recorder_session
+            .as_ref()
+            .and_then(|r| r.status().last_error)
+        {
+            details.insert("recorder_last_error".to_owned(), serde_json::json!(err));
+        }
+        let recent_start = self.logs.len().saturating_sub(15);
+        details.insert(
+            "recent_logs".to_owned(),
+            serde_json::json!(self.logs[recent_start..]),
+        );
+        details.insert(
+            "update_state".to_owned(),
+            serde_json::json!(format!("{:?}", self.update_state)),
+        );
+        let event = telemetry::build_user_report_event(
+            &status.role,
+            last_error.as_deref(),
+            serde_json::Value::Object(details),
+        );
+
+        let (reply_tx, reply_rx) = mpsc::channel::<Result<usize, String>>();
+        let queued = match self.telemetry.as_ref() {
+            Some(tc) => tc.report_now(status.clone(), event.clone(), reply_tx),
+            None => false,
+        };
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = if queued {
+                match reply_rx.recv_timeout(Duration::from_secs(90)) {
+                    Ok(result) => result,
+                    Err(_) => Err("Không nhận được phản hồi từ luồng gửi telemetry.".to_owned()),
+                }
+            } else {
+                // Telemetry worker not running (smoke mode / disabled): post directly.
+                telemetry::send_snapshot_sync(status, vec![event])
+            };
+            let _ = tx.send(UiEvent::ReportFinished(result));
+        });
     }
 
     fn record_error_telemetry(&self, event: &str, err: &str) {
@@ -1491,6 +1601,25 @@ impl LanStreamApp {
                     }
                     self.host_issue = issue;
                 }
+                UiEvent::ReportFinished(result) => {
+                    self.report_inflight = false;
+                    let (tone, text) = match result {
+                        Ok(_) => (Tone::Ok, telemetry::REPORT_SUCCESS_MESSAGE.to_owned()),
+                        Err(e) => (Tone::Danger, telemetry::report_failure_message(&e)),
+                    };
+                    // Success auto-hides; a failure stays until dismissed or superseded.
+                    let expires_at_ms = if tone == Tone::Ok {
+                        now_epoch_ms() + REPORT_SUCCESS_NOTICE_MS
+                    } else {
+                        0
+                    };
+                    self.report_notice = Some(ReportNotice {
+                        tone,
+                        text: text.clone(),
+                        expires_at_ms,
+                    });
+                    self.push_log(text);
+                }
                 UiEvent::RecorderStopped(summary) => {
                     self.recorder_stopping = false;
                     if let Some(h) = self.recorder_stop_handle.take() {
@@ -1545,6 +1674,18 @@ pub(crate) enum Tone {
     Accent,
 }
 
+/// How long the "Báo lỗi" success notice stays visible before auto-hiding.
+const REPORT_SUCCESS_NOTICE_MS: u64 = 8_000;
+
+/// Inline feedback for the "Báo lỗi" button, rendered in the notice bar.
+#[derive(Clone, Debug)]
+pub(crate) struct ReportNotice {
+    pub tone: Tone,
+    pub text: String,
+    /// 0 = keep until replaced/dismissed; otherwise epoch ms when it auto-hides.
+    pub expires_at_ms: u64,
+}
+
 #[derive(Clone)]
 pub(crate) struct HostRow {
     pub key: String,
@@ -1597,6 +1738,8 @@ pub(crate) struct ViewModel {
     pub top_tone: Tone,
     pub banner_error: Option<String>,
     pub host_issue: Option<String>,
+    pub report_inflight: bool,
+    pub report_notice: Option<(Tone, String)>,
     pub logs: Vec<String>,
     pub update: UpdateView,
 
@@ -1650,6 +1793,8 @@ pub(crate) enum UiAction {
     SetMode(TabMode),
     DownloadUpdate,
     DismissError,
+    ReportIssue,
+    DismissReportNotice,
     LogIpCopied(String),
 
     StartSender,
@@ -1691,6 +1836,11 @@ impl LanStreamApp {
             }
         }
         let now_ms = now_epoch_ms();
+        if let Some(notice) = &self.report_notice {
+            if notice.expires_at_ms != 0 && now_ms >= notice.expires_at_ms {
+                self.report_notice = None;
+            }
+        }
         if now_ms.saturating_sub(self.last_status_push_ms) >= 5000 {
             self.last_status_push_ms = now_ms;
             if self.telemetry.is_some() {
@@ -1830,6 +1980,11 @@ impl LanStreamApp {
             top_tone,
             banner_error: self.banner_error.clone(),
             host_issue: self.host_issue.clone(),
+            report_inflight: self.report_inflight,
+            report_notice: self
+                .report_notice
+                .as_ref()
+                .map(|n| (n.tone, n.text.clone())),
             logs: self.logs.clone(),
             update,
             resolution: self.settings.resolution.clone(),
@@ -1906,6 +2061,8 @@ impl LanStreamApp {
                 }
             }
             UiAction::DismissError => self.banner_error = None,
+            UiAction::ReportIssue => self.start_report(),
+            UiAction::DismissReportNotice => self.report_notice = None,
             UiAction::LogIpCopied(ip) => {
                 self.push_log(format!("Đã sao chép địa chỉ IP LAN: {ip}"))
             }
@@ -2074,7 +2231,13 @@ fn main() {
         } else {
             TabMode::Receiver
         };
-        let status = build_snapshot_from(&caps, role, &vcam_tel, telemetry::detect_external_host_issue());
+        let status = build_snapshot_from(
+            &caps,
+            role,
+            &vcam_tel,
+            telemetry::detect_external_host_issue(),
+            None,
+        );
         let extra = vec![telemetry::PendingDiagEvent {
             ts_ms: now_epoch_ms(),
             source: "lanstream_app".to_owned(),

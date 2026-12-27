@@ -483,6 +483,18 @@ impl LanStreamView {
                     .child(format!("P{}", m.slot)),
             );
 
+        let report_button = Button::new("report-error")
+            .label(if m.report_inflight {
+                "Đang gửi..."
+            } else {
+                "Báo lỗi"
+            })
+            .small()
+            .ghost()
+            .rounded(px(8.))
+            .disabled(m.report_inflight)
+            .on_click(click(app, UiAction::ReportIssue));
+
         div()
             .flex_none()
             .flex()
@@ -503,6 +515,7 @@ impl LanStreamView {
                     .child(status)
                     .child(div().flex_none().w(px(1.)).h(px(18.)).bg(c(BORDER)))
                     .child(ip_button)
+                    .child(report_button)
                     .child(profile),
             )
     }
@@ -510,6 +523,21 @@ impl LanStreamView {
     // ── Notices ──────────────────────────────────────────────────────────────
     fn notices(&self, m: &ViewModel) -> Option<Div> {
         let mut rows: Vec<AnyElement> = Vec::new();
+        if let Some((tone, text)) = &m.report_notice {
+            let mut row = div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(note_box(*tone, text.clone()));
+            if !m.report_inflight {
+                row = row.child(self.ghost_button(
+                    "report-dismiss",
+                    "Đóng",
+                    UiAction::DismissReportNotice,
+                ));
+            }
+            rows.push(row.into_any_element());
+        }
         if let Some(err) = &m.banner_error {
             rows.push(
                 div()
