@@ -2441,10 +2441,10 @@ mod tests {
     #[test]
     fn canvas_geometry_matches_shm_layout_for_stream_resolutions() {
         let cases = [
-            (1600u32, 900u32, 256u32, 144u32, 12u32),
-            (1920, 1080, 304, 172, 14),
-            (2560, 1440, 408, 230, 18),
-            (3840, 2160, 616, 346, 28),
+            (1600u32, 900u32, 512u32, 288u32, 24u32),
+            (1920, 1080, 616, 346, 28),
+            (2560, 1440, 640, 360, 30),
+            (3840, 2160, 640, 360, 30),
         ];
         for (vw, vh, cw, ch, margin) in cases {
             assert_eq!(lanstream_shm::webcam_overlay_layout(vw, vh), (cw, ch, margin));
@@ -2560,7 +2560,7 @@ mod tests {
         let w = composer.width as usize;
         let h = composer.height as usize;
 
-        // 640x360 white camera fills the width: (0,0,304,171) — y=171 is background.
+        // 640x360 white camera nearly fills the 616x346 canvas; leftover pixel(s) stay black.
         let white = solid_frame(640, 360, 255, 255, 255);
         assert!(composer.compose(&white, 640, 360, false));
         let center = (h / 2) * w + w / 2;
@@ -2570,13 +2570,25 @@ mod tests {
             (composer.uv[center_uv], composer.uv[center_uv + 1]),
             (128, 128)
         );
-        let bottom = (h - 1) * w + w / 2;
-        assert_eq!(composer.y[bottom], 16);
-        let bottom_uv = ((h - 1) / 2) * w + (w / 2 & !1);
-        assert_eq!(
-            (composer.uv[bottom_uv], composer.uv[bottom_uv + 1]),
-            (128, 128)
-        );
+        let (fx, fy, fw2, fh2) = fit_rect(640, 360, w as i32, h as i32);
+        assert!(fx >= 0 && fy >= 0 && fx + fw2 <= w as i32 && fy + fh2 <= h as i32);
+        let outside = if fx + fw2 < w as i32 {
+            Some((w - 1, h / 2))
+        } else if fy + fh2 < h as i32 {
+            Some((w / 2, h - 1))
+        } else if fx > 0 {
+            Some((0, h / 2))
+        } else {
+            None
+        };
+        if let Some((ox, oy)) = outside {
+            assert_eq!(composer.y[oy * w + ox], 16);
+            let ouv = (oy / 2) * w + (ox & !1);
+            assert_eq!(
+                (composer.uv[ouv], composer.uv[ouv + 1]),
+                (128, 128)
+            );
+        }
 
         let black = solid_frame(640, 360, 0, 0, 0);
         assert!(composer.compose(&black, 640, 360, false));
@@ -2589,7 +2601,7 @@ mod tests {
 
     #[test]
     fn compose_4_3_camera_pillarboxes_black_bars_and_keeps_center_color() {
-        let mut composer = CanvasComposer::new(1920, 1080); // 304x172
+        let mut composer = CanvasComposer::new(1920, 1080); // 616x346
         let w = composer.width as usize;
         let h = composer.height as usize;
         let (r, g, b) = (200u8, 100u8, 50u8);
@@ -2599,13 +2611,17 @@ mod tests {
         let expect_y = rgb_to_y(r, g, b);
         let (expect_u, expect_v) = rgb_sum_to_uv(4 * r as u32, 4 * g as u32, 4 * b as u32);
 
-        for x in [0usize, 10, 36] {
+        let (fx, fy, fw2, fh2) = fit_rect(640, 480, w as i32, h as i32);
+        let (fx, fy, fw2, fh2) = (fx as usize, fy as usize, fw2 as usize, fh2 as usize);
+        assert!(fx >= 10 && fw2 > 100 && fh2 > 100);
+        let _ = fy;
+        for x in [0usize, 10, fx - 2] {
             assert_eq!(composer.y[(h / 2) * w + x], 16, "left bar x={x}");
         }
         // Chroma blocks fully inside the left bar are neutral. (Block x=36
         // covers columns 36 and 37, so it averages the bar with the first video
         // column; that is expected.)
-        for x in [0usize, 10, 34] {
+        for x in [0usize, 10, (fx.saturating_sub(4)) & !1] {
             let uv = ((h / 4) * w) + x;
             assert_eq!(
                 (composer.uv[uv], composer.uv[uv + 1]),
@@ -2613,18 +2629,20 @@ mod tests {
                 "left bar uv x={x}"
             );
         }
-        for x in [266usize, 290, w - 1] {
+        for x in [fx + fw2 + 2, (fx + fw2 + w) / 2, w - 1] {
             assert_eq!(composer.y[(h / 2) * w + x], 16, "right bar x={x}");
-            let uv = ((h / 4) * w) + (x & !1);
+        }
+        if fx + fw2 < w {
+            let uv = ((h / 4) * w) + (fx + fw2);
             assert_eq!(
                 (composer.uv[uv], composer.uv[uv + 1]),
                 (128, 128),
-                "right bar uv x={x}"
+                "right bar uv"
             );
         }
 
         let inside_row = (h / 2) * w;
-        for x in [38usize, 100, 152, 250, 265] {
+        for x in [fx + 2, fx + fw2 / 2, fx + fw2 - 2] {
             assert_eq!(composer.y[inside_row + x], expect_y, "video x={x}");
         }
         let cx = (w / 2) & !1;
@@ -2644,40 +2662,47 @@ mod tests {
 
     #[test]
     fn compose_wide_camera_letterboxes_black_bars_top_and_bottom() {
-        let mut composer = CanvasComposer::new(3840, 2160); // 616x346
+        let mut composer = CanvasComposer::new(3840, 2160); // 640x360
         let w = composer.width as usize;
         let h = composer.height as usize;
-        assert_eq!((w, h), (616, 346));
+        assert_eq!((w, h), (640, 360));
         let (r, g, b) = (10u8, 220u8, 90u8);
         let frame = solid_frame(1280, 360, r, g, b);
         assert!(composer.compose(&frame, 1280, 360, false));
 
         let expect_y = rgb_to_y(r, g, b);
-        for y in [0usize, 20, 85] {
+        let (_, fy, _, fh2) = fit_rect(1280, 360, w as i32, h as i32);
+        let (fy, fh2) = (fy as usize, fh2 as usize);
+        assert!(fy >= 20 && fh2 >= 100);
+        for y in [0usize, 20, fy - 2] {
             let row = y * w;
             for x in [0usize, 100, 300, w - 1] {
                 assert_eq!(composer.y[row + x], 16, "top bar ({x},{y})");
             }
-            let uv = (y / 2) * w;
-            assert_eq!(
-                (composer.uv[uv], composer.uv[uv + 1]),
-                (128, 128),
-                "top bar uv y={y}"
-            );
+            if y + 1 < fy {
+                let uv = (y / 2) * w;
+                assert_eq!(
+                    (composer.uv[uv], composer.uv[uv + 1]),
+                    (128, 128),
+                    "top bar uv y={y}"
+                );
+            }
         }
-        for y in [260usize, 300, h - 1] {
+        for y in [fy + fh2, 300, h - 1] {
             let row = y * w;
             for x in [0usize, 100, 300, w - 1] {
                 assert_eq!(composer.y[row + x], 16, "bottom bar ({x},{y})");
             }
-            let uv = (y / 2) * w;
-            assert_eq!(
-                (composer.uv[uv], composer.uv[uv + 1]),
-                (128, 128),
-                "bottom bar uv y={y}"
-            );
+            if y >= fy + fh2 && y % 2 == 0 {
+                let uv = (y / 2) * w;
+                assert_eq!(
+                    (composer.uv[uv], composer.uv[uv + 1]),
+                    (128, 128),
+                    "bottom bar uv y={y}"
+                );
+            }
         }
-        for y in [86usize, 120, 172, 258] {
+        for y in [fy + 2, fy + fh2 / 2, fy + fh2 - 2] {
             assert_eq!(composer.y[y * w + w / 2], expect_y, "video row y={y}");
         }
     }

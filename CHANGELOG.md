@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.3.1 — 28/12/2026 — Webcam overlay to gấp đôi
+
+- Tăng kích thước cửa sổ webcam góc dưới-phải trong luồng nhận lên **gấp đôi**: 1080p từ 304×172 lên **616×346** (lề 28px), 900p từ 256×144 lên **512×288** (lề 24px); 1440p/4K chạm giới hạn **640×360** (lề 30px). Công thức `webcam_overlay_layout` đổi hệ số 0.16 → 0.32, vẫn giữ tỉ lệ 16:9, bo góc, lật gương và chữ ký/alpha mask; camera 4:3 vẫn có viền đen.
+- Cập nhật test kích thước canvas và test compose 4:3/wide tương ứng; `cargo test -p lanstream_shm` 14 pass, `cargo test --bin LANStream` pass toàn bộ, `cargo check --bin LANStream` sạch cảnh báo.
+
 ## v2.3.0 — 28/12/2026 — Âm thanh theo phần mềm ở Máy 1 + mic webcam lọc ồn, chỉ giọng nói
 
 - **Chọn nguồn tiếng ở Máy 1 (tab Gửi):** thẻ "Âm thanh gửi (Máy 1)" có 2 chế độ **Cả máy** / **Theo phần mềm**. Chế độ Theo phần mềm dùng **dropdown** liệt kê app/game đang chạy kèm tên + file `.exe` + PID (nhận cả app có phiên âm thanh lẫn app/game có cửa sổ như Valorant, PUBG, Delta Force, Chrome, TikTok… kể cả khi game chưa phát tiếng), có nút **Quét lại** và tự quét lại khi mở dropdown / mỗi 2 giây. Máy 2 chỉ nhận đúng nguồn tiếng đã chọn này.

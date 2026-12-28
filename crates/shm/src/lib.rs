@@ -63,7 +63,9 @@ pub const WEBCAM_OVERLAY_TIMEOUT_MS: u64 = 2_500;
 /// (LANStream.exe) and the SHM video blitter (tap DLL).
 pub fn webcam_overlay_layout(video_w: u32, video_h: u32) -> (u32, u32, u32) {
     let vh = video_h.max(2);
-    let mut height = ((vh as f64) * 0.16).round() as u32;
+    // Webcam bubble is intentionally large (about 1/3 of the stream height):
+    // 1080p → 616×346, 900p → 512×288 (2× the previous 0.16 factor, clamped to 640×360).
+    let mut height = ((vh as f64) * 0.32).round() as u32;
     height = height.clamp(120, 360);
     height &= !1;
     height = height.min(WEBCAM_OVERLAY_MAX_HEIGHT) & !1;
@@ -1905,10 +1907,10 @@ mod tests {
 
     #[test]
     fn webcam_overlay_layout_matches_stream_resolutions() {
-        assert_eq!(webcam_overlay_layout(1600, 900), (256, 144, 12));
-        assert_eq!(webcam_overlay_layout(1920, 1080), (304, 172, 14));
-        assert_eq!(webcam_overlay_layout(2560, 1440), (408, 230, 18));
-        assert_eq!(webcam_overlay_layout(3840, 2160), (616, 346, 28));
+        assert_eq!(webcam_overlay_layout(1600, 900), (512, 288, 24));
+        assert_eq!(webcam_overlay_layout(1920, 1080), (616, 346, 28));
+        assert_eq!(webcam_overlay_layout(2560, 1440), (640, 360, 30));
+        assert_eq!(webcam_overlay_layout(3840, 2160), (640, 360, 30));
     }
 
     #[test]
