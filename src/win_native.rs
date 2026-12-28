@@ -51,6 +51,23 @@ struct DxgiAdapterDesc1 {
 }
 
 #[repr(C)]
+struct DxgiRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+struct DxgiOutputDesc {
+    DeviceName: [u16; 32],
+    DesktopCoordinates: DxgiRect,
+    AttachedToDesktop: i32,
+    Rotation: u32,
+    Monitor: *mut c_void,
+}
+
+#[repr(C)]
 struct DisplayDeviceW {
     cb: u32,
     DeviceName: [u16; 32],
@@ -441,6 +458,10 @@ pub struct GpuInfo {
     pub name: String,
     pub vendor_id: u32,
     pub vram_mb: u64,
+    /// DXGI output device names (e.g. `\\.\DISPLAY1`) physically/compositor-owned by this adapter.
+    /// Sunshine can only capture and encode on the adapter that owns the captured output.
+    #[serde(default)]
+    pub outputs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -524,7 +545,7 @@ pub struct SingleInstanceGuard {
 }
 
 impl SingleInstanceGuard {
-    pub fn try_acquire(slot: u8, window_title: &str) -> Option<Self> {
+    pub fn try_acquire(slot: u8, _window_title: &str) -> Option<Self> {
         let scoped_mutex = crate::profile::instance_mutex_name(slot);
         let mutex_name = to_wide(&scoped_mutex);
         unsafe {
@@ -534,17 +555,39 @@ impl SingleInstanceGuard {
             }
             if GetLastError() == 183 {
                 CloseHandle(handle);
-                let title = to_wide(window_title);
-                let hwnd = FindWindowW(null(), title.as_ptr());
-                if !hwnd.is_null() {
-                    ShowWindow(hwnd, 9); // SW_RESTORE
-                    SetForegroundWindow(hwnd);
-                }
+                let _ = focus_lanstream_window(slot);
                 return None;
             }
             Some(Self { handle })
         }
     }
+}
+
+/// Brings an already-running LANStream window for `slot` to the foreground.
+///
+/// Legacy launches (slot 0) use the title `LANStream` while explicit P1 launches use
+/// `LANStream [P1]`, so slot 0/1 check both titles. Returns `false` when no window exists.
+pub fn focus_lanstream_window(slot: u8) -> bool {
+    let mut titles = vec![crate::profile::window_title(slot)];
+    if slot <= 1 {
+        for t in ["LANStream", "LANStream [P1]"] {
+            if !titles.iter().any(|x| x == t) {
+                titles.push(t.to_owned());
+            }
+        }
+    }
+    unsafe {
+        for t in titles {
+            let title = to_wide(&t);
+            let hwnd = FindWindowW(null(), title.as_ptr());
+            if !hwnd.is_null() {
+                ShowWindow(hwnd, 9); // SW_RESTORE
+                SetForegroundWindow(hwnd);
+                return true;
+            }
+        }
+    }
+    false
 }
 
 impl Drop for SingleInstanceGuard {
@@ -642,10 +685,34 @@ pub fn detect_gpus_and_displays() -> GpuDisplayReport {
                 if get_desc1(adapter, &mut desc) >= 0 && (desc.Flags & 2) == 0 {
                     let name = from_wide_fixed(&desc.Description);
                     if !name.is_empty() && !name.eq_ignore_ascii_case("Microsoft Basic Render Driver") {
+                        let mut outputs = Vec::new();
+                        let enum_outputs: extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+                            std::mem::transmute(*a_vtable.add(7));
+                        let mut out_idx = 0u32;
+                        loop {
+                            let mut output: *mut c_void = null_mut();
+                            let hr = enum_outputs(adapter, out_idx, &mut output);
+                            if hr < 0 || output.is_null() {
+                                break;
+                            }
+                            let o_vtable = *(output as *const *const *const c_void);
+                            let get_output_desc: extern "system" fn(*mut c_void, *mut DxgiOutputDesc) -> i32 =
+                                std::mem::transmute(*o_vtable.add(7));
+                            let mut od: DxgiOutputDesc = zeroed();
+                            if get_output_desc(output, &mut od) >= 0 && od.AttachedToDesktop != 0 {
+                                let out_name = from_wide_fixed(&od.DeviceName);
+                                if !out_name.is_empty() {
+                                    outputs.push(out_name);
+                                }
+                            }
+                            com_release(output);
+                            out_idx += 1;
+                        }
                         gpus.push(GpuInfo {
                             name,
                             vendor_id: desc.VendorId,
                             vram_mb: (desc.DedicatedVideoMemory as u64) / (1024 * 1024),
+                            outputs,
                         });
                     }
                 }
@@ -698,9 +765,18 @@ pub fn detect_gpus_and_displays() -> GpuDisplayReport {
     let has_intel = gpus.iter().any(|g| g.vendor_id == 0x8086);
     let has_amd = gpus.iter().any(|g| g.vendor_id == 0x1002);
 
-    let primary_gpu = gpus
+    // Prefer the adapter that actually owns the primary display: that is the GPU
+    // Sunshine captures from (and therefore the one it can hardware-encode on).
+    let primary_display_name = displays
         .iter()
-        .find(|g| g.vendor_id == 0x10DE || g.vendor_id == 0x1002)
+        .find(|d| d.is_primary)
+        .or_else(|| displays.first())
+        .map(|d| d.device_name.clone());
+    let primary_gpu = primary_display_name
+        .as_deref()
+        .and_then(|name| gpus.iter().find(|g| g.outputs.iter().any(|o| o == name)))
+        .or_else(|| gpus.iter().find(|g| !g.outputs.is_empty()))
+        .or_else(|| gpus.iter().find(|g| g.vendor_id == 0x10DE || g.vendor_id == 0x1002))
         .or_else(|| gpus.first())
         .map(|g| g.name.clone())
         .unwrap_or_else(|| "--".to_owned());

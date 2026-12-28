@@ -14,10 +14,12 @@ pub const VIDEO_SHM_NAME_V1_LEGACY: &str = "Local\\LANStream_VCam_Video_v1";
 pub const VIDEO_FRAME_EVENT_NAME: &str = "Local\\LANStream_VCam_FrameReady_v1";
 pub const AUDIO_SHM_NAME: &str = "Local\\LANStream_VCam_Audio_v1";
 pub const PACKET_SHM_NAME: &str = "Local\\LANStream_VCam_Packet_v2";
+pub const WEBCAM_OVERLAY_SHM_NAME: &str = "Local\\LANStream_Webcam_Overlay_v1";
 
 pub const VIDEO_MAGIC: u32 = 0x4C53_5631; // "LSV1"
 pub const AUDIO_MAGIC: u32 = 0x4C53_4131; // "LSA1"
 pub const PACKET_MAGIC: u32 = 0x4C53_504B; // "LSPK"
+pub const WEBCAM_OVERLAY_MAGIC: u32 = 0x4C53_5743; // "LSWC"
 
 pub const VIDEO_CODEC_H264: u32 = 1;
 pub const VIDEO_CODEC_HEVC: u32 = 2;
@@ -40,6 +42,36 @@ pub const HEADER_BYTES: usize = 64;
 pub const VIDEO_SHM_TOTAL_BYTES: usize = HEADER_BYTES + VIDEO_SLOT_COUNT * MAX_SLOT_BYTES;
 pub const VIDEO_SHM_LEGACY_V1_TOTAL_BYTES: usize =
     HEADER_BYTES + VIDEO_SLOT_COUNT_V1_LEGACY * MAX_SLOT_BYTES;
+
+/// Receiver-side webcam overlay ring: NV12 canvas (`Y` + interleaved `UV`) + 8-bit alpha mask.
+/// Owned by the LANStream receiver process and consumed by the tap's SHM video writer, so the
+/// webcam is baked into the decoded frames consumed by the virtual Capture Card (OBS/TikTok)
+/// without any topmost window on the sender's desktop.
+pub const WEBCAM_OVERLAY_MAX_WIDTH: u32 = 640;
+pub const WEBCAM_OVERLAY_MAX_HEIGHT: u32 = 360;
+pub const WEBCAM_OVERLAY_MAX_PIXELS: usize =
+    (WEBCAM_OVERLAY_MAX_WIDTH as usize) * (WEBCAM_OVERLAY_MAX_HEIGHT as usize);
+pub const WEBCAM_OVERLAY_SLOT_BYTES: usize = (WEBCAM_OVERLAY_MAX_PIXELS * 5) / 2;
+pub const WEBCAM_OVERLAY_SLOT_COUNT: usize = 3;
+pub const WEBCAM_OVERLAY_SHM_TOTAL_BYTES: usize =
+    HEADER_BYTES + WEBCAM_OVERLAY_SLOT_COUNT * WEBCAM_OVERLAY_SLOT_BYTES;
+pub const WEBCAM_OVERLAY_TIMEOUT_MS: u64 = 2_500;
+
+/// Computes the bottom-right webcam bubble size and margin for a video frame of `video_w`×`video_h`.
+/// Returns `(canvas_w, canvas_h, margin)`. `canvas_w` is a multiple of 4 and `canvas_h`/`margin`
+/// are even so NV12 chroma stays aligned. The same layout is used by the camera feed writer
+/// (LANStream.exe) and the SHM video blitter (tap DLL).
+pub fn webcam_overlay_layout(video_w: u32, video_h: u32) -> (u32, u32, u32) {
+    let vh = video_h.max(2);
+    let mut height = ((vh as f64) * 0.16).round() as u32;
+    height = height.clamp(120, 360);
+    height &= !1;
+    height = height.min(WEBCAM_OVERLAY_MAX_HEIGHT) & !1;
+    let width = ((((height * 16) / 9 + 2) / 4) * 4).min(WEBCAM_OVERLAY_MAX_WIDTH);
+    let margin = (((height * 8 + 50) / 100) + 1) & !1;
+    let _ = video_w;
+    (width, height, margin)
+}
 
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: u32 = 2;
@@ -169,8 +201,22 @@ pub struct AudioShmHeader {
     pub reserved: [u64; 3],
 }
 
+#[repr(C)]
+pub struct WebcamOverlayHeader {
+    pub magic: AtomicU32,
+    pub state: AtomicU32,
+    pub write_seq: AtomicU64,
+    pub heartbeat_ms: AtomicU64,
+    pub width: AtomicU32,
+    pub height: AtomicU32,
+    pub margin: AtomicU32,
+    pub reserved0: AtomicU32,
+    pub reserved: [u64; 3],
+}
+
 const _: () = assert!(size_of::<VideoShmHeader>() == HEADER_BYTES);
 const _: () = assert!(size_of::<AudioShmHeader>() == HEADER_BYTES);
+const _: () = assert!(size_of::<WebcamOverlayHeader>() == HEADER_BYTES);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct VideoTelemetry {
@@ -343,6 +389,7 @@ unsafe fn write_nv12_into_mapping(
     y_stride: usize,
     uv_ptr: *const u8,
     uv_stride: usize,
+    overlay: Option<&WebcamOverlayReader>,
 ) -> bool {
     if width < 2
         || height < 2
@@ -393,6 +440,12 @@ unsafe fn write_nv12_into_mapping(
         }
     }
 
+    if let Some(reader) = overlay {
+        // Blend the receiver-side webcam into this not-yet-published NV12 slot so every
+        // consumer of the SHM video ring (virtual Capture Card / OBS / TikTok) sees it.
+        let _ = reader.blend_into_nv12(dst_y, width, height);
+    }
+
     let now = now_tick_ms();
     hdr.magic.store(VIDEO_MAGIC, Ordering::Relaxed);
     hdr.width.store(width, Ordering::Relaxed);
@@ -417,6 +470,7 @@ pub struct ShmVideoWriter {
     frame_event: Option<FrameReadyEvent>,
     legacy_mirror_name: Option<&'static str>,
     legacy_v1: Mutex<LegacyMirrorState>,
+    webcam_overlay: Mutex<Option<WebcamOverlayReader>>,
 }
 
 impl ShmVideoWriter {
@@ -429,6 +483,15 @@ impl ShmVideoWriter {
 
     pub fn open_named(name: &str) -> Result<Self, String> {
         Self::open_named_with_legacy(name, None, false)
+    }
+
+    #[cfg(test)]
+    fn open_named_with_overlay(name: &str, overlay_name: &str) -> Result<Self, String> {
+        let writer = Self::open_named(name)?;
+        Ok(Self {
+            webcam_overlay: Mutex::new(WebcamOverlayReader::open_named(overlay_name).ok()),
+            ..writer
+        })
     }
 
     fn open_named_with_legacy(
@@ -454,6 +517,7 @@ impl ShmVideoWriter {
                 probe_count: 0,
                 map: None,
             }),
+            webcam_overlay: Mutex::new(None),
         })
     }
 
@@ -478,6 +542,14 @@ impl ShmVideoWriter {
         uv_ptr: *const u8,
         uv_stride: usize,
     ) -> bool {
+        let mut overlay_guard = match self.webcam_overlay.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if overlay_guard.is_none() {
+            *overlay_guard = WebcamOverlayReader::open_default().ok();
+        }
+        let overlay = overlay_guard.as_ref();
         let ok = write_nv12_into_mapping(
             &self.map,
             VIDEO_SLOT_COUNT,
@@ -488,6 +560,7 @@ impl ShmVideoWriter {
             y_stride,
             uv_ptr,
             uv_stride,
+            overlay,
         );
         if ok {
             if let Some(legacy_name) = self.legacy_mirror_name {
@@ -510,6 +583,7 @@ impl ShmVideoWriter {
                             y_stride,
                             uv_ptr,
                             uv_stride,
+                            overlay,
                         );
                     }
                 }
@@ -707,6 +781,256 @@ impl ShmVideoReader {
             }
         })?;
         Some((w, h, seq))
+    }
+}
+
+/// Writes webcam overlay canvases (NV12 `Y` + interleaved `UV` + 8-bit alpha) for the active
+/// LANStream profile. Created by the receiver process's webcam feed thread.
+pub struct WebcamOverlayWriter {
+    map: ShmMapping,
+}
+
+impl WebcamOverlayWriter {
+    pub fn open_default() -> Result<Self, String> {
+        let name = default_object_name(WEBCAM_OVERLAY_SHM_NAME);
+        Self::open_named(&name)
+    }
+
+    pub fn open_named(name: &str) -> Result<Self, String> {
+        let map = ShmMapping::open_or_create(name, WEBCAM_OVERLAY_SHM_TOTAL_BYTES)?;
+        let hdr = unsafe { &*(map.base() as *const WebcamOverlayHeader) };
+        if hdr.magic.load(Ordering::Acquire) != WEBCAM_OVERLAY_MAGIC {
+            hdr.state.store(STATE_IDLE, Ordering::Relaxed);
+            hdr.write_seq.store(0, Ordering::Relaxed);
+            hdr.heartbeat_ms.store(0, Ordering::Relaxed);
+            hdr.width.store(0, Ordering::Relaxed);
+            hdr.height.store(0, Ordering::Relaxed);
+            hdr.margin.store(0, Ordering::Relaxed);
+            hdr.reserved0.store(0, Ordering::Relaxed);
+            hdr.magic.store(WEBCAM_OVERLAY_MAGIC, Ordering::Release);
+        }
+        Ok(Self { map })
+    }
+
+    /// Publishes one overlay canvas frame. `y_ptr` is `width*height` bytes, `uv_ptr` is
+    /// `width*height/2` bytes (interleaved U,V), `alpha_ptr` is `width*height` bytes.
+    ///
+    /// # Safety
+    /// Caller must guarantee each pointer is readable for the byte counts above.
+    pub unsafe fn write_nv12_overlay(
+        &self,
+        width: u32,
+        height: u32,
+        margin: u32,
+        y_ptr: *const u8,
+        uv_ptr: *const u8,
+        alpha_ptr: *const u8,
+    ) -> bool {
+        if width < 4
+            || height < 2
+            || (width & 3) != 0
+            || (height & 1) != 0
+            || width > WEBCAM_OVERLAY_MAX_WIDTH
+            || height > WEBCAM_OVERLAY_MAX_HEIGHT
+            || y_ptr.is_null()
+            || uv_ptr.is_null()
+            || alpha_ptr.is_null()
+        {
+            return false;
+        }
+        let w = width as usize;
+        let h = height as usize;
+        let pixels = w * h;
+        if pixels > WEBCAM_OVERLAY_MAX_PIXELS {
+            return false;
+        }
+        let uv_bytes = pixels / 2;
+        let hdr = unsafe { &*(self.map.base() as *const WebcamOverlayHeader) };
+        let next_seq = hdr.write_seq.load(Ordering::Relaxed).saturating_add(1);
+        let slot_idx = (next_seq as usize) % WEBCAM_OVERLAY_SLOT_COUNT;
+        let slot_offset = HEADER_BYTES + slot_idx * WEBCAM_OVERLAY_SLOT_BYTES;
+        if slot_offset + pixels + uv_bytes + pixels > self.map.size {
+            return false;
+        }
+        let dst = unsafe { self.map.base().add(slot_offset) };
+        unsafe {
+            copy_nonoverlapping(y_ptr, dst, pixels);
+            copy_nonoverlapping(uv_ptr, dst.add(pixels), uv_bytes);
+            copy_nonoverlapping(alpha_ptr, dst.add(pixels + uv_bytes), pixels);
+        }
+        let now = now_tick_ms();
+        hdr.width.store(width, Ordering::Relaxed);
+        hdr.height.store(height, Ordering::Relaxed);
+        hdr.margin.store(margin, Ordering::Relaxed);
+        hdr.heartbeat_ms.store(now, Ordering::Relaxed);
+        hdr.state.store(STATE_STREAMING, Ordering::Relaxed);
+        fence(Ordering::Release);
+        hdr.write_seq.store(next_seq, Ordering::Release);
+        true
+    }
+
+    pub fn mark_stopped(&self) {
+        let hdr = unsafe { &*(self.map.base() as *const WebcamOverlayHeader) };
+        hdr.state.store(STATE_IDLE, Ordering::Release);
+        hdr.heartbeat_ms.store(0, Ordering::Release);
+    }
+}
+
+/// Reads the latest active webcam overlay canvas and alpha-blends it into an NV12 frame.
+/// Cheap when no overlay is active (only header checks); safe to call for every video frame.
+pub struct WebcamOverlayReader {
+    map: ShmMapping,
+}
+
+impl WebcamOverlayReader {
+    pub fn open_default() -> Result<Self, String> {
+        let name = default_object_name(WEBCAM_OVERLAY_SHM_NAME);
+        Self::open_named(&name)
+    }
+
+    pub fn open_named(name: &str) -> Result<Self, String> {
+        let map = ShmMapping::open_or_create(name, WEBCAM_OVERLAY_SHM_TOTAL_BYTES)?;
+        Ok(Self { map })
+    }
+
+    pub fn is_active(&self) -> bool {
+        let hdr = unsafe { &*(self.map.base() as *const WebcamOverlayHeader) };
+        if hdr.magic.load(Ordering::Acquire) != WEBCAM_OVERLAY_MAGIC {
+            return false;
+        }
+        let state = hdr.state.load(Ordering::Acquire);
+        let hb = hdr.heartbeat_ms.load(Ordering::Acquire);
+        let seq = hdr.write_seq.load(Ordering::Acquire);
+        let now = now_tick_ms();
+        state == STATE_STREAMING
+            && seq > 0
+            && hb > 0
+            && now.saturating_sub(hb) <= WEBCAM_OVERLAY_TIMEOUT_MS
+    }
+
+    /// Alpha-blends the active webcam overlay into the bottom-right corner of `dst` (a packed
+    /// NV12 frame `video_w`×`video_h`). Returns `true` when overlay pixels were blended.
+    ///
+    /// # Safety
+    /// `dst` must point to a writable packed NV12 buffer of at least `video_w*video_h*3/2` bytes.
+    pub unsafe fn blend_into_nv12(&self, dst: *mut u8, video_w: u32, video_h: u32) -> bool {
+        if dst.is_null()
+            || video_w < 2
+            || video_h < 2
+            || (video_w & 1) != 0
+            || (video_h & 1) != 0
+            || video_w > MAX_VIDEO_WIDTH
+            || video_h > MAX_VIDEO_HEIGHT
+        {
+            return false;
+        }
+        let hdr = unsafe { &*(self.map.base() as *const WebcamOverlayHeader) };
+        if hdr.magic.load(Ordering::Acquire) != WEBCAM_OVERLAY_MAGIC {
+            return false;
+        }
+        let state = hdr.state.load(Ordering::Acquire);
+        let hb = hdr.heartbeat_ms.load(Ordering::Acquire);
+        let seq = hdr.write_seq.load(Ordering::Acquire);
+        let now = now_tick_ms();
+        if state != STATE_STREAMING
+            || seq == 0
+            || hb == 0
+            || now.saturating_sub(hb) > WEBCAM_OVERLAY_TIMEOUT_MS
+        {
+            return false;
+        }
+        let ow = hdr.width.load(Ordering::Acquire);
+        let oh = hdr.height.load(Ordering::Acquire);
+        let margin = hdr.margin.load(Ordering::Acquire);
+        if ow < 4
+            || oh < 2
+            || (ow & 3) != 0
+            || (oh & 1) != 0
+            || ow > WEBCAM_OVERLAY_MAX_WIDTH
+            || oh > WEBCAM_OVERLAY_MAX_HEIGHT
+            || ow + margin > video_w
+            || oh + margin > video_h
+        {
+            return false;
+        }
+        let owu = ow as usize;
+        let ohu = oh as usize;
+        let pixels = owu * ohu;
+        if pixels > WEBCAM_OVERLAY_MAX_PIXELS {
+            return false;
+        }
+        let slot_idx = (seq as usize) % WEBCAM_OVERLAY_SLOT_COUNT;
+        let slot_offset = HEADER_BYTES + slot_idx * WEBCAM_OVERLAY_SLOT_BYTES;
+        let uv_bytes = pixels / 2;
+        if slot_offset + pixels + uv_bytes + pixels > self.map.size {
+            return false;
+        }
+        // Keep the overlay's top-left chroma-aligned even if a caller passes odd geometry.
+        let x = ((video_w - ow - margin) & !1) as usize;
+        let y = ((video_h - oh - margin) & !1) as usize;
+        let dw = video_w as usize;
+        let dh = video_h as usize;
+        let base = self.map.base();
+        unsafe {
+            let ov_y = base.add(slot_offset);
+            let ov_uv = ov_y.add(pixels);
+            let ov_a = ov_uv.add(uv_bytes);
+            let dst_y = dst;
+            let dst_uv = dst.add(dw * dh);
+            for row in 0..ohu {
+                let oy_row = ov_y.add(row * owu);
+                let a_row = ov_a.add(row * owu);
+                let dy_off = (y + row) * dw + x;
+                for col in 0..owu {
+                    let a = *a_row.add(col) as u32;
+                    if a == 0 {
+                        continue;
+                    }
+                    let d = dst_y.add(dy_off + col);
+                    let s = *oy_row.add(col);
+                    if a == 255 {
+                        *d = s;
+                    } else {
+                        *d = ((s as u32 * a + *d as u32 * (255 - a) + 127) / 255) as u8;
+                    }
+                }
+                if (row & 1) == 0 {
+                    let duv_off = ((y + row) / 2) * dw + x;
+                    let ouv_row = ov_uv.add((row / 2) * owu);
+                    let next_row_a = if row + 1 < ohu {
+                        Some(ov_a.add((row + 1) * owu))
+                    } else {
+                        None
+                    };
+                    for col in (0..owu).step_by(2) {
+                        let a00 = *a_row.add(col) as u32;
+                        let a01 = *a_row.add(col + 1) as u32;
+                        let (a10, a11) = match next_row_a {
+                            Some(row2) => (*row2.add(col) as u32, *row2.add(col + 1) as u32),
+                            None => (a00, a01),
+                        };
+                        let a = (a00 + a01 + a10 + a11 + 2) / 4;
+                        if a == 0 {
+                            continue;
+                        }
+                        for k in 0..2 {
+                            let d = dst_uv.add(duv_off + col + k);
+                            let s = *ouv_row.add(col + k);
+                            if a == 255 {
+                                *d = s;
+                            } else {
+                                *d = ((s as u32 * a + *d as u32 * (255 - a) + 127) / 255) as u8;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        fence(Ordering::Acquire);
+        let seq_after = hdr.write_seq.load(Ordering::Acquire);
+        hdr.state.load(Ordering::Acquire) == STATE_STREAMING
+            && seq_after >= seq
+            && seq_after.saturating_sub(seq) <= (WEBCAM_OVERLAY_SLOT_COUNT.saturating_sub(2) as u64)
     }
 }
 
@@ -1570,6 +1894,150 @@ pub fn append_diag_event_to_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unique_overlay_name(tag: &str) -> String {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("Local\\LANStream_Test_Overlay_{tag}_{}_{}", std::process::id(), n)
+    }
+
+    #[test]
+    fn webcam_overlay_layout_matches_stream_resolutions() {
+        assert_eq!(webcam_overlay_layout(1600, 900), (256, 144, 12));
+        assert_eq!(webcam_overlay_layout(1920, 1080), (304, 172, 14));
+        assert_eq!(webcam_overlay_layout(2560, 1440), (408, 230, 18));
+        assert_eq!(webcam_overlay_layout(3840, 2160), (616, 346, 28));
+    }
+
+    #[test]
+    fn webcam_overlay_blends_bottom_right_with_alpha_into_nv12() {
+        let name = unique_overlay_name("blend");
+        let writer = WebcamOverlayWriter::open_named(&name).unwrap();
+        let reader = WebcamOverlayReader::open_named(&name).unwrap();
+        assert!(!reader.is_active());
+
+        let ow = 8u32;
+        let oh = 4u32;
+        let pixels = (ow * oh) as usize;
+        let y = vec![200u8; pixels];
+        let mut uv = vec![0u8; pixels / 2];
+        for i in 0..uv.len() {
+            uv[i] = if i % 2 == 0 { 100 } else { 150 };
+        }
+        let alpha = vec![255u8; pixels];
+        assert!(unsafe {
+            writer.write_nv12_overlay(ow, oh, 2, y.as_ptr(), uv.as_ptr(), alpha.as_ptr())
+        });
+        assert!(reader.is_active());
+
+        let vw = 32u32;
+        let vh = 16u32;
+        let mut frame = vec![0u8; (vw * vh * 3 / 2) as usize];
+        frame[..(vw * vh) as usize].fill(80);
+        frame[(vw * vh) as usize..].fill(128);
+        assert!(unsafe { reader.blend_into_nv12(frame.as_mut_ptr(), vw, vh) });
+        let x = (vw - ow - 2) as usize;
+        let y0 = (vh - oh - 2) as usize;
+        assert_eq!(frame[0], 80);
+        assert_eq!(frame[y0 * vw as usize + x - 1], 80);
+        for row in 0..oh as usize {
+            for col in 0..ow as usize {
+                assert_eq!(frame[(y0 + row) * vw as usize + x + col], 200);
+            }
+        }
+        let uv_off = (vw * vh) as usize + (y0 / 2) * vw as usize + x;
+        assert_eq!(frame[uv_off], 100);
+        assert_eq!(frame[uv_off + 1], 150);
+
+        // Fully transparent mask (rounded-corner outside region) leaves the frame untouched.
+        let alpha0 = vec![0u8; pixels];
+        let y2 = vec![50u8; pixels];
+        assert!(unsafe {
+            writer.write_nv12_overlay(ow, oh, 2, y2.as_ptr(), uv.as_ptr(), alpha0.as_ptr())
+        });
+        let mut frame2 = vec![80u8; (vw * vh * 3 / 2) as usize];
+        assert!(unsafe { reader.blend_into_nv12(frame2.as_mut_ptr(), vw, vh) });
+        assert!(frame2[..(vw * vh) as usize].iter().all(|&v| v == 80));
+
+        // Stopped overlay is ignored completely.
+        writer.mark_stopped();
+        assert!(!reader.is_active());
+        let before = frame2.clone();
+        assert!(!unsafe { reader.blend_into_nv12(frame2.as_mut_ptr(), vw, vh) });
+        assert_eq!(frame2, before);
+    }
+
+    #[test]
+    fn shm_video_writer_bakes_active_webcam_overlay_into_published_frames() {
+        let overlay_name = unique_overlay_name("writer_overlay");
+        let video_name = unique_overlay_name("writer_video");
+        let ow = 8u32;
+        let oh = 4u32;
+        let pixels = (ow * oh) as usize;
+        let margin = 2u32;
+        let y = vec![180u8; pixels];
+        let mut uv = vec![0u8; pixels / 2];
+        for i in 0..uv.len() {
+            uv[i] = if i % 2 == 0 { 90 } else { 160 };
+        }
+        let alpha = vec![255u8; pixels];
+        let overlay_writer = WebcamOverlayWriter::open_named(&overlay_name).unwrap();
+        assert!(unsafe {
+            overlay_writer.write_nv12_overlay(ow, oh, margin, y.as_ptr(), uv.as_ptr(), alpha.as_ptr())
+        });
+        let video_writer =
+            ShmVideoWriter::open_named_with_overlay(&video_name, &overlay_name).unwrap();
+        let vw = 32u32;
+        let vh = 16u32;
+        let src_y = vec![80u8; (vw * vh) as usize];
+        let src_uv = vec![128u8; (vw * vh / 2) as usize];
+        assert!(unsafe {
+            video_writer.write_nv12_planes(
+                vw,
+                vh,
+                60,
+                src_y.as_ptr(),
+                vw as usize,
+                src_uv.as_ptr(),
+                vw as usize,
+            )
+        });
+        let reader = ShmVideoReader::open_named(&video_name).unwrap();
+        let (w, h, _seq, (_, _, frame)) = reader
+            .with_latest_nv12(|slice, w, h| (w, h, slice.to_vec()))
+            .expect("published frame");
+        assert_eq!((w, h), (vw, vh));
+        let x = (vw - ow - margin) as usize;
+        let y0 = (vh - oh - margin) as usize;
+        assert_eq!(frame[0], 80);
+        assert_eq!(frame[y0 * vw as usize + x], 180);
+        assert_eq!(frame[(y0 + 1) * vw as usize + x + 1], 180);
+        let uv_off = (vw * vh) as usize + (y0 / 2) * vw as usize + x;
+        assert_eq!(frame[uv_off], 90);
+        assert_eq!(frame[uv_off + 1], 160);
+
+        // Once the feed stops, the next published frame is clean again.
+        overlay_writer.mark_stopped();
+        assert!(unsafe {
+            video_writer.write_nv12_planes(
+                vw,
+                vh,
+                60,
+                src_y.as_ptr(),
+                vw as usize,
+                src_uv.as_ptr(),
+                vw as usize,
+            )
+        });
+        let clean = reader
+            .with_latest_nv12(|slice, _, _| slice.to_vec())
+            .expect("second frame")
+            .3;
+        assert_eq!(clean[y0 * vw as usize + x], 80);
+        assert_eq!(clean[uv_off], 128);
+    }
 
     #[test]
     fn video_shm_handles_stride_and_mark_stopped() {

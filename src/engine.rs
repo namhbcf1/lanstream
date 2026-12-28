@@ -4,7 +4,7 @@ use crate::discovery::{
 };
 use crate::win_native::{
     spawn_headless_window_cloak, spawn_pair_window_mask, spawn_receiver_window_guard,
-    winhttp_local_https, JobGuard, CREATE_NO_WINDOW,
+    winhttp_local_https, GpuInfo, JobGuard, CREATE_NO_WINDOW,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -114,6 +114,8 @@ pub struct SunshineConfigOpts {
     pub port: u16,
     pub capture_mode: String,
     pub encoder_mode: String,
+    #[serde(default)]
+    pub adapter_name: String,
     pub has_nvidia: bool,
     pub win_build: u32,
     pub view_only: bool,
@@ -150,6 +152,104 @@ pub fn resolve_encoder_method(encoder_mode: &str, has_nvidia: bool) -> &'static 
     }
 }
 
+/// Hardware encoder backend Sunshine uses for a given DXGI vendor id.
+pub fn encoder_backend_for_vendor(vendor_id: u32) -> Option<&'static str> {
+    match vendor_id {
+        0x10DE => Some("nvenc"),
+        0x1002 => Some("amdvce"),
+        0x8086 => Some("quicksync"),
+        _ => None,
+    }
+}
+
+pub fn encoder_backend_label(backend: &str) -> &'static str {
+    match backend {
+        "nvenc" => "NVENC",
+        "amdvce" => "AMF (VCE)",
+        "quicksync" => "QuickSync",
+        "software" => "CPU",
+        "auto" | "" => "Auto HW",
+        _ => "Auto HW",
+    }
+}
+
+/// Resolves the encoder inputs for Sunshine from the user's GPU choice.
+///
+/// Sunshine captures and encodes on the same D3D11 adapter: frames from the captured
+/// DXGI output are handed to the hardware encoder without a cross-GPU copy. Forcing
+/// `encoder = amdvce` while the monitor belongs to another adapter makes Sunshine fail
+/// that encoder and silently fall back to the next working one (typically NVENC), so we
+/// validate the choice here and refuse to start with a misleading configuration.
+///
+/// Returns `(encoder_mode, adapter_name)`. Empty `encoder_gpu` means automatic.
+pub fn resolve_encoder_selection(
+    gpus: &[GpuInfo],
+    encoder_gpu: &str,
+    output_name: &str,
+) -> Result<(String, String), String> {
+    let wanted = encoder_gpu.trim();
+    if wanted.is_empty() {
+        return Ok(("auto".to_owned(), String::new()));
+    }
+    let gpu = gpus
+        .iter()
+        .find(|g| g.name == wanted)
+        .ok_or_else(|| {
+            format!(
+                "Không tìm thấy GPU đã chọn ({wanted}). Chọn lại GPU hoặc để Tự động."
+            )
+        })?;
+    if gpu.outputs.is_empty() {
+        return Err(format!(
+            "{} chưa xuất màn hình nào. Sunshine chỉ thu và mã hoá trên cùng một GPU (GPU đang xuất màn hình đang thu), nên không thể lấy GPU này mã hoá khi màn hình cắm ở GPU khác. Hãy cắm màn hình vào {} hoặc chọn GPU đang xuất màn hình / Tự động.",
+            gpu.name, gpu.name
+        ));
+    }
+    let out = output_name.trim();
+    if !out.is_empty() && !gpu.outputs.iter().any(|o| o == out) {
+        return Err(format!(
+            "Màn hình đã chọn ({out}) không thuộc GPU {}. Hãy chọn màn hình khác hoặc GPU/Tự động phù hợp.",
+            gpu.name
+        ));
+    }
+    let backend = encoder_backend_for_vendor(gpu.vendor_id).ok_or_else(|| {
+        format!(
+            "{} không có bộ mã hoá phần cứng được Sunshine hỗ trợ (NVENC/AMF/QuickSync).",
+            gpu.name
+        )
+    })?;
+    Ok((backend.to_owned(), gpu.name.clone()))
+}
+
+/// Resolves `(encoder_mode, adapter_name)` for the sender.
+///
+/// With an explicit `encoder_gpu` this validates that GPU (see `resolve_encoder_selection`).
+/// With `encoder_gpu` empty (Tự động) it picks the backend of the adapter that owns the
+/// display being captured, so Sunshine does not waste time probing encoders on the other GPU
+/// and cannot silently fall back to a different card. Falls back to `auto` when the output
+/// adapter cannot be mapped (e.g. GPU enumeration failed).
+pub fn resolve_encoder_for_output(
+    gpus: &[GpuInfo],
+    encoder_gpu: &str,
+    target_display: &str,
+) -> Result<(String, String), String> {
+    if !encoder_gpu.trim().is_empty() {
+        return resolve_encoder_selection(gpus, encoder_gpu, target_display);
+    }
+    let target = target_display.trim();
+    if !target.is_empty() {
+        if let Some(gpu) = gpus
+            .iter()
+            .find(|g| g.outputs.iter().any(|o| o == target))
+        {
+            if let Some(backend) = encoder_backend_for_vendor(gpu.vendor_id) {
+                return Ok((backend.to_owned(), gpu.name.clone()));
+            }
+        }
+    }
+    Ok(("auto".to_owned(), String::new()))
+}
+
 pub fn build_sunshine_config(opts: &SunshineConfigOpts) -> String {
     let dir = opts.state_dir.replace('\\', "/");
     let safe_name: String = opts
@@ -167,6 +267,13 @@ pub fn build_sunshine_config(opts: &SunshineConfigOpts) -> String {
 
     let capture = resolve_capture_method(&opts.capture_mode, opts.win_build);
     let encoder = resolve_encoder_method(&opts.encoder_mode, opts.has_nvidia);
+    let adapter_name: String = opts
+        .adapter_name
+        .replace(['\r', '\n', '='], " ")
+        .trim()
+        .chars()
+        .take(128)
+        .collect();
 
     let mut lines = vec![
         format!("sunshine_name = {safe_name}"),
@@ -206,6 +313,10 @@ pub fn build_sunshine_config(opts: &SunshineConfigOpts) -> String {
         lines.push("nvenc_h264_cavlc = enabled".to_owned());
     } else if !encoder.is_empty() {
         lines.push(format!("encoder = {encoder}"));
+    }
+
+    if !adapter_name.is_empty() {
+        lines.push(format!("adapter_name = {adapter_name}"));
     }
 
     if !opts.output_name.trim().is_empty() {
@@ -355,6 +466,7 @@ impl SenderSession {
         refresh_hz: u32,
         capture_mode: &str,
         encoder_mode: &str,
+        adapter_name: &str,
         has_nvidia: bool,
         win_build: u32,
         view_only: bool,
@@ -398,6 +510,7 @@ impl SenderSession {
             port: stream_port,
             capture_mode: capture_mode.to_owned(),
             encoder_mode: encoder_mode.to_owned(),
+            adapter_name: adapter_name.to_owned(),
             has_nvidia,
             win_build,
             view_only,
@@ -425,10 +538,17 @@ impl SenderSession {
 
         let resolved_cap = resolve_capture_method(capture_mode, win_build);
         let resolved_enc = resolve_encoder_method(encoder_mode, has_nvidia);
+        let enc_desc = if resolved_enc.is_empty() {
+            "AutoHW".to_owned()
+        } else if adapter_name.trim().is_empty() {
+            resolved_enc.to_owned()
+        } else {
+            format!("{} @ {}", resolved_enc, adapter_name.trim())
+        };
         on_log(format!(
             "Đang bật phát LAN cổng {stream_port} ({} | {} | {})...",
             resolved_cap.to_ascii_uppercase(),
-            if resolved_enc.is_empty() { "AutoHW" } else { resolved_enc },
+            enc_desc,
             if view_only { "Chỉ xem Vanguard-Safe" } else { "Cho điều khiển" }
         ));
 
@@ -451,11 +571,13 @@ impl SenderSession {
             thread::spawn(move || {
                 let reader = BufReader::new(stdout);
                 let mut audio_logs = 0usize;
+                let mut codec_logs = 0usize;
                 for line in reader.lines().map_while(Result::ok) {
                     let low = line.to_ascii_lowercase();
                     let is_err = (low.contains("error:") || low.contains("fatal:"))
                         && !low.contains("nvapi")
                         && !low.contains("av1_qsv")
+                        && !low.contains("av1_amf")
                         && !low.contains("encoding format is not supported")
                         && !low.contains("nv_enc_err_device_not_exist");
                     let is_audio_info = low.contains("audio")
@@ -467,8 +589,16 @@ impl SenderSession {
                             || low.contains("discontinuity")
                             || low.contains("overflow")
                             || low.contains("warning:"));
+                    let is_codec_info = low.contains("trying encoder [")
+                        || low.contains("found h.264 encoder")
+                        || low.contains("found hevc encoder")
+                        || low.contains("found av1 encoder")
+                        || low.contains("couldn't find any working encoder");
                     if is_err {
                         log_cb(format!("[Engine] {line}"));
+                    } else if is_codec_info && codec_logs < 16 {
+                        codec_logs += 1;
+                        log_cb(format!("[EngineCodec] {line}"));
                     } else if is_audio_info && audio_logs < 12 {
                         audio_logs += 1;
                         log_cb(format!("[EngineAudio] {line}"));
@@ -1663,6 +1793,7 @@ mod tests {
             port: 47989,
             capture_mode: "auto".to_owned(),
             encoder_mode: "auto".to_owned(),
+            adapter_name: String::new(),
             has_nvidia: true,
             win_build: 19045,
             view_only: true,
@@ -1696,6 +1827,7 @@ mod tests {
             port: 47989,
             capture_mode: "auto".to_owned(),
             encoder_mode: "auto".to_owned(),
+            adapter_name: String::new(),
             has_nvidia: false,
             win_build: 22631,
             view_only: true,
@@ -1706,6 +1838,59 @@ mod tests {
         assert!(win11_intel.contains("lan_encryption_mode = 0\n"));
         assert!(win11_intel.contains("wan_encryption_mode = 0\n"));
         assert!(!win11_intel.contains("encoder = nvenc"));
+    }
+
+    #[test]
+    fn encoder_selection_follows_gpu_owning_output_and_blocks_idle_gpu() {
+        let gpus = vec![
+            GpuInfo {
+                name: "AMD Radeon RX 5600 XT".to_owned(),
+                vendor_id: 0x1002,
+                vram_mb: 6103,
+                outputs: vec![r"\\.\DISPLAY5".to_owned()],
+            },
+            GpuInfo {
+                name: "NVIDIA GeForce GTX 1650 SUPER".to_owned(),
+                vendor_id: 0x10DE,
+                vram_mb: 3930,
+                outputs: Vec::new(),
+            },
+        ];
+
+        assert_eq!(
+            resolve_encoder_for_output(&gpus, "", r"\\.\DISPLAY5").unwrap(),
+            ("amdvce".to_owned(), "AMD Radeon RX 5600 XT".to_owned())
+        );
+        assert_eq!(
+            resolve_encoder_for_output(&gpus, "AMD Radeon RX 5600 XT", r"\\.\DISPLAY5").unwrap(),
+            ("amdvce".to_owned(), "AMD Radeon RX 5600 XT".to_owned())
+        );
+        let err = resolve_encoder_for_output(&gpus, "NVIDIA GeForce GTX 1650 SUPER", r"\\.\DISPLAY5")
+            .unwrap_err();
+        assert!(err.contains("chưa xuất màn hình"));
+        assert!(resolve_encoder_for_output(&gpus, "", "").unwrap().0 == "auto");
+    }
+
+    #[test]
+    fn explicit_gpu_writes_backend_and_exact_adapter_name() {
+        let amd = build_sunshine_config(&SunshineConfigOpts {
+            state_dir: r"C:\Temp\s".to_owned(),
+            host_name: "PC1".to_owned(),
+            port: 47989,
+            capture_mode: "auto".to_owned(),
+            encoder_mode: "amdvce".to_owned(),
+            adapter_name: "AMD Radeon RX 5600 XT".to_owned(),
+            has_nvidia: true,
+            win_build: 19045,
+            view_only: true,
+            output_name: r"\\.\DISPLAY5".to_owned(),
+        });
+        assert!(amd.contains("capture = ddx\n"));
+        assert!(amd.contains("encoder = amdvce\n"));
+        assert!(amd.contains("adapter_name = AMD Radeon RX 5600 XT\n"));
+        assert!(amd.contains(r"output_name = \\.\DISPLAY5"));
+        assert!(!amd.contains("nvenc_preset"));
+        assert!(!amd.contains("encoder = nvenc"));
     }
 
     #[test]
@@ -1867,6 +2052,7 @@ size=0
             420,
             "auto",
             "auto",
+            "",
             hw.has_nvidia,
             crate::win_native::get_windows_build_number(),
             true,
@@ -2512,6 +2698,7 @@ size=0
                 60,
                 "auto",
                 "auto",
+                "",
                 hw.has_nvidia,
                 crate::win_native::get_windows_build_number(),
                 true,

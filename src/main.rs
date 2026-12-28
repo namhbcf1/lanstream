@@ -10,6 +10,7 @@ mod telemetry;
 mod transport;
 mod ui_gpui;
 mod updater;
+mod webcam;
 mod win_native;
 
 use discovery::{
@@ -29,9 +30,9 @@ use std::thread;
 use std::time::Duration;
 use win_native::{
     check_firewall_ready, check_vcam_registered, detect_gpus_and_displays,
-    ensure_tailscale_lan_access, get_windows_build_number, install_firewall_rules,
-    is_process_elevated, list_lan_interfaces, pick_folder_dialog, query_disk_space,
-    register_vcam_dll, GpuDisplayReport, LanInterface, SingleInstanceGuard,
+    ensure_tailscale_lan_access, focus_lanstream_window, get_windows_build_number,
+    install_firewall_rules, is_process_elevated, list_lan_interfaces, pick_folder_dialog,
+    query_disk_space, register_vcam_dll, GpuDisplayReport, LanInterface, SingleInstanceGuard,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -115,6 +116,14 @@ fn default_record_split_bytes() -> u64 {
     4 * 1024 * 1024 * 1024
 }
 
+fn resolution_dims(resolution: &str) -> (u32, u32) {
+    if resolution == "1920x1080" {
+        (1920, 1080)
+    } else {
+        (1600, 900)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AppSettings {
     mode: TabMode,
@@ -122,6 +131,10 @@ struct AppSettings {
     host_id: String,
     #[serde(default)]
     output_name: String,
+    /// DXGI adapter description chosen for capture+encode; empty = automatic
+    /// (the adapter that owns the display being captured).
+    #[serde(default)]
+    encoder_gpu: String,
     #[serde(default = "default_resolution")]
     resolution: String,
     #[serde(default = "default_fps")]
@@ -155,6 +168,11 @@ struct AppSettings {
     last_sender_ip: String,
     #[serde(default)]
     auto_start_sender: bool,
+    #[serde(default = "default_true")]
+    webcam_overlay: bool,
+    /// Friendly name of the receiver-side webcam; empty = first available camera.
+    #[serde(default)]
+    webcam_device: String,
     #[serde(default = "default_true")]
     virtual_capture_card: bool,
     #[serde(default)]
@@ -372,7 +390,7 @@ fn normalize_loaded_settings(cfg: &mut AppSettings) -> bool {
         cfg.resolution = default_resolution();
         changed = true;
     }
-    if cfg.fps != 60 {
+    if cfg.fps != 60 && cfg.fps != 30 {
         cfg.fps = 60;
         changed = true;
     }
@@ -403,6 +421,7 @@ fn load_or_default_settings(caps: &SystemSnapshot, mode_override: Option<TabMode
         },
         host_id: default_host_id.clone(),
         output_name: String::new(),
+        encoder_gpu: String::new(),
         resolution: default_resolution(),
         fps: default_fps(),
         bitrate_mbps: default_bitrate_mbps(),
@@ -418,6 +437,8 @@ fn load_or_default_settings(caps: &SystemSnapshot, mode_override: Option<TabMode
         manual_ip: String::new(),
         last_sender_ip: String::new(),
         auto_start_sender: false,
+        webcam_overlay: true,
+        webcam_device: String::new(),
         virtual_capture_card: true,
         transport_mode: transport::TransportMode::default(),
         auto_record_fhd: true,
@@ -459,6 +480,15 @@ fn load_or_default_settings(caps: &SystemSnapshot, mode_override: Option<TabMode
                         .any(|d| d.device_name == cfg.output_name))
             {
                 cfg.output_name.clear();
+            }
+            cfg.encoder_gpu = cfg.encoder_gpu.trim().to_owned();
+            cfg.webcam_device = cfg.webcam_device.trim().to_owned();
+            if !cfg.encoder_gpu.is_empty()
+                && !caps.hw.gpus.iter().any(|g| g.name == cfg.encoder_gpu)
+            {
+                // The previously chosen GPU is gone (hardware change): fall back to Tự động.
+                cfg.encoder_gpu.clear();
+                migrated = true;
             }
         }
     }
@@ -507,6 +537,10 @@ pub(crate) struct LanStreamApp {
     sender_session: Option<SenderSession>,
     sender_busy: bool,
     sender_port: u16,
+    webcam_server: Option<webcam::WebcamStreamServer>,
+    webcam_feed: Option<webcam::WebcamFeed>,
+    webcams: Vec<String>,
+    last_webcam_scan_ms: u64,
     paired_count: u32,
     last_paired_client: String,
     scanner: Arc<Mutex<Option<ReceiverScanner>>>,
@@ -596,6 +630,10 @@ impl LanStreamApp {
             sender_session: None,
             sender_busy: false,
             sender_port: 47989,
+            webcam_server: None,
+            webcam_feed: None,
+            webcams: webcam::list_webcams(),
+            last_webcam_scan_ms: 0,
             paired_count: 0,
             last_paired_client: String::new(),
             scanner,
@@ -990,6 +1028,8 @@ impl LanStreamApp {
     fn apply_downloaded_update(&mut self, installer_path: PathBuf) {
         self.update_state = UpdateUiState::Applying;
         self.stop_recorder_blocking();
+        self.stop_webcam_feed();
+        self.stop_webcam_server();
         if let Some(sess) = self.receiver_session.take() {
             sess.stop();
         }
@@ -1022,6 +1062,149 @@ impl LanStreamApp {
         }
     }
 
+    /// Display that Sunshine will capture when the sender starts (device name like `\\.\DISPLAY5`).
+    fn sender_target_display(&self) -> String {
+        let selected = if self.caps.hw.displays.len() > 1 {
+            self.settings.output_name.trim()
+        } else {
+            ""
+        };
+        if !selected.is_empty() {
+            return selected.to_owned();
+        }
+        self.caps
+            .hw
+            .displays
+            .iter()
+            .find(|d| d.is_primary)
+            .or_else(|| self.caps.hw.displays.first())
+            .map(|d| d.device_name.clone())
+            .unwrap_or_default()
+    }
+
+    /// `(encoder_mode, adapter_name)` for Sunshine. Rejects a GPU that does not own the
+    /// captured display so Sunshine cannot silently fall back to another encoder.
+    fn resolve_sender_encoder(&self) -> Result<(String, String), String> {
+        let target = self.sender_target_display();
+        engine::resolve_encoder_for_output(&self.caps.hw.gpus, &self.settings.encoder_gpu, &target)
+    }
+
+    /// Sender side (Máy 1): starts the headless webcam server (video only, no window on
+    /// P1's desktop). Receivers connect to it over TCP 48197 and bake the camera into
+    /// their received video frames.
+    fn start_webcam_server(&mut self) {
+        if self.webcam_server.is_some() || !self.settings.webcam_overlay {
+            return;
+        }
+        // Re-scan at start so a webcam plugged in after the app launched is picked up.
+        self.webcams = webcam::list_webcams();
+        if self.webcams.is_empty() {
+            self.push_log("Máy gửi không có webcam — bỏ qua webcam.".to_owned());
+            return;
+        }
+        let chosen = if self.settings.webcam_device.trim().is_empty() {
+            None
+        } else {
+            Some(self.settings.webcam_device.trim().to_owned())
+        };
+        let tx = self.tx.clone();
+        let on_log: Arc<dyn Fn(String) + Send + Sync> =
+            Arc::new(move |m| {
+                let _ = tx.send(UiEvent::Log(m));
+            });
+        match webcam::start_server(chosen, webcam::WEBCAM_TCP_PORT, on_log) {
+            Ok(Some(server)) => {
+                self.webcam_server = Some(server);
+            }
+            Ok(None) => {
+                self.push_log("Máy gửi không có webcam — bỏ qua webcam.".to_owned());
+            }
+            Err(e) => {
+                self.push_log(format!("Không bật được webcam máy gửi: {e}"));
+            }
+        }
+    }
+
+    fn stop_webcam_server(&mut self) {
+        if let Some(mut server) = self.webcam_server.take() {
+            server.stop();
+        }
+    }
+
+    /// Receiver side (Máy 2): connects to the sender's webcam server and bakes the
+    /// received camera into the decoded video frames (Capture Card ảo / OBS / TikTok).
+    /// Never opens a local camera on the receiver machine.
+    fn start_remote_webcam_feed(&mut self, host_ip: String, video_w: u32, video_h: u32) {
+        if self.webcam_feed.is_some() || host_ip.trim().is_empty() {
+            return;
+        }
+        let tx = self.tx.clone();
+        let on_log: Arc<dyn Fn(String) + Send + Sync> =
+            Arc::new(move |m| {
+                let _ = tx.send(UiEvent::Log(m));
+            });
+        match webcam::start_remote_feed(
+            host_ip.trim().to_owned(),
+            webcam::WEBCAM_TCP_PORT,
+            video_w,
+            video_h,
+            true,
+            on_log,
+        ) {
+            Ok(feed) => {
+                self.webcam_feed = Some(feed);
+            }
+            Err(e) => {
+                self.push_log(format!("Không bật được nhận webcam từ Máy 1: {e}"));
+            }
+        }
+    }
+
+    fn stop_webcam_feed(&mut self) {
+        if let Some(mut feed) = self.webcam_feed.take() {
+            feed.stop();
+        }
+    }
+
+    /// Opens (or focuses) another LANStream profile window. Each profile is its own process
+    /// with its own data folder / SHM namespace; P2 and P3 are receive-only.
+    fn open_profile(&mut self, slot: u8) {
+        if slot == 0 || slot > profile::MAX_PROFILE_SLOTS {
+            return;
+        }
+        if slot == profile::active_slot().max(1) {
+            return;
+        }
+        if focus_lanstream_window(slot) {
+            self.push_log(format!("Đã đưa cửa sổ P{slot} đang chạy lên trước."));
+            return;
+        }
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                self.banner_error = Some(format!("Không xác định được LANStream.exe để mở P{slot}: {e}"));
+                return;
+            }
+        };
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg(format!("--profile={slot}"));
+        if slot >= 2 {
+            cmd.arg("--mode=receiver");
+        }
+        if let Some(dir) = exe.parent() {
+            cmd.current_dir(dir);
+        }
+        match cmd.spawn() {
+            Ok(_) => self.push_log(format!(
+                "Đã mở LANStream P{slot}{}.",
+                if slot >= 2 { " (chỉ thu)" } else { "" }
+            )),
+            Err(e) => {
+                self.banner_error = Some(format!("Không mở được LANStream P{slot}: {e}"));
+            }
+        }
+    }
+
     fn start_sender(&mut self) {
         if self.sender_busy || self.sender_session.is_some() {
             return;
@@ -1033,8 +1216,22 @@ impl LanStreamApp {
             return;
         }
 
+        let (encoder_mode, adapter_name) = match self.resolve_sender_encoder() {
+            Ok(v) => v,
+            Err(e) => {
+                self.banner_error = Some(e);
+                return;
+            }
+        };
+
         self.banner_error = None;
         self.sender_busy = true;
+        // Webcam is captured on Máy 1 and served to receivers over LAN; no window is
+        // created on P1's desktop. Video only (no audio).
+        self.stop_webcam_server();
+        if self.settings.webcam_overlay {
+            self.start_webcam_server();
+        }
         save_settings(&self.settings);
 
         let tx = self.tx.clone();
@@ -1065,7 +1262,8 @@ impl LanStreamApp {
                 &caps.hw.primary_gpu,
                 caps.hw.max_refresh_hz,
                 "auto",
-                "auto",
+                &encoder_mode,
+                &adapter_name,
                 caps.hw.has_nvidia,
                 caps.win_build,
                 true,
@@ -1090,6 +1288,7 @@ impl LanStreamApp {
     }
 
     fn stop_sender(&mut self) {
+        self.stop_webcam_server();
         if let Some(sess) = self.sender_session.take() {
             let tx = self.tx.clone();
             self.sender_busy = true;
@@ -1155,6 +1354,18 @@ impl LanStreamApp {
             }
         }
         save_settings(&self.settings);
+        let remote_webcam_ip = host_opt
+            .as_ref()
+            .map(|h| h.ip.clone())
+            .unwrap_or_else(|| {
+                let raw = self.settings.manual_ip.trim();
+                raw.split(':').next().unwrap_or(raw).to_owned()
+            });
+        let (width, height) = resolution_dims(&self.settings.resolution);
+        self.stop_webcam_feed();
+        // The webcam belongs to Máy 1 (sender); Máy 2 only receives the side-channel
+        // feed and bakes it into the decoded video. Máy 2 never opens a local camera.
+        self.start_remote_webcam_feed(remote_webcam_ip, width, height);
 
         let tx = self.tx.clone();
         let moon_exe = self.vendor.moonlight_exe.clone();
@@ -1201,12 +1412,6 @@ impl LanStreamApp {
                 },
             };
 
-            let (width, height) = if cfg.resolution == "1920x1080" {
-                (1920u32, 1080u32)
-            } else {
-                (1600u32, 900u32)
-            };
-
             let status_tx = tx.clone();
             let log_tx = tx.clone();
 
@@ -1218,7 +1423,7 @@ impl LanStreamApp {
                     tap_dll,
                     width,
                     height,
-                    fps: 60,
+                    fps: cfg.fps,
                     bitrate_kbps: cfg.bitrate_mbps.clamp(10, 500) * 1000,
                     display_mode: "windowed".to_owned(),
                     video_codec: cfg.video_codec.clone(),
@@ -1407,6 +1612,7 @@ impl LanStreamApp {
     }
     fn stop_receiver(&mut self) {
         self.user_wants_receiver = false;
+        self.stop_webcam_feed();
         self.stop_recorder();
         if let Some(sess) = self.receiver_session.take() {
             let tx = self.tx.clone();
@@ -1461,11 +1667,13 @@ impl LanStreamApp {
                     self.sender_session = Some(sess);
                 }
                 UiEvent::SenderFailed(e) => {
+                    self.stop_webcam_server();
                     self.sender_busy = false;
                     self.record_error_telemetry("SenderFailed", &e);
                     self.banner_error = Some(e);
                 }
                 UiEvent::SenderStopped => {
+                    self.stop_webcam_server();
                     self.sender_busy = false;
                     self.paired_count = 0;
                     self.last_paired_client.clear();
@@ -1504,6 +1712,7 @@ impl LanStreamApp {
                     }
                 }
                 UiEvent::ReceiverFailed(e) => {
+                    self.stop_webcam_feed();
                     self.stop_recorder();
                     self.receiver_busy = false;
                     self.receiver_connected = false;
@@ -1529,6 +1738,7 @@ impl LanStreamApp {
                     }
                 }
                 UiEvent::ReceiverStopped => {
+                    self.stop_webcam_feed();
                     self.stop_recorder();
                     self.receiver_busy = false;
                     self.receiver_connected = false;
@@ -1703,6 +1913,13 @@ pub(crate) struct DisplayRow {
     pub refresh_hz: u32,
 }
 
+#[derive(Clone)]
+pub(crate) struct GpuRow {
+    pub name: String,
+    pub backend_label: String,
+    pub has_output: bool,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct RecView {
     pub recording: bool,
@@ -1745,6 +1962,7 @@ pub(crate) struct ViewModel {
 
     // settings
     pub resolution: String,
+    pub fps: u32,
     pub bitrate_mbps: u32,
     pub video_codec: String,
     pub gpu_hardware_decode: bool,
@@ -1752,7 +1970,18 @@ pub(crate) struct ViewModel {
     pub auto_record_fhd: bool,
     pub manual_ip: String,
     pub output_name: String,
+    pub encoder_gpu: String,
+    pub gpus: Vec<GpuRow>,
+    pub encoder_warning: Option<String>,
     pub auto_start_sender: bool,
+    pub webcam_overlay: bool,
+    pub webcam_device: String,
+    pub webcams: Vec<String>,
+    pub webcam_available: bool,
+    pub webcam_name: Option<String>,
+    pub webcam_active: bool,
+    pub remote_webcam_active: bool,
+    pub remote_webcam_name: Option<String>,
     pub record_path: String,
 
     // capabilities
@@ -1801,6 +2030,10 @@ pub(crate) enum UiAction {
     StopSender,
     ToggleAutoStartSender(bool),
     SetOutputDisplay(String),
+    SetEncoderGpu(String),
+    ToggleWebcamOverlay(bool),
+    SetWebcamDevice(String),
+    OpenProfile(u8),
     InstallFirewall,
 
     ScanNetwork,
@@ -1809,6 +2042,7 @@ pub(crate) enum UiAction {
     StartReceiver,
     StopReceiver,
     SetResolution(String),
+    SetFps(u32),
     SetBitrate(u32),
     SetCodec(String),
     SetHardwareDecode(bool),
@@ -1850,6 +2084,12 @@ impl LanStreamApp {
                 }
             }
         }
+        if self.settings.mode == TabMode::Sender
+            && now_ms.saturating_sub(self.last_webcam_scan_ms) >= 2000
+        {
+            self.last_webcam_scan_ms = now_ms;
+            self.webcams = webcam::list_webcams();
+        }
         self.handle_automation() || self.exit_requested
     }
 
@@ -1859,6 +2099,8 @@ impl LanStreamApp {
         }
         self.shutdown_done = true;
         self.stop_recorder_blocking();
+        self.stop_webcam_feed();
+        self.stop_webcam_server();
         if let Some(sess) = self.receiver_session.take() {
             sess.stop();
         }
@@ -1924,12 +2166,90 @@ impl LanStreamApp {
             .unwrap_or(self.caps.hw.max_refresh_hz);
         let cap_method =
             engine::resolve_capture_method("auto", self.caps.win_build).to_ascii_uppercase();
-        let enc_method = engine::resolve_encoder_method("auto", self.caps.hw.has_nvidia);
-        let pipeline_summary = format!(
-            "{} · {}",
-            cap_method,
-            if enc_method == "nvenc" { "NVENC P1" } else { "Auto HW" }
-        );
+        let target_display = self.sender_target_display();
+        let (gpu_tile, pipeline_summary, encoder_warning) = match engine::resolve_encoder_for_output(
+            &self.caps.hw.gpus,
+            &self.settings.encoder_gpu,
+            &target_display,
+        ) {
+            Ok((backend, adapter)) => {
+                let label = if backend == "auto" {
+                    let auto_backend =
+                        engine::resolve_encoder_method("auto", self.caps.hw.has_nvidia);
+                    if auto_backend == "nvenc" {
+                        "NVENC P1".to_owned()
+                    } else {
+                        "Auto HW".to_owned()
+                    }
+                } else if backend == "nvenc" {
+                    "NVENC P1".to_owned()
+                } else {
+                    engine::encoder_backend_label(&backend).to_owned()
+                };
+                let gpu_name = if adapter.is_empty() {
+                    self.caps.hw.primary_gpu.clone()
+                } else {
+                    adapter
+                };
+                (gpu_name, format!("{cap_method} · {label}"), None)
+            }
+            Err(e) => {
+                let warn = if e.contains("chưa xuất màn hình") {
+                    format!(
+                        "{} đang không xuất màn hình — không thể thu/mã hoá trên GPU này. Cắm màn hình vào GPU đó hoặc chọn GPU khác / Tự động.",
+                        self.settings.encoder_gpu.trim()
+                    )
+                } else {
+                    e
+                };
+                (
+                    if self.settings.encoder_gpu.trim().is_empty() {
+                        self.caps.hw.primary_gpu.clone()
+                    } else {
+                        self.settings.encoder_gpu.clone()
+                    },
+                    format!("{cap_method} · GPU không khả dụng"),
+                    Some(warn),
+                )
+            }
+        };
+        let gpus: Vec<GpuRow> = self
+            .caps
+            .hw
+            .gpus
+            .iter()
+            .map(|g| GpuRow {
+                name: g.name.clone(),
+                backend_label: engine::encoder_backend_for_vendor(g.vendor_id)
+                    .map(engine::encoder_backend_label)
+                    .unwrap_or("Không hỗ trợ")
+                    .to_owned(),
+                has_output: !g.outputs.is_empty(),
+            })
+            .collect();
+        let webcam_name = self
+            .webcam_server
+            .as_ref()
+            .and_then(|s| s.camera_name())
+            .or_else(|| {
+                let sel = self.settings.webcam_device.trim();
+                if !sel.is_empty() {
+                    if let Some(found) = self
+                        .webcams
+                        .iter()
+                        .find(|c| c.eq_ignore_ascii_case(sel))
+                    {
+                        return Some(found.clone());
+                    }
+                }
+                self.webcams.first().cloned()
+            });
+        let remote_webcam_name = self.webcam_feed.as_ref().and_then(|f| f.camera_name());
+        let remote_webcam_active = self
+            .webcam_feed
+            .as_ref()
+            .map(|f| f.is_connected())
+            .unwrap_or(false);
 
         let hosts = self
             .discovered_hosts
@@ -1965,7 +2285,7 @@ impl LanStreamApp {
             mode: self.settings.mode,
             slot,
             version: updater::APP_VERSION.trim_start_matches(['v', 'V']).to_owned(),
-            gpu: self.caps.hw.primary_gpu.clone(),
+            gpu: gpu_tile,
             refresh_hz,
             firewall_ready: self.caps.firewall_ready,
             vcam_ready: self.caps.vcam_ready,
@@ -1988,6 +2308,7 @@ impl LanStreamApp {
             logs: self.logs.clone(),
             update,
             resolution: self.settings.resolution.clone(),
+            fps: self.settings.fps,
             bitrate_mbps: self.settings.bitrate_mbps,
             video_codec: self.settings.video_codec.clone(),
             gpu_hardware_decode: self.settings.gpu_hardware_decode,
@@ -1995,7 +2316,18 @@ impl LanStreamApp {
             auto_record_fhd: self.settings.auto_record_fhd,
             manual_ip: self.settings.manual_ip.clone(),
             output_name: self.settings.output_name.clone(),
+            encoder_gpu: self.settings.encoder_gpu.clone(),
+            gpus,
+            encoder_warning,
             auto_start_sender: self.settings.auto_start_sender,
+            webcam_overlay: self.settings.webcam_overlay,
+            webcam_device: self.settings.webcam_device.clone(),
+            webcams: self.webcams.clone(),
+            webcam_available: !self.webcams.is_empty() || self.webcam_server.is_some(),
+            webcam_name,
+            webcam_active: self.webcam_server.is_some(),
+            remote_webcam_active,
+            remote_webcam_name: remote_webcam_name.clone(),
             record_path: self.settings.record_path.clone(),
             displays: self
                 .caps
@@ -2077,6 +2409,36 @@ impl LanStreamApp {
                 self.settings.output_name = name;
                 save_settings(&self.settings);
             }
+            UiAction::SetEncoderGpu(name) => {
+                if self.sender_session.is_none() && !self.sender_busy {
+                    let name = name.trim().to_owned();
+                    if self.settings.encoder_gpu != name {
+                        self.settings.encoder_gpu = name;
+                        save_settings(&self.settings);
+                    }
+                }
+            }
+            UiAction::ToggleWebcamOverlay(v) => {
+                self.settings.webcam_overlay = v;
+                save_settings(&self.settings);
+                if !v {
+                    self.stop_webcam_server();
+                } else if self.sender_session.is_some() && self.webcam_server.is_none() {
+                    self.start_webcam_server();
+                }
+            }
+            UiAction::SetWebcamDevice(name) => {
+                let name = name.trim().to_owned();
+                if self.settings.webcam_device != name {
+                    self.settings.webcam_device = name;
+                    save_settings(&self.settings);
+                    if self.settings.webcam_overlay && self.sender_session.is_some() {
+                        self.stop_webcam_server();
+                        self.start_webcam_server();
+                    }
+                }
+            }
+            UiAction::OpenProfile(slot) => self.open_profile(slot),
             UiAction::InstallFirewall => self.spawn_install_firewall(false),
 
             UiAction::ScanNetwork => {
@@ -2101,7 +2463,10 @@ impl LanStreamApp {
             }
             UiAction::SetResolution(res) => {
                 self.settings.resolution = res;
-                self.settings.fps = 60;
+                save_settings(&self.settings);
+            }
+            UiAction::SetFps(v) => {
+                self.settings.fps = if v == 30 { 30 } else { 60 };
                 save_settings(&self.settings);
             }
             UiAction::SetBitrate(v) => {
@@ -2291,7 +2656,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn loaded_settings_enforce_strict_60fps_and_migrate_legacy_defaults_to_60mbps_900p() {
+    fn loaded_settings_normalize_fps_and_migrate_legacy_defaults_to_60mbps_900p() {
         // Hold the same lock as profile.rs tests that temporarily switch the profile slot.
         let _slot_guard = crate::profile::TEST_STATE_LOCK
             .lock()
@@ -2301,7 +2666,8 @@ mod tests {
         assert!(!legacy_cfg.migrated_60mbps_default);
         assert!(normalize_loaded_settings(&mut legacy_cfg));
         assert_eq!(legacy_cfg.resolution, "1600x900");
-        assert_eq!(legacy_cfg.fps, 60);
+        // 30 FPS remains valid (FHD 1080p30 fallback for weaker hardware).
+        assert_eq!(legacy_cfg.fps, 30);
         assert_eq!(legacy_cfg.bitrate_mbps, 60);
         assert!(legacy_cfg.migrated_60mbps_default);
 
@@ -2323,11 +2689,23 @@ mod tests {
         let mut cfg_keep: AppSettings = serde_json::from_str(opted_custom).unwrap();
         assert!(normalize_loaded_settings(&mut cfg_keep));
         assert_eq!(cfg_keep.resolution, "1920x1080");
-        assert_eq!(cfg_keep.fps, 60);
+        // 30 FPS is now a first-class option for weaker hardware and must be preserved.
+        assert_eq!(cfg_keep.fps, 30);
         assert_eq!(cfg_keep.bitrate_mbps, 45);
         assert_eq!(cfg_keep.audio_device, "vcam");
         // The mic-bridge gain is dormant: every profile is pinned to the vcam PCM route.
         assert_eq!(cfg_keep.mic_gain_pct, 100);
+
+        // Invalid FPS values still normalize to 60; explicit 30 and 60 are kept.
+        let mut cfg_bad_fps: AppSettings = serde_json::from_str(
+            r#"{"mode":"receiver","resolution":"1920x1080","fps":24,"bitrate_mbps":60,"audio_device":"vcam","migrated_900p60_default":true,"migrated_70mbps_default":true,"migrated_60mbps_default":true,"migrated_mic_mode":true}"#,
+        )
+        .unwrap();
+        assert!(normalize_loaded_settings(&mut cfg_bad_fps));
+        assert_eq!(cfg_bad_fps.fps, 60);
+        cfg_bad_fps.fps = 30;
+        assert!(!normalize_loaded_settings(&mut cfg_bad_fps));
+        assert_eq!(cfg_bad_fps.fps, 30);
 
         let unmigrated_mic = r#"{"mode":"receiver","resolution":"1600x900","fps":60,"bitrate_mbps":60,"audio_device":"vcam","migrated_900p60_default":true,"migrated_70mbps_default":true,"migrated_60mbps_default":true}"#;
         let mut cfg_mic: AppSettings = serde_json::from_str(unmigrated_mic).unwrap();

@@ -34,7 +34,6 @@ const FAINT: u32 = 0x58657B;
 const ACCENT: u32 = 0x4C8DFF;
 const ACCENT_HOVER: u32 = 0x6AA2FF;
 const ACCENT_PRESSED: u32 = 0x3A78EA;
-const ACCENT_SOFT: u32 = 0x18263F;
 const ACCENT_LINE: u32 = 0x2A4570;
 const OK: u32 = 0x35D399;
 const WARN: u32 = 0xF3B64B;
@@ -200,6 +199,38 @@ fn bitrate_up(v: u32) -> u32 {
         .copied()
         .unwrap_or(500)
         .min(500)
+}
+
+/// Short card name for the dense GPU picker buttons (full names stay in the GPU tile/logs).
+fn short_gpu_name(name: &str) -> &str {
+    for prefix in [
+        "NVIDIA GeForce ",
+        "NVIDIA ",
+        "AMD Radeon ",
+        "AMD ",
+        "Intel(R) ",
+        "Intel ",
+    ] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            if !rest.is_empty() {
+                return rest;
+            }
+        }
+    }
+    name
+}
+
+/// Compact camera button label; full friendly names remain in the tooltip-less status line.
+fn short_camera_label(name: &str) -> String {
+    let trimmed = name.trim();
+    let count = trimmed.chars().count();
+    if count <= 28 {
+        trimmed.to_owned()
+    } else {
+        let mut out: String = trimmed.chars().take(27).collect();
+        out.push('…');
+        out
+    }
 }
 
 // ── Entry point ──────────────────────────────────────────────────────────────
@@ -465,23 +496,22 @@ impl LanStreamView {
                 .into_any_element(),
         };
 
-        let profile = div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .w(px(36.))
-            .h(px(28.))
-            .rounded(px(8.))
-            .bg(c(ACCENT_SOFT))
-            .border_1()
-            .border_color(c(ACCENT_LINE))
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c(0x8FB8FF))
-                    .child(format!("P{}", m.slot)),
+        // P1/P2/P3 are separate LANStream processes (own settings / capture-card namespace);
+        // clicking another slot opens or focuses that profile window.
+        let mut profile_btns = Vec::new();
+        for n in 1u8..=3 {
+            let active = m.slot == n;
+            profile_btns.push(
+                Button::new(format!("profile-{n}"))
+                    .label(format!("P{n}"))
+                    .small()
+                    .rounded(px(8.))
+                    .when(active, |b| b.primary())
+                    .when(!active, |b| b.ghost())
+                    .on_click(click(app, UiAction::OpenProfile(n))),
             );
+        }
+        let profile = seg(profile_btns);
 
         let report_button = Button::new("report-error")
             .label(if m.report_inflight {
@@ -1058,6 +1088,10 @@ impl LanStreamView {
                 UiAction::SetResolution("1920x1080".to_owned()),
             ),
         ]);
+        let fps_seg = seg(vec![
+            self.opt("fps-60", "60", m.fps == 60, locked, UiAction::SetFps(60)),
+            self.opt("fps-30", "30", m.fps == 30, locked, UiAction::SetFps(30)),
+        ]);
 
         let bitrate_ctrl = div()
             .flex()
@@ -1108,6 +1142,7 @@ impl LanStreamView {
         let mut card_el = card()
             .child(section_title("Cài đặt"))
             .child(setting_row("Độ phân giải", res_seg))
+            .child(setting_row("FPS", fps_seg))
             .child(setting_row("Bitrate", bitrate_ctrl))
             .child(setting_row("Âm thanh", audio_value));
 
@@ -1123,6 +1158,14 @@ impl LanStreamView {
         card_el = card_el
             .child(setting_row("Video", codec_seg))
             .child(setting_row("Giải mã", decode_seg));
+        if m.gpu_hardware_decode && m.gpus.len() > 1 && !m.intel_igpu_only {
+            card_el = card_el.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(c(FAINT))
+                    .child("GPU giải mã: Moonlight / Windows tự chọn card"),
+            );
+        }
         if m.gpu_hardware_decode && m.intel_igpu_only {
             card_el = card_el.child(
                 div()
@@ -1184,6 +1227,54 @@ impl LanStreamView {
         el
     }
 
+    /// Receiver-side webcam status (read-only): the camera belongs to Máy 1 (sender)
+    /// and arrives over LAN; Máy 2 never opens a local camera.
+    fn webcam_card(&self, m: &ViewModel) -> Div {
+        let (tone, status) = if !m.receiver_active && !m.receiver_busy {
+            (
+                Tone::Neutral,
+                "Tự nhận webcam từ Máy 1 khi bắt đầu Nhận".to_owned(),
+            )
+        } else if m.remote_webcam_active {
+            (
+                Tone::Ok,
+                format!(
+                    "Đang nhận từ Máy 1: {}",
+                    m.remote_webcam_name
+                        .clone()
+                        .unwrap_or_else(|| "Webcam".to_owned())
+                ),
+            )
+        } else {
+            (Tone::Warn, "Đang chờ webcam từ Máy 1...".to_owned())
+        };
+        card()
+            .p(px(14.))
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_w(px(0.))
+                    .child(section_title("Webcam từ Máy 1"))
+                    .child(dot(tone, 7.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(c(TEXT_2))
+                            .truncate()
+                            .child(status),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(c(FAINT))
+                    .child("Máy 2 chỉ nhận hình webcam do Máy 1 gửi kèm luồng; không dùng webcam của máy này, không lấy tiếng."),
+            )
+    }
+
     fn receiver_view(&self, m: &ViewModel) -> AnyElement {
         let locked = m.receiver_active || m.receiver_busy;
         let left = div()
@@ -1193,7 +1284,8 @@ impl LanStreamView {
             .min_w(px(0.))
             .gap(px(14.))
             .child(self.source_card(m))
-            .child(self.control_card(m));
+            .child(self.control_card(m))
+            .child(self.webcam_card(m));
         let right = div()
             .flex()
             .flex_col()
@@ -1406,6 +1498,164 @@ impl LanStreamView {
                 .child(kv_row("Màn hình", m.display_summary.clone(), Some(Tone::Ok)))
                 .child(divider());
         }
+
+        let sender_locked = m.sender_active || m.sender_busy;
+        let mut gpu_block = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(13.5))
+                    .text_color(c(TEXT_2))
+                    .child("GPU thu & mã hoá"),
+            );
+        let auto_active = m.encoder_gpu.trim().is_empty();
+        gpu_block = gpu_block.child(
+            Button::new("enc-auto")
+                .label("Tự động (GPU đang xuất màn hình)")
+                .small()
+                .rounded(px(8.))
+                .w_full()
+                .disabled(sender_locked)
+                .when(auto_active, |b| b.primary())
+                .when(!auto_active, |b| b.ghost())
+                .on_click(click(&self.app, UiAction::SetEncoderGpu(String::new()))),
+        );
+        for (i, g) in m.gpus.iter().enumerate() {
+            let active = m.encoder_gpu == g.name;
+            let short = short_gpu_name(&g.name);
+            let label = if g.has_output {
+                format!("{short} · {}", g.backend_label)
+            } else {
+                format!("{short} · {} · không xuất màn hình", g.backend_label)
+            };
+            gpu_block = gpu_block.child(
+                Button::new(format!("enc-gpu-{i}"))
+                    .label(label)
+                    .small()
+                    .rounded(px(8.))
+                    .w_full()
+                    .disabled(sender_locked || !g.has_output)
+                    .when(active, |b| b.primary())
+                    .when(!active, |b| b.ghost())
+                    .on_click(click(&self.app, UiAction::SetEncoderGpu(g.name.clone()))),
+            );
+        }
+        if let Some(warn) = &m.encoder_warning {
+            gpu_block = gpu_block.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(c(WARN))
+                    .child(warn.clone()),
+            );
+        } else {
+            gpu_block = gpu_block.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(c(FAINT))
+                    .child("Sunshine thu và mã hoá trên cùng GPU đang xuất màn hình."),
+            );
+        }
+        settings = settings.child(gpu_block).child(divider());
+
+        // Sender-side webcam: captured headlessly on Máy 1 (video only, no window on P1's
+        // desktop) and served to Máy 2 over LAN; Máy 2 never uses its own camera.
+        let mut webcam_block = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .text_color(c(TEXT_2))
+                            .child("Webcam gửi kèm (Máy 1)"),
+                    )
+                    .child(
+                        Switch::new("webcam-switch")
+                            .checked(m.webcam_overlay)
+                            .on_change(switch(&self.app, UiAction::ToggleWebcamOverlay)),
+                    ),
+            );
+        if m.webcam_available {
+            let selected = m.webcam_device.trim().to_ascii_lowercase();
+            let missing = !selected.is_empty()
+                && !m
+                    .webcams
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(&selected));
+            for (i, cam) in m.webcams.iter().take(4).enumerate() {
+                let active = if selected.is_empty() {
+                    i == 0
+                } else {
+                    cam.eq_ignore_ascii_case(&selected)
+                };
+                webcam_block = webcam_block.child(
+                    Button::new(format!("webcam-dev-{i}"))
+                        .label(short_camera_label(cam))
+                        .small()
+                        .rounded(px(8.))
+                        .w_full()
+                        .when(active && m.webcam_overlay, |b| b.primary())
+                        .when(!(active && m.webcam_overlay), |b| b.ghost())
+                        .on_click(click(&self.app, UiAction::SetWebcamDevice(cam.clone()))),
+                );
+            }
+            if m.webcams.len() > 4 {
+                webcam_block = webcam_block.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(c(FAINT))
+                        .child(format!("+{} webcam khác", m.webcams.len() - 4)),
+                );
+            }
+            if missing {
+                webcam_block = webcam_block.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(c(WARN))
+                        .child("Không thấy webcam đã chọn — dùng webcam khả dụng"),
+                );
+            }
+            let status = if !m.webcam_overlay {
+                "Đang tắt".to_owned()
+            } else if m.webcam_active {
+                format!(
+                    "Đang gửi kèm luồng: {}",
+                    m.webcam_name.clone().unwrap_or_else(|| "Webcam".to_owned())
+                )
+            } else {
+                "Tự ghép khi bấm Bắt đầu gửi".to_owned()
+            };
+            webcam_block = webcam_block.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(c(FAINT))
+                    .truncate()
+                    .child(status),
+            );
+        } else {
+            webcam_block = webcam_block.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(c(FAINT))
+                    .child("Không phát hiện webcam trên máy gửi"),
+            );
+        }
+        webcam_block = webcam_block.child(
+            div()
+                .text_size(px(11.5))
+                .text_color(c(FAINT))
+                .child("Chỉ ghép vào luồng gửi (không hiện trên màn hình P1), chỉ hình không tiếng."),
+        );
+        settings = settings.child(webcam_block).child(divider());
+
         settings = settings.child(
             div()
                 .flex()
