@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.3.0 — 28/12/2026 — Âm thanh theo phần mềm ở Máy 1 + mic webcam lọc ồn, chỉ giọng nói
+
+- **Chọn nguồn tiếng ở Máy 1 (tab Gửi):** thẻ "Âm thanh gửi (Máy 1)" có 2 chế độ **Cả máy** / **Theo phần mềm**. Chế độ Theo phần mềm dùng **dropdown** liệt kê app/game đang chạy kèm tên + file `.exe` + PID (nhận cả app có phiên âm thanh lẫn app/game có cửa sổ như Valorant, PUBG, Delta Force, Chrome, TikTok… kể cả khi game chưa phát tiếng), có nút **Quét lại** và tự quét lại khi mở dropdown / mỗi 2 giây. Máy 2 chỉ nhận đúng nguồn tiếng đã chọn này.
+- **Thu âm thanh WASAPI loopback (`src/audio_capture.rs`):** thu toàn bộ thiết bị phát mặc định hoặc **process loopback** (target process + cây tiến trình con) qua `ActivateAudioInterfaceAsync` / `AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`; chuẩn hoá 48 kHz stereo f32, phát liên tục kể cả lúc im lặng. Đã kiểm chứng trên Windows 10 19045: tách đúng tiếng của app đích (tone 440 Hz peak 0.08) và im lặng với app không liên quan; liệt kê app/game đang chạy (Chrome, PowerShell, TikTokTP, Task Manager, Explorer…).
+- **Tiếng mic webcam (`src/webcam_audio.rs`, `src/voice_dsp.rs`):** tự map mic theo webcam đang chọn (UGREEN Camera 2K → Microphone (UGREEN Camera 2K); OBSBOT/ME6S → Microphone (ME6S)); chuỗi tự động **RNNoise + VAD + kiểm tra cao độ + noise gate + nén/limiter** chỉ giữ giọng nói, giảm mạnh ồn trắng/quạt. Có switch bật/tắt (mute) mic webcam ngay khi đang gửi; không bao giờ fallback sang mic laptop/Realtek khi không khớp webcam. Webcam vẫn truyền hình riêng (video-only), tiếng mic được trộn chung luồng âm thanh.
+- **Truyền âm thanh PCM qua LAN (`src/audio_link.rs`, `src/sender_audio.rs`):** Máy 1 trộn nguồn tiếng đã chọn + mic webcam đã lọc ồn thành PCM 48 kHz stereo s16, gửi qua TCP cổng 48210 (đã có trong quy tắc tường lửa LANStream) và tự kết nối lại; Máy 2 chỉ nhận, ghi vào ring `Audio_v1` của profile để Capture Card ảo / TP Audio Router / bản ghi MP4 dùng. Tắt `stream_audio` của Sunshine để không lẫn tiếng hệ thống; Máy 2 không thu âm thanh cục bộ. Lưu ý: nên cập nhật cả 2 máy lên v2.3.0.
+- **Kiểm thử:** `cargo test --bin LANStream` 119 pass (6 ignored live), đã chạy live loopback system/process, live mic webcam UGREEN, và live trọn luồng thu app PowerShell 440 Hz → trộn → TCP → ring SHM Máy 2 (peak 6000, metadata "Theo phần mềm: powershell.exe (PID 9740)").
+
 ## v2.2.0 — 28/12/2026 — Chọn P1/P2/P3, chọn GPU mã hoá, FPS 30/60 và webcam từ Máy 1
 
 - **Chọn P1/P2/P3 trên header:** badge tĩnh được thay bằng 3 nút P1/P2/P3; bấm sẽ mở cửa sổ profile tương ứng hoặc đưa cửa sổ đang chạy lên trước. P2/P3 vẫn chỉ thu, dùng settings/SHM/capture card riêng.

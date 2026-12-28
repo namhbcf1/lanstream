@@ -284,7 +284,10 @@ pub fn build_sunshine_config(opts: &SunshineConfigOpts) -> String {
         "upnp = disabled".to_owned(),
         "origin_web_ui_allowed = pc".to_owned(),
         "install_steam_audio_drivers = disabled".to_owned(),
-        "stream_audio = enabled".to_owned(),
+        // LANStream now captures and mixes audio on the sender (system or per-application
+        // loopback + denoised webcam mic) and sends it over its own PCM audio link, so
+        // Sunshine/Moonlight only carry video. The receiver writes PCM into Audio_v1 SHM.
+        "stream_audio = disabled".to_owned(),
         "dd_configuration_option = disabled".to_owned(),
         "dd_resolution_option = disabled".to_owned(),
         "dd_refresh_rate_option = disabled".to_owned(),
@@ -1802,6 +1805,7 @@ mod tests {
 
         assert!(win10_nv.contains("capture = ddx\n"));
         assert!(win10_nv.contains("encoder = nvenc\n"));
+        assert!(win10_nv.contains("stream_audio = disabled\n"));
         assert!(win10_nv.contains("fec_percentage = 10\n"));
         assert!(win10_nv.contains("min_threads = 4\n"));
         assert!(win10_nv.contains("nvenc_preset = 1\n"));

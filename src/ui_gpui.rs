@@ -233,6 +233,18 @@ fn short_camera_label(name: &str) -> String {
     }
 }
 
+fn short_app_label(name: &str) -> String {
+    let trimmed = name.trim();
+    let count = trimmed.chars().count();
+    if count <= 22 {
+        trimmed.to_owned()
+    } else {
+        let mut out: String = trimmed.chars().take(21).collect();
+        out.push('…');
+        out
+    }
+}
+
 // ── Entry point ──────────────────────────────────────────────────────────────
 pub(crate) fn run(title: &str, cli: CliArgs) {
     let title = title.to_owned();
@@ -291,6 +303,7 @@ struct LanStreamView {
     ip_input: Entity<InputState>,
     record_path_input: Entity<InputState>,
     show_logs: bool,
+    apps_open: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -353,6 +366,7 @@ impl LanStreamView {
             ip_input,
             record_path_input,
             show_logs: false,
+            apps_open: false,
             _subs: subs,
         }
     }
@@ -1230,7 +1244,7 @@ impl LanStreamView {
     /// Receiver-side webcam status (read-only): the camera belongs to Máy 1 (sender)
     /// and arrives over LAN; Máy 2 never opens a local camera.
     fn webcam_card(&self, m: &ViewModel) -> Div {
-        let (tone, status) = if !m.receiver_active && !m.receiver_busy {
+        let (cam_tone, cam_status) = if !m.receiver_active && !m.receiver_busy {
             (
                 Tone::Neutral,
                 "Tự nhận webcam từ Máy 1 khi bắt đầu Nhận".to_owned(),
@@ -1246,7 +1260,22 @@ impl LanStreamView {
                 ),
             )
         } else {
-            (Tone::Warn, "Đang chờ webcam từ Máy 1...".to_owned())
+            (Tone::Neutral, "Đang chờ webcam từ Máy 1...".to_owned())
+        };
+        let (audio_tone, audio_status) = if !m.receiver_active && !m.receiver_busy {
+            (
+                Tone::Neutral,
+                "Tự nhận âm thanh từ Máy 1 khi bắt đầu Nhận".to_owned(),
+            )
+        } else if m.remote_audio_active {
+            (
+                Tone::Ok,
+                m.remote_audio_status
+                    .clone()
+                    .unwrap_or_else(|| "Đang nhận âm thanh từ Máy 1".to_owned()),
+            )
+        } else {
+            (Tone::Neutral, "Đang chờ âm thanh từ Máy 1...".to_owned())
         };
         card()
             .p(px(14.))
@@ -1258,20 +1287,36 @@ impl LanStreamView {
                     .gap(px(8.))
                     .min_w(px(0.))
                     .child(section_title("Webcam từ Máy 1"))
-                    .child(dot(tone, 7.))
+                    .child(dot(cam_tone, 7.))
                     .child(
                         div()
                             .text_size(px(12.5))
                             .text_color(c(TEXT_2))
                             .truncate()
-                            .child(status),
+                            .child(cam_status),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_w(px(0.))
+                    .child(section_title("Âm thanh từ Máy 1"))
+                    .child(dot(audio_tone, 7.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(c(TEXT_2))
+                            .truncate()
+                            .child(audio_status),
                     ),
             )
             .child(
                 div()
                     .text_size(px(11.5))
                     .text_color(c(FAINT))
-                    .child("Máy 2 chỉ nhận hình webcam do Máy 1 gửi kèm luồng; không dùng webcam của máy này, không lấy tiếng."),
+                    .child("Máy 2 chỉ nhận hình webcam + nguồn tiếng Máy 1 chọn (cả máy hoặc theo phần mềm, kèm mic webcam đã lọc ồn); không dùng webcam/mic của máy này."),
             )
     }
 
@@ -1282,6 +1327,7 @@ impl LanStreamView {
             .flex_col()
             .flex_1()
             .min_w(px(0.))
+            .min_h(px(0.))
             .gap(px(14.))
             .child(self.source_card(m))
             .child(self.control_card(m))
@@ -1290,6 +1336,7 @@ impl LanStreamView {
             .flex()
             .flex_col()
             .flex_none()
+            .min_h(px(0.))
             .w(px(392.))
             .gap(px(14.))
             .child(self.settings_card(m, locked))
@@ -1328,7 +1375,229 @@ impl LanStreamView {
             )
     }
 
-    fn sender_view(&self, m: &ViewModel) -> AnyElement {
+    /// Sender audio source (all system audio vs one app) + webcam mic mute/voice-only toggle.
+    fn sender_audio_card(&self, m: &ViewModel, cx: &mut Context<Self>) -> Div {
+        let locked = m.sender_active || m.sender_busy;
+        let mode_seg = seg(vec![
+            self.opt(
+                "aud-sys",
+                "Cả máy",
+                m.audio_send_mode != "app",
+                locked,
+                UiAction::SetAudioSendMode("system".to_owned()),
+            ),
+            self.opt(
+                "aud-app",
+                "Theo phần mềm",
+                m.audio_send_mode == "app",
+                locked,
+                UiAction::SetAudioSendMode("app".to_owned()),
+            ),
+        ]);
+        let mut el = card().p(px(14.)).gap(px(8.)).child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(section_title("Âm thanh gửi (Máy 1)"))
+                .child(mode_seg),
+        );
+        if m.audio_send_mode == "app" {
+            let selected_row = m
+                .audio_apps
+                .iter()
+                .find(|a| a.exe.eq_ignore_ascii_case(m.audio_app_exe.trim()));
+            let selected_label = if m.audio_app_exe.trim().is_empty() {
+                "Chọn phần mềm...".to_owned()
+            } else if let Some(row) = selected_row {
+                if row.pid > 0 {
+                    format!("{} · {} · PID {}", row.label, row.exe, row.pid)
+                } else {
+                    format!("{} · {}", row.label, row.exe)
+                }
+            } else {
+                format!("{} · {}", m.audio_app_label, m.audio_app_exe)
+            };
+            let open = self.apps_open && !locked;
+            el = el.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        Button::new("audio-app-dropdown")
+                            .label(format!("{selected_label}  ▾"))
+                            .small()
+                            .rounded(px(8.))
+                            .flex_1()
+                            .disabled(locked)
+                            .when(open, |b| b.primary())
+                            .when(!open, |b| b.secondary())
+                            .on_click(cx.listener(
+                                |this, _: &ClickEvent, _: &mut Window, cx| {
+                                    this.apps_open = !this.apps_open;
+                                    if this.apps_open {
+                                        this.app
+                                            .borrow_mut()
+                                            .apply_action(UiAction::RefreshAudioApps);
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(
+                        Button::new("audio-app-refresh")
+                            .label("Quét lại")
+                            .small()
+                            .rounded(px(8.))
+                            .secondary()
+                            .disabled(locked)
+                            .on_click(click(&self.app, UiAction::RefreshAudioApps)),
+                    ),
+            );
+            if open {
+                let mut list = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .p(px(6.))
+                    .rounded(px(10.))
+                    .bg(c(SURFACE_2))
+                    .border_1()
+                    .border_color(c(BORDER))
+                    .w_full();
+                if m.audio_apps.is_empty() {
+                    list = list.child(
+                        div()
+                            .px(px(6.))
+                            .py(px(6.))
+                            .text_size(px(12.))
+                            .text_color(c(MUTED))
+                            .child("Chưa có app/game nào đang chạy — mở app rồi thử lại."),
+                    );
+                } else {
+                    let shown: Vec<_> = m.audio_apps.iter().take(8).collect();
+                    let mut idx = 0usize;
+                    for app in shown {
+                        let active = app.exe.eq_ignore_ascii_case(m.audio_app_exe.trim());
+                        let label = if app.pid > 0 {
+                            format!(
+                                "{} · {} · PID {}",
+                                short_app_label(&app.label),
+                                app.exe,
+                                app.pid
+                            )
+                        } else {
+                            format!("{} · {}", short_app_label(&app.label), app.exe)
+                        };
+                        let exe = app.exe.clone();
+                        let app_label = app.label.clone();
+                        list = list.child(
+                            Button::new(format!("audio-app-{idx}"))
+                                .label(label)
+                                .small()
+                                .rounded(px(8.))
+                                .w_full()
+                                .when(active, |b| b.primary())
+                                .when(!active, |b| b.ghost())
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _: &mut Window, cx| {
+                                        this.apps_open = false;
+                                        this.app.borrow_mut().apply_action(
+                                            UiAction::SelectAudioApp {
+                                                exe: exe.clone(),
+                                                label: app_label.clone(),
+                                            },
+                                        );
+                                        cx.notify();
+                                    },
+                                )),
+                        );
+                        idx += 1;
+                    }
+                    if m.audio_apps.len() > 8 {
+                        list = list.child(
+                            div()
+                                .px(px(6.))
+                                .text_size(px(11.))
+                                .text_color(c(FAINT))
+                                .child(format!("+{} app khác", m.audio_apps.len() - 8)),
+                        );
+                    }
+                }
+                el = el.child(list);
+            }
+            el = el.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(c(FAINT))
+                    .child("Máy 2 chỉ nhận đúng tiếng của phần mềm được chọn."),
+            );
+        } else {
+            el = el.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(c(FAINT))
+                    .child("Gửi toàn bộ âm thanh đang phát trên Máy 1 (game, Chrome, TikTok...)."),
+            );
+        }
+        let mic_caption = if !m.webcam_available {
+            "Không có webcam trên máy gửi".to_owned()
+        } else if m.webcam_mic_enabled {
+            "RNNoise + VAD tự lọc ồn, chỉ giữ giọng nói; tắt để mute mic webcam.".to_owned()
+        } else {
+            "Mic webcam đang tắt (mute).".to_owned()
+        };
+        el = el.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(c(TEXT_2))
+                                .child("Tiếng webcam (tự lọc ồn, chỉ giọng nói)"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(c(FAINT))
+                                .truncate()
+                                .child(mic_caption),
+                        ),
+                )
+                .child(
+                    Switch::new("webcam-mic-switch")
+                        .checked(m.webcam_mic_enabled && m.webcam_available)
+                        .disabled(!m.webcam_available)
+                        .on_change(switch(&self.app, UiAction::ToggleWebcamMic)),
+                ),
+        );
+        let status = if m.audio_send_active && !m.audio_send_summary.is_empty() {
+            format!("Đang gửi: {}", m.audio_send_summary)
+        } else {
+            "Máy 2 chỉ nhận đúng nguồn tiếng đã chọn ở Máy 1.".to_owned()
+        };
+        el.child(
+            div()
+                .text_size(px(11.))
+                .text_color(c(FAINT))
+                .truncate()
+                .child(status),
+        )
+    }
+
+    fn sender_view(&self, m: &ViewModel, cx: &mut Context<Self>) -> AnyElement {
         let scoped = m.slot != 1;
         let (tone, title, sub) = if m.sender_active {
             let sub = if m.paired_count > 0 {
@@ -1450,10 +1719,12 @@ impl LanStreamView {
             .flex_col()
             .flex_1()
             .min_w(px(0.))
+            .min_h(px(0.))
             .gap(px(14.))
             .child(hero)
             .child(tiles)
-            .child(guide);
+            .child(guide)
+            .child(self.sender_audio_card(m, cx));
 
         // Settings column.
         let mut settings = card().child(section_title("Cài đặt"));
@@ -1686,7 +1957,14 @@ impl LanStreamView {
                 ),
         );
 
-        let right = div().flex().flex_col().flex_none().w(px(392.)).gap(px(14.)).child(settings);
+        let right = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .min_h(px(0.))
+            .w(px(392.))
+            .gap(px(14.))
+            .child(settings);
         div()
             .flex()
             .flex_1()
@@ -1808,7 +2086,7 @@ impl Render for LanStreamView {
             body = body.child(div().flex_none().px(px(22.)).pt(px(14.)).child(notices));
         }
         let content = match m.mode {
-            crate::TabMode::Sender => self.sender_view(&m),
+            crate::TabMode::Sender => self.sender_view(&m, cx),
             crate::TabMode::Receiver => self.receiver_view(&m),
         };
         body = body.child(
