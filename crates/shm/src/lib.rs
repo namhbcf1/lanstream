@@ -691,7 +691,18 @@ impl ShmVideoReader {
         self.with_buffered_nv12(0, f)
     }
 
-    pub fn with_buffered_nv12<R, F>(&self, lag: u64, mut f: F) -> Option<(u32, u32, u64, R)>
+    pub fn with_buffered_nv12<R, F>(&self, lag: u64, f: F) -> Option<(u32, u32, u64, R)>
+    where F: FnMut(&[u8], u32, u32) -> R {
+        self.read_nv12(lag, None, f)
+    }
+
+    /// Choose from the same sequence snapshot used to locate the ring slot.
+    pub fn with_next_nv12<R,F>(&self, previous:u64, f:F) -> Option<(u32,u32,u64,R)>
+    where F: FnMut(&[u8], u32, u32) -> R {
+        self.read_nv12(0, Some(previous), f)
+    }
+
+    fn read_nv12<R, F>(&self, lag: u64, previous: Option<u64>, mut f: F) -> Option<(u32, u32, u64, R)>
     where
         F: FnMut(&[u8], u32, u32) -> R,
     {
@@ -730,7 +741,13 @@ impl ShmVideoReader {
                 return None;
             }
             // A new stream may not yet contain enough history.
-            let selected = seq_before.saturating_sub(lag.min(3)).max(1);
+            let selected = match previous {
+                // Do not replay stale samples. The camera handles actual outages separately.
+                Some(last) if last == seq_before => return None,
+                Some(last) if last > 0 && last < seq_before => (last+1).max(seq_before.saturating_sub(3)),
+                Some(_) => seq_before,
+                None => seq_before.saturating_sub(lag.min(3)).max(1),
+            };
             let slot_idx = (selected as usize) % VIDEO_SLOT_COUNT;
             let slot_offset = HEADER_BYTES + slot_idx * MAX_SLOT_BYTES;
             if slot_offset + bytes > self.map.size {
@@ -2090,6 +2107,27 @@ mod tests {
             .3;
         assert_eq!(clean[y0 * vw as usize + x], 80);
         assert_eq!(clean[uv_off], 128);
+    }
+
+    #[test]
+    fn camera_reads_each_sequence_once_and_bounds_backlog() {
+        let name = format!("Local\\LANStream_Test_Queue_{}", std::process::id());
+        let writer = ShmVideoWriter::open_named(&name).unwrap();
+        let reader = ShmVideoReader::open_named(&name).unwrap();
+        let publish = |v:u8| {
+            let y=[v;64];
+            let uv=[128;32];
+            assert!(unsafe { writer.write_nv12_planes(8,8,60,y.as_ptr(),8,uv.as_ptr(),8) });
+        };
+        let next=|last| reader.with_next_nv12(last,|data,_,_|data[0]).map(|(_,_,seq,y)|(seq,y));
+        publish(1);
+        assert_eq!(next(0),Some((1,1)));
+        assert_eq!(next(1),None);
+        for n in 2..=5 {publish(n);}
+        for n in 2..=5 {assert_eq!(next(n-1),Some((n,n as u8)));}
+        for n in 6..=14 {publish(n);}
+        assert_eq!(next(5),Some((11,11)));
+        assert_eq!(next(14),None);
     }
 
     #[test]

@@ -903,6 +903,7 @@ unsafe fn run_video_push_loop(
     let mut last_seq: u64 = 0;
     let mut smooth = FrameReserve::default();
     let mut effect_rest=0u32;
+    let video_timer = HighResTimer::new();
     let mut next_due = start_qpc;
     let mut last_push_qpc: i64 = 0;
     let mut last_rt_start: i64 = -interval_100ns;
@@ -913,7 +914,7 @@ unsafe fn run_video_push_loop(
     while !stop_flag.load(Ordering::Acquire) {
         if frame_idx > 0 {
             if smooth.lag > 0 {
-                if !pace_until_qpc(next_due, freq, &stop_flag) { break; }
+                if !pace_until_qpc_with_timer(next_due, freq, &stop_flag, video_timer.as_ref()) { break; }
             } else if let Some(ref ev) = frame_ev {
 
                 let wait_start = qpc_now();
@@ -953,15 +954,34 @@ unsafe fn run_video_push_loop(
                 let due_qpc = start_qpc
                     + (((frame_idx as i128) * (interval_100ns as i128) * (freq as i128))
                         / 10_000_000i128) as i64;
-                if !pace_until_qpc(due_qpc, freq, &stop_flag) {
+                if !pace_until_qpc_with_timer(due_qpc, freq, &stop_flag, video_timer.as_ref()) {
                     break;
                 }
             }
 
             if last_push_qpc > 0 {
                 let earliest = last_push_qpc + min_gap_qpc;
-                if qpc_now() < earliest && !pace_until_qpc(earliest, freq, &stop_flag) {
+                if qpc_now() < earliest && !pace_until_qpc_with_timer(earliest, freq, &stop_flag, video_timer.as_ref()) {
                     break;
+                }
+            }
+        }
+
+        // A missed event is not a new picture. Wait without holding the allocator
+        // or a shared-memory slice. Retain the existing freeze/standby policy on outage.
+        if last_seq != 0 {
+            if let Some(ref reader) = shm {
+                let mut starved = false;
+                loop {
+                    if stop_flag.load(Ordering::Acquire) {return;}
+                    let tel=reader.peek_telemetry();
+                    if !tel.active || tel.seq != last_seq {break;}
+                    if qpc_now().saturating_sub(last_live_qpc) >= freq/4 {break;}
+                    if !starved {
+                        smooth.note_late();
+                        starved=true;
+                    }
+                    if let Some(ref event)=frame_ev {event.wait_ms(2);} else {Sleep(1);}
                 }
             }
         }
@@ -978,14 +998,14 @@ unsafe fn run_video_push_loop(
             let dst = std::slice::from_raw_parts_mut(ptr, frame_bytes);
             let now_q = qpc_now();
             last_push_qpc = now_q;
-            next_due = if smooth.lag == 0 || now_q.saturating_sub(next_due) > interval_qpc / 2 {
+            next_due = if smooth.lag == 0 || now_q.saturating_sub(next_due) > interval_qpc * 3 {
                 now_q + interval_qpc
             } else { next_due + interval_qpc };
             let live_write = shm.as_ref().and_then(|r| {
                 let tel = r.peek_telemetry();
-                let lag = smooth.select(tel.active, tel.seq, last_seq);
-                r.set_reserve(lag);
-                r.with_buffered_nv12(lag, |nv12_slice, sw, sh| {
+                smooth.select(tel.active, tel.seq, last_seq);
+                let prev=if (tel.width,tel.height)==(last_w,last_h) {last_seq} else {0};
+                let frame=r.with_next_nv12(prev, |nv12_slice, sw, sh| {
                     let len=write_nv12_into_output(nv12_slice, sw, sh, &fmt, dst);
                     if effect_rest>0 {effect_rest-=1;}
                     else if (sw,sh,fmt.width,fmt.height)==(1920,1080,1920,1080) && len>0 {
@@ -995,7 +1015,21 @@ unsafe fn run_video_push_loop(
                         if qpc_now()-begin>freq/400 {effect_rest=180;}
                     }
                     len
-                })
+                });
+                if let Some((_,_,seq,_))=frame {
+                    let reserve=tel.seq.saturating_sub(seq).min(3);
+                    smooth.lag=smooth.lag.max(reserve);
+                    // Catch up within the minimum inter-frame gap after a scheduling stall.
+                    // Once close to the writer, return to the normal frame period.
+                    if reserve >= 2 {
+                        let correction=interval_qpc * (reserve as i64 - 1) / 12;
+                        next_due=(next_due-correction).max(now_q+min_gap_qpc);
+                    }
+                    r.set_reserve(reserve);
+                } else {
+                    r.set_reserve(0);
+                }
+                frame
             });
             let is_live = live_write.is_some();
             let actual_len = if let Some((sw, sh, seq, written)) = live_write {
@@ -3647,6 +3681,10 @@ mod tests {
 #[derive(Default)]
 struct FrameReserve { lag: u64, misses: u32, window: u32, stable: u32 }
 impl FrameReserve {
+    fn note_late(&mut self) {
+        self.misses = self.misses.saturating_add(1);
+        self.stable = 0;
+    }
     fn select(&mut self, active: bool, newest: u64, previous: u64) -> u64 {
         if !active || previous == 0 || newest < previous {
             *self = Self::default();
@@ -3672,9 +3710,9 @@ impl FrameReserve {
             self.lag = self.lag.saturating_sub(1);
             self.stable = 0;
         }
-        // Hold one frame to fill a newly requested reserve. Requiring two fresh
-        // frames here prevented the queue from ever filling on a steady 60 Hz input.
-        self.lag.min(available)
+        // Never select the frame just delivered. Build reserve only from a
+        // burst of queued frames, not by replaying the last sample.
+        self.lag.min(available.saturating_sub(1))
     }
 }
 #[test]
@@ -3682,8 +3720,23 @@ fn automatic_video_reserve_bounds_delay_and_recovers() {
     let mut b = FrameReserve::default();
     for _ in 0..10 { assert_eq!(b.select(true, 50, 50),0); }
     assert_eq!(b.select(true, 55, 50),3);
-    assert_eq!(b.select(true, 51, 50),1);
+    assert_eq!(b.select(true, 51, 50),0);
     for _ in 0..1800 {b.select(true, 55, 50);}
     assert_eq!(b.lag,0);
     assert_eq!(b.select(true, 2, 50),0);
+}
+
+
+#[test]
+fn every_fresh_frame_advances_even_when_reserve_grows() {
+    let mut buffer=FrameReserve::default();
+    let mut previous=100;
+    for newest in [101,102,103,105,106,107,110,111,112,113,114] {
+        buffer.note_late();
+        let lag=buffer.select(true,newest,previous);
+        assert!(newest-lag>previous);
+        assert!(lag<=3);
+        previous=newest-lag;
+    }
+    assert_eq!(buffer.select(true,1,previous),0);
 }

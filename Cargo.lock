@@ -3903,7 +3903,7 @@ dependencies = [
 
 [[package]]
 name = "lanstream"
-version = "2.4.1"
+version = "2.4.2"
 dependencies = [
  "cpal",
  "gpui-kit",
