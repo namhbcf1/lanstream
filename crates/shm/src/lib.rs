@@ -183,7 +183,10 @@ pub struct VideoShmHeader {
     pub fps: AtomicU32,
     pub format: AtomicU32,
     pub frame_ts_100ns: AtomicU64,
-    pub reserved: [u64; 2],
+    pub source_width: AtomicU32,
+    pub motion: AtomicU32,
+    pub reserve: AtomicU32,
+    pub gpu_scale: AtomicU32,
 }
 
 pub const VCAM_MUTE_TIMEOUT_MS: u64 = 2_500;
@@ -230,6 +233,10 @@ pub struct VideoTelemetry {
     pub height: u32,
     pub fps: u32,
     pub seq: u64,
+    pub source_width: u32,
+    pub motion: u32,
+    pub reserve: u32,
+    pub gpu_scale: bool,
 }
 
 struct ShmMapping {
@@ -479,6 +486,12 @@ pub struct ShmVideoWriter {
 }
 
 impl ShmVideoWriter {
+    pub fn set_source(&self,width:u32,motion:u32,gpu:bool) {
+        let hdr=self.header();
+        hdr.source_width.store(width,Ordering::Relaxed);
+        hdr.motion.store(motion,Ordering::Relaxed);
+        hdr.gpu_scale.store(gpu as u32,Ordering::Relaxed);
+    }
     pub fn open_default() -> Result<Self, String> {
         let slot = profile_slot();
         let name = default_object_name(VIDEO_SHM_NAME);
@@ -626,6 +639,9 @@ pub struct ShmVideoReader {
 }
 
 impl ShmVideoReader {
+    pub fn set_reserve(&self,frames:u64) {
+        self.header().reserve.store(frames.min(3) as u32,Ordering::Relaxed);
+    }
     pub fn open_default() -> Result<Self, String> {
         let name = default_object_name(VIDEO_SHM_NAME);
         Self::open_named(&name)
@@ -660,6 +676,10 @@ impl ShmVideoReader {
             height: hdr.height.load(Ordering::Acquire),
             fps: hdr.fps.load(Ordering::Acquire),
             seq,
+            source_width: hdr.source_width.load(Ordering::Relaxed),
+            motion: hdr.motion.load(Ordering::Relaxed),
+            reserve: hdr.reserve.load(Ordering::Relaxed),
+            gpu_scale: hdr.gpu_scale.load(Ordering::Relaxed)!=0,
         }
     }
 

@@ -1,9 +1,9 @@
 diff --git a/src/live_rate.h b/src/live_rate.h
 new file mode 100644
-index 0000000..4400eec
+index 0000000..eeea605
 --- /dev/null
 +++ b/src/live_rate.h
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,52 @@
 +#pragma once
 +#include <algorithm>
 +#include <atomic>
@@ -12,15 +12,18 @@ index 0000000..4400eec
 +struct LiveRate {
 +  using clock = std::chrono::steady_clock;
 +  std::atomic<int> target{0}, applied{0};
++  std::atomic<int> parity{0};
++  int stable=0;
 +  int budget=0, overhead=0, clean=0, cooldown=0, damage=0;
 +  clock::time_point next{}, report{};
 +  void start(int requested,int initial) {
 +    if(requested<18000 || requested>60000 || initial<=0) return;
++    parity=20;
 +    budget=requested;
 +    overhead=requested*8/10-initial;
 +    target=initial;
 +  }
-+  // Control thread only. Budget includes 20 percent FEC and control overhead.
++  // Control thread only. Budget includes variable FEC and control overhead.
 +  void tick(unsigned rtt,unsigned jitter,int damaged) {
 +    if(!budget) return;
 +    bool severe=damaged>=2 || rtt>=65 || jitter>=18;
@@ -36,7 +39,18 @@ index 0000000..4400eec
 +        if(++clean>=5) { budget=std::min(60000,budget+2000); clean=0; }
 +      } else clean=0;
 +    }
-+    target.store(budget*8/10-overhead,std::memory_order_relaxed);
++    // More parity only for actual loss, never in response to queueing alone.
++    int fec=parity.load(std::memory_order_relaxed);
++    if (damaged>0) {
++      stable=0;
++      fec=std::min(30,fec+(damaged>=2?6:3));
++    } else if(rtt<22 && jitter<=5) {
++      if(++stable>=12) {fec=std::max(12,fec-2);stable=0;}
++    } else stable=0;
++    // Preserve the packet budget when increasing redundancy. Keep the 48M encoder cap.
++    int video=std::clamp(budget*96/(100+fec)-overhead,10000,48000);
++    target.store(video,std::memory_order_relaxed);
++    parity.store(fec,std::memory_order_relaxed);
 +  }
 +};
 +int live_target(void*);
@@ -127,7 +141,7 @@ index c7135dd..aa05e9f 100644
        // traffic doesn't exceed the user's selected bitrate when the FEC shards are included.
        if (config::stream.fec_percentage <= 80) {
 diff --git a/src/stream.cpp b/src/stream.cpp
-index 1291c9c..851f1ba 100644
+index 1291c9c..5fdb3a4 100644
 --- a/src/stream.cpp
 +++ b/src/stream.cpp
 @@ -28,6 +28,7 @@ extern "C" {
@@ -202,19 +216,29 @@ index 1291c9c..851f1ba 100644
 +              if (session->startup_samples) {
 +                --session->startup_samples; // Allow decoder setup and first ENet ACKs to settle.
 +              } else if (peer->lastReceiveTime) {
-+                rate.tick(peer->roundTripTime,peer->roundTripTimeVariance,rate.damage/4);
++                rate.tick(peer->roundTripTime,peer->roundTripTimeVariance,(rate.damage+3)/4);
 +              }
 +              rate.next=now+1s;
 +              rate.damage=0;
 +              int applied=rate.applied.load();
 +              if (applied>0) {
-+                BOOST_LOG(info) << "LS_ABR " << session->control.expected_peer_address << " " << (applied+rate.overhead)*10/8 << " " << applied << " " << session->launch_session_id << " ";
++                BOOST_LOG(info) << "LS_ABR " << session->control.expected_peer_address << " " << rate.budget << " " << applied << " " << session->launch_session_id << " fec=" << rate.parity.load();
 +              }
 +            }
              auto &feedback_queue = session->control.feedback_queue;
              while (feedback_queue->peek()) {
                auto feedback_msg = feedback_queue->pop();
-@@ -2318,6 +2354,7 @@ namespace stream {
+@@ -1596,6 +1632,9 @@ namespace stream {
+       }
+
+       auto fecPercentage = config::stream.fec_percentage;
++      if (int parity=session->rate.parity.load(std::memory_order_relaxed)) {
++        fecPercentage=parity;
++      }
+
+       // Insert space for packet headers
+       auto blocksize = session->config.packetsize + MAX_RTP_HEADER_SIZE;
+@@ -2318,6 +2357,7 @@ namespace stream {
        session->input_session_id = launch_session.client_cert.empty() ? launch_session.unique_id : launch_session.client_cert;
  
        session->config = config;

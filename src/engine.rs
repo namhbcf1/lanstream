@@ -1519,6 +1519,7 @@ impl ReceiverSession {
             let mut active_audio = initial_audio;
             let mut use_sw_decode = opts.force_software_decoder;
             let mut stream_attempt: u32 = 0;
+            let mut qhd_failed = false;
 
             loop {
                 if sup_stop.load(Ordering::Relaxed) {
@@ -1539,10 +1540,13 @@ impl ReceiverSession {
 
                 let link=crate::quality::Monitor::start(&active_host,opts.bitrate_kbps);
                 if sup_stop.load(Ordering::Relaxed){break;}
+                let qhd = link.qhd && !use_sw_decode && !qhd_failed &&
+                    (opts.width,opts.height,opts.fps) == (1920,1080,60);
+                let (width,height) = if qhd { (2560,1440) } else { (opts.width,opts.height) };
                 let args = build_moonlight_stream_args(
                     &host_target,
-                    opts.width,
-                    opts.height,
+                    width,
+                    height,
                     opts.fps,
                     link.kbps,
                     &opts.display_mode,
@@ -1585,8 +1589,8 @@ impl ReceiverSession {
                 let dec_log = if use_sw_decode { "CPU Đa luồng" } else { "GPU D3D11VA" };
                 on_log(format!(
                     "Bật {mode_log} ({}x{} @ {} FPS | {} Mbps | {} | {dec_log}) -> Âm thanh: {active_audio}",
-                    opts.width,
-                    opts.height,
+                    width,
+                    height,
                     opts.fps,
                     link.kbps / 1000,
                     opts.video_codec
@@ -1628,8 +1632,8 @@ impl ReceiverSession {
                                 format!(
                                     "Moonlight receiver PID {} started ({}x{} @ {} FPS bitrate_kbps={} codec={} decoder={})",
                                     pid,
-                                    opts.width,
-                                    opts.height,
+                                    width,
+                                    height,
                                     opts.fps,
                                     link.kbps,
                                     opts.video_codec,
@@ -1642,8 +1646,8 @@ impl ReceiverSession {
                                 format!(
                                     "Moonlight receiver PID {} restarted after reconnect ({}x{} @ {} FPS bitrate_kbps={} codec={} decoder={})",
                                     pid,
-                                    opts.width,
-                                    opts.height,
+                                    width,
+                                    height,
                                     opts.fps,
                                     link.kbps,
                                     opts.video_codec,
@@ -1662,14 +1666,24 @@ impl ReceiverSession {
                                 pid,
                                 lanstream_shm::json_escape_str(&active_host.ip),
                                 opts.virtual_capture_card,
-                                opts.width,
-                                opts.height,
+                                width,
+                                height,
                                 opts.fps,
                                 link.kbps
                             ),
                         );
 
+                        let mut qhd_started=false;
                         loop {
+                            if qhd && !qhd_started {
+                                qhd_started=lanstream_shm::peek_default_video_telemetry().active;
+                                if !qhd_started && opts.auto_reconnect && spawn_started.elapsed()>Duration::from_secs(15) {
+                                    on_log("Chưa có hình 2K sau 15 giây, thử lại ở 1080p60.".to_owned());
+                                    let _=child.kill();
+                                    let _=child.wait();
+                                    break;
+                                }
+                            }
                             if sup_stop.load(Ordering::Relaxed) {
                                 let _ = child.kill();
                                 let _ = child.wait();
@@ -1682,6 +1696,7 @@ impl ReceiverSession {
                             thread::sleep(Duration::from_millis(250));
                         }
 
+                        if qhd && !qhd_started { qhd_failed=true; }
                         w_stop.store(true, Ordering::Relaxed);
                         let _ = w_thread.join();
                         lanstream_shm::mark_all_shm_stopped();
@@ -1694,7 +1709,7 @@ impl ReceiverSession {
                     }
                 }
 
-                if !sup_stop.load(Ordering::Relaxed) && !use_sw_decode && exited_early {
+                if !sup_stop.load(Ordering::Relaxed) && !qhd && !use_sw_decode && exited_early {
                     let diag_tail = fs::read(&diag_path)
                         .ok()
                         .and_then(|bytes| {

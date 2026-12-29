@@ -10,3 +10,6 @@ crate-type = ["cdylib"]
 
 [dependencies]
 lanstream_shm = { path = "../shm" }
+
+[build-dependencies]
+cc = "1"

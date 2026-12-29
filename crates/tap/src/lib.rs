@@ -214,7 +214,9 @@ thread_local! {
     static IN_WINDOW_HOOK: Cell<bool> = const { Cell::new(false) };
 }
 
+mod ultra;
 struct TapVideoState {
+    ultra: ultra::Scaler,
     writer: Option<ShmVideoWriter>,
     sw_frame: *mut AVFrameRaw,
     scratch_y: Vec<u8>,
@@ -249,6 +251,7 @@ fn with_packet_writer<F: FnOnce(&ShmPacketWriter)>(f: F) {
 fn with_video_state<F: FnOnce(&mut TapVideoState)>(f: F) {
     let lock = VIDEO_STATE.get_or_init(|| {
         Mutex::new(TapVideoState {
+            ultra: ultra::Scaler::default(),
             writer: ShmVideoWriter::open_default().ok(),
             sw_frame: null_mut(),
             scratch_y: Vec::new(),
@@ -497,6 +500,11 @@ unsafe fn init_avutil_ptrs() {
     let h_avutil = GetModuleHandleW(AVUTIL_W.as_ptr());
     if h_avutil.is_null() {
         return;
+    }
+    let pix = GetProcAddress(h_avutil, b"av_get_pix_fmt\0".as_ptr());
+    if !pix.is_null() {
+        let lookup: extern "C" fn(*const u8)->i32=std::mem::transmute(pix);
+        ultra::D3D.store(lookup(b"d3d11\0".as_ptr()),Ordering::Release);
     }
     let p_alloc = GetProcAddress(h_avutil, b"av_frame_alloc\0".as_ptr()) as usize;
     let p_unref = GetProcAddress(h_avutil, b"av_frame_unref\0".as_ptr()) as usize;
@@ -1181,7 +1189,7 @@ unsafe fn process_software_avframe(state: &mut TapVideoState, f: &AVFrameRaw, fp
     match f.format {
         AV_PIX_FMT_NV12 => {
             if !f.data[0].is_null() && !f.data[1].is_null() && f.linesize[0] > 0 && f.linesize[1] > 0 {
-                let ok = writer.write_nv12_planes(
+                let ok = state.ultra.submit(writer,
                     w,
                     h,
                     fps,
@@ -1212,7 +1220,7 @@ unsafe fn process_software_avframe(state: &mut TapVideoState, f: &AVFrameRaw, fp
                     f.linesize[2] as usize,
                     &mut state.scratch_uv,
                 );
-                let ok = writer.write_nv12_planes(w, h, fps, yp, ys, uvp, uvs);
+                let ok = state.ultra.submit(writer,w, h, fps, yp, ys, uvp, uvs);
                 note_first_video_frame(ok, w, h, fps, f.format);
             }
         }
@@ -1236,7 +1244,7 @@ unsafe fn process_software_avframe(state: &mut TapVideoState, f: &AVFrameRaw, fp
                     &mut state.scratch_y,
                     &mut state.scratch_uv,
                 );
-                let ok = writer.write_nv12_planes(w, h, fps, yp, ys, uvp, uvs);
+                let ok = state.ultra.submit(writer,w, h, fps, yp, ys, uvp, uvs);
                 note_first_video_frame(ok, w, h, fps, f.format);
             }
         }
@@ -1259,7 +1267,7 @@ unsafe fn process_software_avframe(state: &mut TapVideoState, f: &AVFrameRaw, fp
                     f.linesize[2] as usize,
                     &mut state.scratch_uv,
                 );
-                let ok = writer.write_nv12_planes(w, h, fps, yp, ys, uvp, uvs);
+                let ok = state.ultra.submit(writer,w, h, fps, yp, ys, uvp, uvs);
                 note_first_video_frame(ok, w, h, fps, f.format);
             }
         }
@@ -1275,7 +1283,7 @@ unsafe fn process_software_avframe(state: &mut TapVideoState, f: &AVFrameRaw, fp
                     &mut state.scratch_y,
                     &mut state.scratch_uv,
                 );
-                let ok = writer.write_nv12_planes(w, h, fps, yp, ys, uvp, uvs);
+                let ok = state.ultra.submit(writer,w, h, fps, yp, ys, uvp, uvs);
                 note_first_video_frame(ok, w, h, fps, f.format);
             }
         }
@@ -1320,6 +1328,14 @@ unsafe fn tap_decoded_avframe(frame_ptr: *mut AVFrameRaw) {
             return;
         }
 
+        if f.width==2560 && f.height==1440 && f.format>=0 && f.format==ultra::D3D.load(Ordering::Acquire) {
+            if let Some(writer)=state.writer.as_ref() {
+                if state.ultra.gpu(writer,f.data[0],f.data[1] as usize) {
+                    note_first_video_frame(true,1920,1080,60,f.format);
+                    return;
+                }
+            }
+        }
         let alloc_addr = AVUTIL_FRAME_ALLOC.load(Ordering::Acquire);
         let unref_addr = AVUTIL_FRAME_UNREF.load(Ordering::Acquire);
         let xfer_addr = AVUTIL_HWFRAME_TRANSFER.load(Ordering::Acquire);

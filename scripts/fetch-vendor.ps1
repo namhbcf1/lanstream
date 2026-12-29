@@ -18,7 +18,7 @@ $needStreamer = $Force -or -not (Test-Path -LiteralPath $sunshineExe)
 
 function Install-LiveEncoder {
     $binary = Join-Path $PSScriptRoot 'abr/sunshine.exe'
-    $expected = '6AD217C92FE2CC1B20F5E9430629BB0089392CEEB33FD168D87F95F56AF1DB79'
+    $expected = '9D9BEA9517D9FA09C6CFBE7C0C1B76FF1DB6670FD9D958F085EC1C5CE4B8B95F'
     if ((Get-FileHash -LiteralPath $binary).Hash -ne $expected) { throw "Unexpected live encoder binary" }
     if ((Get-FileHash -LiteralPath $sunshineExe).Hash -ne $expected) {
         Copy-Item -LiteralPath $binary -Destination $sunshineExe -Force

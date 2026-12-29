@@ -1099,7 +1099,7 @@ impl LanStreamView {
 
         let mut card_el = card()
             .child(section_title("Cài đặt"))
-            .child(setting_row("Video LAN", div().text_color(c(TEXT)).child("1920 × 1080 · 60 FPS")))
+            .child(setting_row("Video LAN", div().text_color(c(TEXT)).child("2K tự động → 1080p60 Ultra")))
             .child(setting_row("Bitrate", div().text_color(c(TEXT)).child("Tự động theo kết nối")))
             .child(setting_row("Âm thanh", audio_value));
 

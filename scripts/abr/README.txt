@@ -7,4 +7,4 @@ cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DSUNSHINE_ASSETS_DIR=as
 ninja -C build -j5 sunshine
 strip -o sunshine.exe build/sunshine.exe
 g++ -std=c++20 -iquote src test.cpp -o test.exe
-LANSTREAM_ABR=1 enables per-session adaptation for LANStream (20 percent FEC).
+LANSTREAM_ABR=1 enables per-session adaptation for LANStream (12-30 percent per-stream FEC, initially 20 percent).

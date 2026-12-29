@@ -12,7 +12,11 @@ int main(){
     if(t==5) assert(rates[0].budget==38000 && rates[1].budget==18000 && rates[2].budget==30960);
     for(auto& r:rates){
       assert(r.budget>=18000 && r.budget<=60000);
-      assert(r.target.load()==r.budget*8/10-692);
+      int fec=r.parity.load();
+      assert(fec>=12 && fec<=30);
+      assert(r.target.load()==std::clamp(r.budget*96/(100+fec)-692,10000,48000));
+      if(t==5) assert(rates[2].parity.load()==23 && rates[0].parity.load()==20);
+      if(t==120) assert(fec==12);
       if(t==120) assert(r.budget==60000);
     }
     if(t==1 || t%5==0) std::cout<<t<<"s "<<rates[0].budget<<' '<<rates[1].budget<<' '<<rates[2].budget<<'\n';

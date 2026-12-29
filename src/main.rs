@@ -1432,6 +1432,10 @@ impl LanStreamApp {
                 return;
             }
         };
+        let display = self.sender_target_display();
+        let ultra = self.caps.hw.displays.iter().any(|d| d.device_name == display
+            && d.width >= 2560 && d.height >= 1440 && d.refresh_hz >= 59);
+        quality::QHD.store(ultra, std::sync::atomic::Ordering::Release);
         let audio_source = match self.resolve_audio_source() {
             Ok(s) => s,
             Err(e) => {
@@ -1636,7 +1640,7 @@ impl LanStreamApp {
             let nics = win_native::list_lan_interfaces();
             let local_kind = discovery::classify_ip_nic_kind(&target_host.ip, &nics);
             let mbps = link_mbps(local_kind, target_host.wifi);
-            let _ = tx.send(UiEvent::Log(format!("1080p60 · trần {mbps} Mbps · FEC 20% với máy gửi mới")));
+            let _ = tx.send(UiEvent::Log(format!("1080p60 Ultra · trần {mbps} Mbps · FEC tự động 12–30% với máy gửi mới")));
             let status_tx = tx.clone();
             let log_tx = tx.clone();
 
@@ -2330,7 +2334,8 @@ impl LanStreamApp {
             let t=&self.vcam_telemetry;
             quality::publish("lan",serde_json::json!({"video":t.active,"width":t.width,"height":t.height,
                 "fps":self.received_rate.measured,"audio":self.audio_client.as_ref().is_some_and(|c|c.is_connected()),
-                "connected":self.receiver_connected}));
+                "sourceWidth":t.source_width,"motion":t.motion,"reserveFrames":t.reserve,
+                "gpuScale":t.gpu_scale,"connected":self.receiver_connected}));
         }
         if let Some(notice) = &self.report_notice {
             if notice.expires_at_ms != 0 && now_ms >= notice.expires_at_ms {
@@ -2701,7 +2706,8 @@ impl LanStreamApp {
             vcam_active: self.vcam_telemetry.active,
             vcam_text: if self.vcam_telemetry.active {
                 format!(
-                    "{}×{} · {}",
+                    "{}{}×{} · {}",
+                    if self.vcam_telemetry.source_width == 2560 { "2K → " } else { "" },
                     self.vcam_telemetry.width,
                     self.vcam_telemetry.height,
                     self.received_rate.measured

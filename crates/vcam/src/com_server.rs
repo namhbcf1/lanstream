@@ -1,5 +1,7 @@
 #![allow(non_snake_case, non_camel_case_types, dead_code)]
 
+#[path="detail.rs"]
+mod detail;
 use crate::convert::{
     build_standby_nv12_640x360, write_nv12_into_output, PixelFormat, VideoOutFormat,
 };
@@ -900,6 +902,7 @@ unsafe fn run_video_push_loop(
     let mut frame_idx: i64 = 0;
     let mut last_seq: u64 = 0;
     let mut smooth = FrameReserve::default();
+    let mut effect_rest=0u32;
     let mut next_due = start_qpc;
     let mut last_push_qpc: i64 = 0;
     let mut last_rt_start: i64 = -interval_100ns;
@@ -975,14 +978,23 @@ unsafe fn run_video_push_loop(
             let dst = std::slice::from_raw_parts_mut(ptr, frame_bytes);
             let now_q = qpc_now();
             last_push_qpc = now_q;
-            next_due = if smooth.lag == 0 || now_q.saturating_sub(next_due) > interval_qpc {
+            next_due = if smooth.lag == 0 || now_q.saturating_sub(next_due) > interval_qpc / 2 {
                 now_q + interval_qpc
             } else { next_due + interval_qpc };
             let live_write = shm.as_ref().and_then(|r| {
                 let tel = r.peek_telemetry();
                 let lag = smooth.select(tel.active, tel.seq, last_seq);
+                r.set_reserve(lag);
                 r.with_buffered_nv12(lag, |nv12_slice, sw, sh| {
-                    write_nv12_into_output(nv12_slice, sw, sh, &fmt, dst)
+                    let len=write_nv12_into_output(nv12_slice, sw, sh, &fmt, dst);
+                    if effect_rest>0 {effect_rest-=1;}
+                    else if (sw,sh,fmt.width,fmt.height)==(1920,1080,1920,1080) && len>0 {
+                        let begin=qpc_now();
+                        detail::enhance(nv12_slice,dst,tel.motion);
+                        // Keep at least 14 ms for capture/encode if memory bandwidth is limited.
+                        if qpc_now()-begin>freq/400 {effect_rest=180;}
+                    }
+                    len
                 })
             });
             let is_live = live_write.is_some();
@@ -3660,7 +3672,9 @@ impl FrameReserve {
             self.lag = self.lag.saturating_sub(1);
             self.stable = 0;
         }
-        self.lag.min(available.saturating_sub(1))
+        // Hold one frame to fill a newly requested reserve. Requiring two fresh
+        // frames here prevented the queue from ever filling on a steady 60 Hz input.
+        self.lag.min(available)
     }
 }
 #[test]
@@ -3668,7 +3682,7 @@ fn automatic_video_reserve_bounds_delay_and_recovers() {
     let mut b = FrameReserve::default();
     for _ in 0..10 { assert_eq!(b.select(true, 50, 50),0); }
     assert_eq!(b.select(true, 55, 50),3);
-    assert_eq!(b.select(true, 51, 50),0);
+    assert_eq!(b.select(true, 51, 50),1);
     for _ in 0..1800 {b.select(true, 55, 50);}
     assert_eq!(b.lag,0);
     assert_eq!(b.select(true, 2, 50),0);

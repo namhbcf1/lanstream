@@ -14,6 +14,26 @@ use std::{
 };
 
 const SIZE: usize = 512 * 1024;
+pub static QHD: AtomicBool = AtomicBool::new(false);
+
+// A separate probe keeps 16/24-byte ABR replies compatible with older receivers.
+fn supports_qhd(socket: &UdpSocket) -> bool {
+    let mut request = [0u8; 16];
+    request[..8].copy_from_slice(b"LS6-PING");
+    request[12..].copy_from_slice(b"QHD?");
+    for _ in 0..2 {
+        let mut response = [0u8; 32];
+        if socket.send(&request).is_ok()
+            && socket.recv(&mut response).ok() == Some(16)
+            && response[..12] == request[..12]
+            && &response[12..16] == b"QHD!"
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn local(ip: IpAddr) -> bool {
     matches!(ip,IpAddr::V4(v) if v.is_private() || v.is_loopback() || v.is_link_local())
 }
@@ -85,6 +105,13 @@ pub fn echo(udp: &UdpSocket, peer: SocketAddr, data: &[u8]) -> bool {
         return false;
     }
     if local(peer.ip()) {
+        if data.ends_with(b"QHD?") && QHD.load(Ordering::Acquire) {
+            let mut reply = [0u8; 16];
+            reply[..12].copy_from_slice(&data[..12]);
+            reply[12..].copy_from_slice(b"QHD!");
+            let _ = udp.send_to(&reply, peer);
+            return true;
+        }
         if data.ends_with(b"ABR1") {
             if let Some((budget, video)) = current(peer.ip()) {
                 let mut response = [0u8; 24];
@@ -195,9 +222,79 @@ pub fn publish(name: &str, value: serde_json::Value) {
         let _ = std::fs::rename(tmp, dest);
     }
 }
+fn eligible(
+    cap: Option<f64>,
+    stats: (Option<f64>, Option<f64>, Option<f64>),
+    samples: usize,
+) -> bool {
+    samples >= 12
+        && cap.is_some_and(|c| c >= 95.)
+        && stats.0.is_some_and(|v| v < 32.)
+        && stats.1.is_some_and(|v| v <= 6.)
+        && stats.2 == Some(0.)
+}
+#[test]
+fn qhd_requires_stable_measured_link() {
+    let ok = (Some(4.), Some(2.), Some(0.));
+    assert!(eligible(Some(180.), ok, 12));
+    assert!(!eligible(Some(180.), ok, 2));
+    assert!(!eligible(None, ok, 12));
+    assert!(!eligible(Some(40.), ok, 12));
+    assert!(!eligible(Some(180.), (Some(4.), Some(8.), Some(0.)), 12));
+    assert!(!eligible(Some(180.), (Some(4.), Some(2.), Some(2.)), 12));
+}
+#[test]
+fn qhd_handshake_with_old_and_new_sender() {
+    for enabled in [false, true] {
+        let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        a.connect(b.local_addr().unwrap()).unwrap();
+        a.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        b.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        QHD.store(enabled, Ordering::Release);
+        let thread = thread::spawn(move || {
+            for _ in 0..if enabled { 1 } else { 2 } {
+                let mut data = [0; 16];
+                let (n, peer) = b.recv_from(&mut data).unwrap();
+                assert!(echo(&b, peer, &data[..n]));
+            }
+        });
+        assert_eq!(supports_qhd(&a), enabled);
+        thread.join().unwrap();
+    }
+    QHD.store(false, Ordering::Release);
+}
+pub fn headroom() -> bool {
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+        return true;
+    };
+    let dir = std::path::PathBuf::from(base).join("TPHealth");
+    for i in 1..=3 {
+        let p = dir.join(format!("tp{i}.json"));
+        if !p
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok()?.elapsed().ok())
+            .is_some_and(|age| age < Duration::from_secs(5))
+        {
+            continue;
+        }
+        if let Some(t) = std::fs::read(p)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        {
+            if t["live"] == true && t["hot"] == true {
+                return false;
+            }
+        }
+    }
+    true
+}
 pub struct Monitor {
     stop: Arc<AtomicBool>,
     pub kbps: u32,
+    pub qhd: bool,
 }
 impl Drop for Monitor {
     fn drop(&mut self) {
@@ -209,6 +306,7 @@ impl Monitor {
         let mut monitor = Self {
             stop: Arc::new(AtomicBool::new(false)),
             kbps: base,
+            qhd: false,
         };
         let Ok(ip) = host.ip.parse::<IpAddr>() else {
             return monitor;
@@ -236,8 +334,12 @@ impl Monitor {
             }
             thread::sleep(Duration::from_millis(12));
         }
-        let mbps = choose(base / 1000, cap, stats(&samples));
+        let link_stats = stats(&samples);
+        let capable =
+            eligible(cap, link_stats, samples.len()) && headroom() && supports_qhd(&socket);
+        let mbps = choose(if capable { 60 } else { base / 1000 }, cap, link_stats);
         monitor.kbps = mbps * 1000;
+        monitor.qhd = capable && mbps >= 45;
         let stop = monitor.stop.clone();
         thread::spawn(move || {
             let mut i = 12;
