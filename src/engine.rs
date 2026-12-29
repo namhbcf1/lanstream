@@ -1676,7 +1676,10 @@ impl ReceiverSession {
                         let mut qhd_started=false;
                         loop {
                             if qhd && !qhd_started {
-                                qhd_started=lanstream_shm::peek_default_video_telemetry().active;
+                                // Moonlight probes the decoder with a 720p sample before launch.
+                                let frame=lanstream_shm::peek_default_video_telemetry();
+                                qhd_started=frame.active && frame.source_width==2560 &&
+                                    (frame.width,frame.height)==(1920,1080) && frame.seq>5;
                                 if !qhd_started && opts.auto_reconnect && spawn_started.elapsed()>Duration::from_secs(15) {
                                     on_log("Chưa có hình 2K sau 15 giây, thử lại ở 1080p60.".to_owned());
                                     let _=child.kill();
@@ -1822,6 +1825,8 @@ mod tests {
             crate::win_native::get_windows_build_number(), true, "",
             Arc::new(|_| {}), Arc::new(|s| eprintln!("{s}")),
         ).unwrap();
+        let ultra=std::env::var_os("LANSTREAM_TEST_QHD").is_some();
+        crate::quality::QHD.store(ultra,Ordering::Release);
         let host=crate::discovery::probe_manual_ip("127.0.0.1",LAN_PAIR_PORT).unwrap();
         assert_eq!(host.ip,"127.0.0.1");
         let rec=ReceiverSession::start(dir.join("moonlight/Moonlight.exe"),ReceiverLaunchOpts {
@@ -1834,6 +1839,7 @@ mod tests {
         let reader=lanstream_shm::ShmVideoReader::open_default().unwrap();
         let mut pid=None;
         let mut rates=Vec::new();
+        let mut saw_qhd=false;
         for _ in 0..36 {
             thread::sleep(Duration::from_secs(1));
             let tel=reader.peek_telemetry();
@@ -1841,16 +1847,18 @@ mod tests {
                 let p=rec.child_pid().unwrap();
                 assert_eq!(*pid.get_or_insert(p),p);
                 let rate=crate::quality::current("127.0.0.1".parse().unwrap());
-                eprintln!("pid={p} seq={} rate={rate:?}",tel.seq);
+                eprintln!("QHD seq={} source={} out={}x{} gpu={} rate={rate:?}",tel.seq,tel.source_width,tel.width,tel.height,tel.gpu_scale);
                 if let Some((_,v))=rate {
                     if rates.last()!=Some(&v) {rates.push(v);}
                 }
-                if rates.len()>=3 {break;}
+                saw_qhd |= tel.source_width==2560 && (tel.width,tel.height)==(1920,1080);
+                if rates.len()>=3 || (ultra && rates.len()>=2 && tel.seq>900) {break;}
             }
         }
         rec.stop();
         sender.stop();
         assert!(rates.len()>=2,"{rates:?}");
+        assert!(!ultra || saw_qhd);
     }
 
     #[test]

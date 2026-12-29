@@ -63,8 +63,20 @@ impl Scaler {
             return false;
         }
         let mut ctx = Context(self, writer);
-        let ok = ultra_gpu(tex, slice, (&mut ctx as *mut Context).cast(), publish) != 0;
+        let status = ultra_gpu(tex, slice, (&mut ctx as *mut Context).cast(), publish);
+        let ok = status > 0;
         if !ok {
+            static LOGGED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                lanstream_shm::append_diag_event(
+                    "lanstream_tap",
+                    "INFO",
+                    "ScalingFallback",
+                    &format!("Using CPU area filter (D3D11 status {status})"),
+                    "{}",
+                );
+            }
             self.cooldown = 300;
         }
         ok

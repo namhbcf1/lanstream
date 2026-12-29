@@ -55,28 +55,33 @@ extern "C" int ultra_gpu(ID3D11Texture2D* texture, size_t slice, void* user,
     D3D11_TEXTURE2D_DESC desc{};
     texture->GetDesc(&desc);
     if (desc.Format!=DXGI_FORMAT_NV12 || slice>=desc.ArraySize ||
-        desc.Width<2560 || desc.Height<1440) return 0;
+        desc.Width<2560 || desc.Height<1440) return -2;
     ComPtr<ID3D11Device> dev;
     texture->GetDevice(&dev);
     ComPtr<ID3D10Multithread> mt;
-    if (!dev || FAILED(dev.As(&mt)) || !mt->GetMultithreadProtected()) return 0;
+    if (!dev || FAILED(dev.As(&mt))) return -3;
+    if (!mt->GetMultithreadProtected()) {
+        if (dev->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) return -4;
+        mt->SetMultithreadProtected(TRUE);
+        if (!mt->GetMultithreadProtected()) return -5;
+    }
     Lock lock(mt.Get());
     static Processor p;
     if (p.device.Get()!=dev.Get()) {
         p=Processor{};
-        if (!p.init(dev.Get())) {p=Processor{};return 0;}
+        if (!p.init(dev.Get())) {p=Processor{};return -6;}
     }
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in{};
     in.ViewDimension=D3D11_VPIV_DIMENSION_TEXTURE2D;
     in.Texture2D.ArraySlice=static_cast<UINT>(slice);
     ComPtr<ID3D11VideoProcessorInputView> view;
-    if (FAILED(p.vd->CreateVideoProcessorInputView(texture,p.enumerator.Get(),&in,&view))) return 0;
+    if (FAILED(p.vd->CreateVideoProcessorInputView(texture,p.enumerator.Get(),&in,&view))) return -7;
     D3D11_VIDEO_PROCESSOR_STREAM stream{};
     stream.Enable=TRUE; stream.pInputSurface=view.Get();
-    if (FAILED(p.vc->VideoProcessorBlt(p.processor.Get(),p.output.Get(),0,1,&stream))) return 0;
+    if (FAILED(p.vc->VideoProcessorBlt(p.processor.Get(),p.output.Get(),0,1,&stream))) return -8;
     p.context->CopyResource(p.staging.Get(),p.target.Get());
     D3D11_MAPPED_SUBRESOURCE frame{};
-    if (FAILED(p.context->Map(p.staging.Get(),0,D3D11_MAP_READ,0,&frame))) return 0;
+    if (FAILED(p.context->Map(p.staging.Get(),0,D3D11_MAP_READ,0,&frame))) return -9;
     int result=publish(user,static_cast<const unsigned char*>(frame.pData),frame.RowPitch);
     p.context->Unmap(p.staging.Get(),0);
     return result;
