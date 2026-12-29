@@ -1,0 +1,297 @@
+diff --git a/src/live_rate.h b/src/live_rate.h
+new file mode 100644
+index 0000000..4400eec
+--- /dev/null
++++ b/src/live_rate.h
+@@ -0,0 +1,38 @@
++#pragma once
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++namespace stream {
++struct LiveRate {
++  using clock = std::chrono::steady_clock;
++  std::atomic<int> target{0}, applied{0};
++  int budget=0, overhead=0, clean=0, cooldown=0, damage=0;
++  clock::time_point next{}, report{};
++  void start(int requested,int initial) {
++    if(requested<18000 || requested>60000 || initial<=0) return;
++    budget=requested;
++    overhead=requested*8/10-initial;
++    target=initial;
++  }
++  // Control thread only. Budget includes 20 percent FEC and control overhead.
++  void tick(unsigned rtt,unsigned jitter,int damaged) {
++    if(!budget) return;
++    bool severe=damaged>=2 || rtt>=65 || jitter>=18;
++    if(severe || damaged || rtt>=32 || jitter>=9) {
++      if(!cooldown || severe) {
++        budget=std::max(18000,budget*(severe?72:86)/100);
++        cooldown=2;
++      } else --cooldown;
++      clean=0;
++    } else {
++      if(cooldown) --cooldown;
++      if(rtt<22 && jitter<=5 && !cooldown) {
++        if(++clean>=5) { budget=std::min(60000,budget+2000); clean=0; }
++      } else clean=0;
++    }
++    target.store(budget*8/10-overhead,std::memory_order_relaxed);
++  }
++};
++int live_target(void*);
++void live_applied(void*,int);
++}
+diff --git a/src/nvenc/nvenc_base.cpp b/src/nvenc/nvenc_base.cpp
+index d20ca83..fb54321 100644
+--- a/src/nvenc/nvenc_base.cpp
++++ b/src/nvenc/nvenc_base.cpp
+@@ -670,6 +670,10 @@ namespace NVENC_NAMESPACE {
+     auto frame_size_format = stat_trackers::two_digits_after_decimal();
+     BOOST_LOG(debug) << "NvEnc: requested encoded frame size "
+                      << frame_size_format % (client_config.bitrate / 8. / client_config.framerate) << " kB";
++    live_config=enc_config;
++    live_init=init_params;
++    live_init.encodeConfig=nullptr;
++    live_supported=nvenc->nvEncReconfigureEncoder && get_encoder_cap(init_params.encodeGUID,NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE);
+     log_created_encoder(init_params, enc_config, config, client_config, buffer_format);
+ 
+     encoder_state = {};
+@@ -677,6 +681,27 @@ namespace NVENC_NAMESPACE {
+     return true;
+   }
+ 
++  int nvenc_base::set_live_rate(int kbps) {
++    int current=live_config.rcParams.averageBitRate/1000;
++    if (!live_supported || !encoder || kbps==current || kbps<10000 || kbps>48000) return current;
++    NV_ENC_RECONFIGURE_PARAMS params{};
++    params.version=NV_ENC_RECONFIGURE_PARAMS_VER;
++    params.reInitEncodeParams=live_init;
++    auto next=live_config;
++    next.rcParams.averageBitRate=kbps*1000;
++    if(next.rcParams.maxBitRate) next.rcParams.maxBitRate=kbps*1000;
++    if(next.rcParams.vbvBufferSize && current>0)
++      next.rcParams.vbvBufferSize=(uint64_t(next.rcParams.vbvBufferSize)*kbps+current/2)/current;
++    params.reInitEncodeParams.encodeConfig=&next;
++    if(nvenc_failed(nvenc->nvEncReconfigureEncoder(encoder,&params))) {
++      live_supported=false;
++      BOOST_LOG(warning) << "Live rate unavailable, retaining previous bitrate: " << last_nvenc_error_string;
++      return current;
++    }
++    live_config=next;
++    return kbps;
++  }
++
+   void nvenc_base::destroy_encoder() {
+     if (output_bitstream) {
+       if (nvenc_failed(nvenc->nvEncDestroyBitstreamBuffer(encoder, output_bitstream))) {
+diff --git a/src/nvenc/nvenc_base.h b/src/nvenc/nvenc_base.h
+index 8f9c8b0..8751354 100644
+--- a/src/nvenc/nvenc_base.h
++++ b/src/nvenc/nvenc_base.h
+@@ -31,6 +31,10 @@ namespace NVENC_NAMESPACE {
+      */
+     explicit nvenc_base(NV_ENC_DEVICE_TYPE device_type);
+     ~nvenc_base() override;
++    NV_ENC_INITIALIZE_PARAMS live_init{};
++    NV_ENC_CONFIG live_config{};
++    bool live_supported=false;
++    int set_live_rate(int kbps) override;
+ 
+     nvenc_base(const nvenc_base &) = delete;
+     nvenc_base &operator=(const nvenc_base &) = delete;
+diff --git a/src/nvenc/nvenc_encoder.h b/src/nvenc/nvenc_encoder.h
+index 4c75058..3dcc5e3 100644
+--- a/src/nvenc/nvenc_encoder.h
++++ b/src/nvenc/nvenc_encoder.h
+@@ -30,6 +30,7 @@ namespace nvenc {
+     /**
+      * @brief Destroy the SDK-neutral encoder interface.
+      */
++    virtual int set_live_rate(int kbps) = 0;
+     virtual ~nvenc_encoder() = default;
+ 
+     /**
+diff --git a/src/rtsp.cpp b/src/rtsp.cpp
+index c7135dd..aa05e9f 100644
+--- a/src/rtsp.cpp
++++ b/src/rtsp.cpp
+@@ -1257,6 +1257,9 @@ namespace rtsp_stream {
+     if (configuredBitrateKbps) {
+       BOOST_LOG(debug) << "Client configured bitrate is "sv << configuredBitrateKbps << " Kbps"sv;
+ 
++      if (std::getenv("LANSTREAM_ABR") && config::stream.fec_percentage == 20 &&
++          configuredBitrateKbps >= 18000 && configuredBitrateKbps <= 60000)
++        config.live_budget = (int)configuredBitrateKbps;
+       // If the FEC percentage isn't too high, adjust the configured bitrate to ensure video
+       // traffic doesn't exceed the user's selected bitrate when the FEC shards are included.
+       if (config::stream.fec_percentage <= 80) {
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 1291c9c..851f1ba 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -28,6 +28,7 @@ extern "C" {
+ #include "globals.h"
+ #include "input.h"
+ #include "logging.h"
++#include "live_rate.h"
+ #include "network.h"
+ #include "platform/common.h"
+ #include "process.h"
+@@ -487,6 +488,8 @@ namespace stream {
+    * @brief Runtime state for one audio/video streaming session.
+    */
+   struct session_t {
++    LiveRate rate;
++    int startup_samples = 3;
+     config_t config;  ///< Stream or encoder configuration captured for the worker.
+ 
+     safe::mail_t mail;  ///< Mailbox used to distribute packets and lifecycle events.
+@@ -560,6 +563,15 @@ namespace stream {
+     std::atomic<session::state_e> state;  ///< Current lifecycle state observed by stream workers.
+   };
+ 
++  /**
++   * Live rate feedback belongs to this stream for its entire lifetime.
++   */
++  int live_target(void* data) {
++    return data ? static_cast<session_t*>(data)->rate.target.load(std::memory_order_relaxed) : 0;
++  }
++  void live_applied(void* data, int kbps) {
++    if (data) static_cast<session_t*>(data)->rate.applied.store(kbps,std::memory_order_relaxed);
++  }
+   /**
+    * First part of cipher must be struct of type control_encrypted_t
+    *
+@@ -1174,6 +1186,13 @@ namespace stream {
+       BOOST_LOG(debug) << "type [IDX_START_B]"sv;
+     });
+ 
++    server->map(SS_FRAME_FEC_PTYPE, [](session_t *session, const std::string_view &payload) {
++      if (payload.size() != sizeof(SS_FRAME_FEC_STATUS)) return;
++      SS_FRAME_FEC_STATUS f{};
++      std::memcpy(&f,payload.data(),sizeof(f));
++      int missing = int(ntohs(f.totalDataPackets))-int(ntohs(f.receivedDataPackets));
++      if (missing>0) session->rate.damage += missing > ntohs(f.receivedParityPackets) ? 8 : 1;
++    });
+     server->map(packetTypes[IDX_LOSS_STATS], [&](session_t *session, const std::string_view &payload) {
+       int32_t *stats = (int32_t *) payload.data();
+       auto count = stats[0];
+@@ -1191,12 +1210,14 @@ namespace stream {
+     });
+ 
+     server->map(packetTypes[IDX_REQUEST_IDR_FRAME], [&](session_t *session, const std::string_view &payload) {
++      session->rate.damage += 8;
+       BOOST_LOG(debug) << "type [IDX_REQUEST_IDR_FRAME]"sv;
+ 
+       session->video.idr_events->raise(true);
+     });
+ 
+     server->map(packetTypes[IDX_INVALIDATE_REF_FRAMES], [&](session_t *session, const std::string_view &payload) {
++      session->rate.damage += 8;
+       auto frames = (std::int64_t *) payload.data();
+       auto firstFrame = frames[0];
+       auto lastFrame = frames[1];
+@@ -1354,6 +1375,21 @@ namespace stream {
+           if (!session->control.peer) {
+             has_session_awaiting_peer = true;
+           } else {
++            auto &rate=session->rate;
++            auto peer=session->control.peer;
++            if (rate.budget && now>=rate.next) {
++              if (session->startup_samples) {
++                --session->startup_samples; // Allow decoder setup and first ENet ACKs to settle.
++              } else if (peer->lastReceiveTime) {
++                rate.tick(peer->roundTripTime,peer->roundTripTimeVariance,rate.damage/4);
++              }
++              rate.next=now+1s;
++              rate.damage=0;
++              int applied=rate.applied.load();
++              if (applied>0) {
++                BOOST_LOG(info) << "LS_ABR " << session->control.expected_peer_address << " " << (applied+rate.overhead)*10/8 << " " << applied << " " << session->launch_session_id << " ";
++              }
++            }
+             auto &feedback_queue = session->control.feedback_queue;
+             while (feedback_queue->peek()) {
+               auto feedback_msg = feedback_queue->pop();
+@@ -2318,6 +2354,7 @@ namespace stream {
+       session->input_session_id = launch_session.client_cert.empty() ? launch_session.unique_id : launch_session.client_cert;
+ 
+       session->config = config;
++      session->rate.start(config.live_budget,config.monitor.bitrate);
+ 
+       session->control.connect_data = launch_session.control_connect_data;
+       session->control.feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
+diff --git a/src/stream.h b/src/stream.h
+index c0b0f96..f13c0bc 100644
+--- a/src/stream.h
++++ b/src/stream.h
+@@ -38,6 +38,7 @@ namespace stream {
+ 
+     uint32_t encryptionFlagsEnabled;  ///< Bitmask of GameStream encryption features enabled for the session.
+ 
++    int live_budget = 0;
+     std::optional<int> gcmap;  ///< Optional game-controller mapping override from the launch request.
+   };
+ 
+diff --git a/src/video.cpp b/src/video.cpp
+index 843a19a..5231267 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -31,6 +31,7 @@ extern "C" {
+ #include "globals.h"
+ #include "input.h"
+ #include "logging.h"
++#include "live_rate.h"
+ #include "nvenc/nvenc_encoder.h"
+ #include "platform/common.h"
+ #include "sync.h"
+@@ -603,6 +604,7 @@ namespace video {
+      * @param frame_index Monotonic frame index assigned by the video pipeline.
+      * @return Encoded NVENC frame payload and frame metadata.
+      */
++    int set_live_rate(int kbps) { return device->nvenc->set_live_rate(kbps); }
+     nvenc::nvenc_encoded_frame encode_frame(uint64_t frame_index) {
+       if (!device || !device->nvenc) {
+         return {};
+@@ -1832,8 +1834,23 @@ namespace video {
+     auto &sps = session.sps;
+     auto &vps = session.vps;
+ 
++    int abr=stream::live_target(channel_data);
++    if (abr && ctx->codec) {
++      std::string_view name(ctx->codec->name);
++      if (name.ends_with("_qsv") || name.ends_with("_nvenc") || name=="libx264") {
++        int64_t bps=abr*1000;
++        if(ctx->rc_max_rate>0 && ctx->rc_max_rate!=bps) {
++          bool vbr=ctx->bit_rate!=ctx->rc_max_rate;
++          if(ctx->rc_buffer_size) ctx->rc_buffer_size=int(ctx->rc_buffer_size*bps/ctx->rc_max_rate);
++          ctx->bit_rate=bps-int(vbr);
++          if(ctx->rc_min_rate) ctx->rc_min_rate=bps;
++          ctx->rc_max_rate=bps;
++        }
++      }
++    }
+     // send the frame to the encoder
+     auto ret = avcodec_send_frame(ctx.get(), frame);
++    if (abr && !ret) stream::live_applied(channel_data,int(ctx->rc_max_rate/1000));
+     if (ret < 0) {
+       char err_str[AV_ERROR_MAX_STRING_SIZE] {0};
+       BOOST_LOG(error) << "Could not send a frame for encoding: "sv << av_make_error_string(err_str, AV_ERROR_MAX_STRING_SIZE, ret);
+@@ -1908,6 +1925,8 @@ namespace video {
+    * @return 0 when packets are queued; nonzero when NVENC encoding fails.
+    */
+   int encode_nvenc(int64_t frame_nr, nvenc_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, void *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp) {
++    if (int kbps=stream::live_target(channel_data))
++      stream::live_applied(channel_data,session.set_live_rate(kbps));
+     auto encoded_frame = session.encode_frame(frame_nr);
+     if (encoded_frame.data.empty()) {
+       BOOST_LOG(error) << "NvENC returned empty packet";
+@@ -2432,6 +2451,7 @@ namespace video {
+ 
+     // set max frame time based on client-requested target framerate.
+     double minimum_fps_target = (config::video.minimum_fps_target > 0.0) ? config::video.minimum_fps_target : (config.framerate / 2);
++    if (stream::live_target(channel_data) && config.framerate == 60) minimum_fps_target = 60.0;
+     std::chrono::duration<double, std::milli> max_frametime {1000.0 / minimum_fps_target};
+     BOOST_LOG(info) << "Minimum FPS target set to ~"sv << minimum_fps_target << "fps ("sv << max_frametime.count() << "ms)"sv;
+ 

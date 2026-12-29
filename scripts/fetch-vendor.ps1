@@ -16,7 +16,17 @@ $sunshineExe = Join-Path $streamerDir "sunshine.exe"
 $needMoonlight = $Force -or -not (Test-Path -LiteralPath $moonlightExe)
 $needStreamer = $Force -or -not (Test-Path -LiteralPath $sunshineExe)
 
+function Install-LiveEncoder {
+    $binary = Join-Path $PSScriptRoot 'abr/sunshine.exe'
+    $expected = '6AD217C92FE2CC1B20F5E9430629BB0089392CEEB33FD168D87F95F56AF1DB79'
+    if ((Get-FileHash -LiteralPath $binary).Hash -ne $expected) { throw "Unexpected live encoder binary" }
+    if ((Get-FileHash -LiteralPath $sunshineExe).Hash -ne $expected) {
+        Copy-Item -LiteralPath $binary -Destination $sunshineExe -Force
+    }
+}
+
 if (-not $needMoonlight -and -not $needStreamer) {
+    Install-LiveEncoder
     Write-Output "Vendor binaries already present; skipping download."
     exit 0
 }
@@ -43,6 +53,7 @@ function Install-GitHubReleaseVendor {
     )
 
     $apiUrl = "https://api.github.com/repos/$Repo/releases/latest"
+    if ($Repo -eq "LizardByte/Sunshine") { $apiUrl = "https://api.github.com/repos/$Repo/releases/tags/v2026.914.233613" }
     $release = Invoke-RestMethod -Uri $apiUrl -Headers $apiHeaders
 
     $asset = $null
@@ -124,6 +135,7 @@ try {
         }
     }
 
+    Install-LiveEncoder
     Write-Output "Vendor binaries ready."
 }
 finally {

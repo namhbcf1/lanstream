@@ -19,7 +19,11 @@ const FRAMES_PER_TICK: usize = 2; // 20 ms per network packet
 #[derive(Clone, Debug)]
 pub enum AudioSource {
     System,
-    App { pid: u32 },
+    App {
+        exe: String,
+    },
+    #[cfg(test)]
+    Process(u32),
 }
 
 pub struct SenderAudioSession {
@@ -27,12 +31,13 @@ pub struct SenderAudioSession {
     mixer_stop: Arc<AtomicBool>,
     mixer_join: Option<JoinHandle<()>>,
     mic_enabled_shared: Arc<AtomicBool>,
-    capture: Option<LoopbackCapture>,
+    source_tx: Sender<AudioSource>,
+    monitor: Option<JoinHandle<()>>,
     mic: Option<WebcamMic>,
     mic_tx: Sender<Vec<f32>>,
     webcam_name: Option<String>,
     mic_enabled: bool,
-    source_label: String,
+    source_label: Arc<std::sync::Mutex<String>>,
     on_log: Arc<dyn Fn(String) + Send + Sync>,
 }
 
@@ -43,7 +48,10 @@ impl SenderAudioSession {
         mic_enabled: bool,
         on_log: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<Self, String> {
-        let server = Arc::new(AudioStreamServer::start(AUDIO_TCP_PORT, Arc::clone(&on_log))?);
+        let server = Arc::new(AudioStreamServer::start(
+            AUDIO_TCP_PORT,
+            Arc::clone(&on_log),
+        )?);
         let mixer_stop = Arc::new(AtomicBool::new(false));
         let mic_enabled_shared = Arc::new(AtomicBool::new(mic_enabled));
 
@@ -62,43 +70,32 @@ impl SenderAudioSession {
             })
             .map_err(|e| format!("Không tạo được luồng trộn âm thanh: {e}"))?;
 
-        let target = match &source {
-            AudioSource::System => CaptureTarget::System,
-            AudioSource::App { pid, .. } => CaptureTarget::Process(*pid),
-        };
-        let cap_log = Arc::clone(&on_log);
-        let capture = match LoopbackCapture::start(
-            target,
-            Arc::new(move |chunk: &[f32]| {
-                let _ = cap_tx.send(chunk.to_vec());
-            }),
-            Arc::clone(&on_log),
-        ) {
-            Ok(c) => c,
-            Err(e) => {
+        let (source_tx, source_rx) = mpsc::channel();
+        let source_label = Arc::new(std::sync::Mutex::new(String::from("Đang mở nguồn tiếng")));
+        let label = source_label.clone();
+        let log = on_log.clone();
+        let stop = mixer_stop.clone();
+        let monitor = thread::Builder::new()
+            .name("lanstream-source".into())
+            .spawn(move || {
+                watch_source(source, source_rx, cap_tx, label, log, stop);
+            })
+            .map_err(|e| {
                 mixer_stop.store(true, Ordering::Release);
-                if let Some(h) = Some(mixer_join) {
-                    let _ = h.join();
-                }
-                server.stop();
-                cap_log(format!("Không bật được thu âm thanh Máy 1: {e}"));
-                return Err(e);
-            }
-        };
-
-        let source_label = match &source {
-            AudioSource::System => capture.target_label(),
-            AudioSource::App { .. } => format!("Theo phần mềm: {}", capture.target_label()),
-        };
+                format!("Không theo dõi được nguồn tiếng: {e}")
+            })?;
         let mut session = Self {
             server,
             mixer_stop,
             mixer_join: Some(mixer_join),
             mic_enabled_shared,
-            capture: Some(capture),
+            source_tx,
+            monitor: Some(monitor),
             mic: None,
             mic_tx,
-            webcam_name: webcam_name.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+            webcam_name: webcam_name
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
             mic_enabled,
             source_label,
             on_log,
@@ -134,7 +131,8 @@ impl SenderAudioSession {
         }
         self.webcam_name = new_name;
         self.mic_enabled = mic_enabled;
-        self.mic_enabled_shared.store(mic_enabled, Ordering::Release);
+        self.mic_enabled_shared
+            .store(mic_enabled, Ordering::Release);
         if mic_enabled {
             self.start_mic();
         }
@@ -183,10 +181,14 @@ impl SenderAudioSession {
         } else {
             "Mic webcam: không có".to_owned()
         };
-        format!("{} · {}", self.source_label, mic)
+        format!("{} · {}", self.source_label.lock().unwrap().as_str(), mic)
     }
 
-    fn update_metadata(&self) {
+    pub fn select_source(&self, source: AudioSource) {
+        let _ = self.source_tx.send(source);
+    }
+
+    pub fn update_metadata(&self) {
         self.server.set_metadata(&self.metadata());
     }
 
@@ -204,8 +206,10 @@ impl SenderAudioSession {
         if let Some(mut mic) = self.mic.take() {
             mic.stop();
         }
-        if let Some(mut capture) = self.capture.take() {
-            capture.stop();
+        if let Some(handle) = self.monitor.take() {
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
         }
         self.server.stop();
     }
@@ -214,6 +218,115 @@ impl SenderAudioSession {
 impl Drop for SenderAudioSession {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+// Keep the network clock and webcam alive while a selected game is loading or restarting.
+fn watch_source(
+    mut source: AudioSource,
+    changes: Receiver<AudioSource>,
+    tx: Sender<Vec<f32>>,
+    label: Arc<std::sync::Mutex<String>>,
+    log: Arc<dyn Fn(String) + Send + Sync>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut capture: Option<LoopbackCapture> = None;
+    let mut pid = None;
+    let mut output = None;
+    let mut signal = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut text = String::new();
+    let mut opened = Instant::now();
+    let mut last_retry: Option<Instant> = None;
+    while !stop.load(Ordering::Acquire) {
+        let next_pid = match &source {
+            AudioSource::System => None,
+            AudioSource::App { exe } => crate::audio_capture::resolve_process(exe, pid),
+            #[cfg(test)]
+            AudioSource::Process(id) => Some(*id),
+        };
+        let system = matches!(source, AudioSource::System);
+        let next_output = if system {
+            crate::audio_capture::default_output_id()
+        } else {
+            None
+        };
+        if next_pid != pid
+            || next_output != output
+            || capture.as_ref().is_some_and(|c| c.finished())
+        {
+            drop(capture.take());
+        }
+        pid = next_pid;
+        output = next_output;
+        if capture.is_none() {
+            if let AudioSource::App { exe } = &source {
+                text = format!("Chờ mở {exe}");
+            }
+            if system || pid.is_some() {
+                signal = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let last = signal.clone();
+                let sender = tx.clone();
+                let target = pid
+                    .map(CaptureTarget::Process)
+                    .unwrap_or(CaptureTarget::System);
+                let stopped = stop.clone();
+                match LoopbackCapture::start(
+                    target,
+                    Arc::new(move |chunk| {
+                        if stopped.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if chunk.iter().any(|v| v.abs() > 0.0001) {
+                            last.store(lanstream_shm::now_tick_ms(), Ordering::Relaxed);
+                        }
+                        let _ = sender.send(chunk.to_vec());
+                    }),
+                    log.clone(),
+                ) {
+                    Ok(c) => {
+                        text = if system {
+                            "Cả hệ thống".into()
+                        } else {
+                            format!("Theo phần mềm: {}", c.target_label())
+                        };
+                        opened = Instant::now();
+                        capture = Some(c);
+                    }
+                    Err(e) => text = format!("Đang thử lại: {e}"),
+                }
+            }
+        }
+        let last = signal.load(Ordering::Relaxed);
+        // Do not unmute other apps. Only retry the same active game after
+        // prolonged silence, and never spin during a genuinely silent scene.
+        if capture.is_some()
+            && opened.elapsed() >= Duration::from_secs(12)
+            && (last == 0 || lanstream_shm::now_tick_ms().saturating_sub(last) > 12000)
+            && last_retry.is_none_or(|v| v.elapsed() > Duration::from_secs(60))
+            && pid.is_some_and(crate::audio_capture::has_render_session)
+        {
+            log("Ứng dụng đang phát nhưng chưa có tiếng. Đang mở lại đúng nguồn.".into());
+            last_retry = Some(Instant::now());
+            drop(capture.take());
+            continue;
+        }
+        let status = if capture.is_none() {
+            text.clone()
+        } else if last > 0 && lanstream_shm::now_tick_ms().saturating_sub(last) < 2500 {
+            format!("Có tiếng · {text}")
+        } else {
+            format!("Chưa có tín hiệu · {text}")
+        };
+        *label.lock().unwrap() = status;
+        match changes.recv_timeout(Duration::from_secs(1)) {
+            Ok(new) => {
+                drop(capture.take());
+                source = changes.try_iter().last().unwrap_or(new);
+                pid = None;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
     }
 }
 
@@ -259,11 +372,7 @@ fn mixer_loop(
         let mut bytes_off = 0usize;
         for fi in 0..FRAMES_PER_TICK {
             let cap = &cap_chunks[fi];
-            let mic_chunk = if mic_on {
-                mic_q.pop_front()
-            } else {
-                None
-            };
+            let mic_chunk = if mic_on { mic_q.pop_front() } else { None };
             for i in 0..FRAME_SAMPLES {
                 let cl = cap.get(i * 2).copied().unwrap_or(0.0);
                 let cr = cap.get(i * 2 + 1).copied().unwrap_or(cl);
@@ -311,6 +420,48 @@ mod tests {
         assert_eq!(FRAME_SAMPLES * FRAMES_PER_TICK, 960);
     }
 
+    #[test]
+    #[ignore = "requires a Windows test tone player supplied in LANSTREAM_TEST_PLAYER"]
+    fn selected_game_reopens_after_exit() {
+        let player = std::path::PathBuf::from(std::env::var("LANSTREAM_TEST_PLAYER").unwrap());
+        let exe = player.file_name().unwrap().to_str().unwrap().to_owned();
+        let (change_tx, changes) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let label = Arc::new(Mutex::new(String::new()));
+        let seen = label.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = stop.clone();
+        let handle = thread::spawn(move || {
+            watch_source(
+                AudioSource::App { exe },
+                changes,
+                tx,
+                seen,
+                Arc::new(|s| eprintln!("{s}")),
+                done,
+            )
+        });
+        for _ in 0..2 {
+            let mut child = std::process::Command::new(&player).spawn().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut peak = 0.0f32;
+            while Instant::now() < deadline && peak < 0.01 {
+                if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(100)) {
+                    peak = chunk.iter().fold(peak, |p, x| p.max(x.abs()));
+                }
+            }
+            eprintln!("PID {} peak {peak}", child.id());
+            child.wait().unwrap();
+            assert!(peak > 0.01);
+            thread::sleep(Duration::from_millis(1700));
+            assert!(label.lock().unwrap().starts_with("Chờ mở"));
+            while rx.try_recv().is_ok() {}
+        }
+        stop.store(true, Ordering::Release);
+        drop(change_tx);
+        handle.join().unwrap();
+    }
+
     /// Manual end-to-end check of capture → mix → TCP audio link → Audio_v1 SHM ring.
     /// With a tone-playing app: `LANSTREAM_TEST_TONE_PID=<pid> cargo test --bin LANStream live_sender_audio -- --ignored --nocapture`
     /// or `LANSTREAM_TEST_SYSTEM=1 ...` to capture all system audio.
@@ -324,7 +475,7 @@ mod tests {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or_else(|| std::process::id());
-            AudioSource::App { pid }
+            AudioSource::Process(pid)
         };
         let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&logs);
@@ -371,6 +522,8 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(20));
         }
+        sess.update_metadata();
+        thread::sleep(Duration::from_millis(100));
         eprintln!(
             "sender audio meta: {} | peak={} | logs={:?}",
             client.metadata(),
@@ -378,7 +531,8 @@ mod tests {
             logs.lock().map(|g| g.clone()).unwrap_or_default()
         );
         assert!(
-            client.metadata().contains("Theo phần mềm") || client.metadata().contains("Cả hệ thống")
+            client.metadata().contains("Theo phần mềm")
+                || client.metadata().contains("Cả hệ thống")
         );
         assert!(
             peak.abs() > 500,

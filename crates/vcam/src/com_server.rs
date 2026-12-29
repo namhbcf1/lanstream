@@ -899,6 +899,8 @@ unsafe fn run_video_push_loop(
     let live_wait_qpc = (interval_qpc * 115) / 100;
     let mut frame_idx: i64 = 0;
     let mut last_seq: u64 = 0;
+    let mut smooth = FrameReserve::default();
+    let mut next_due = start_qpc;
     let mut last_push_qpc: i64 = 0;
     let mut last_rt_start: i64 = -interval_100ns;
     let mut logged_first = false;
@@ -907,7 +909,10 @@ unsafe fn run_video_push_loop(
 
     while !stop_flag.load(Ordering::Acquire) {
         if frame_idx > 0 {
-            if let Some(ref ev) = frame_ev {
+            if smooth.lag > 0 {
+                if !pace_until_qpc(next_due, freq, &stop_flag) { break; }
+            } else if let Some(ref ev) = frame_ev {
+
                 let wait_start = qpc_now();
                 let was_active = shm
                     .as_ref()
@@ -970,8 +975,13 @@ unsafe fn run_video_push_loop(
             let dst = std::slice::from_raw_parts_mut(ptr, frame_bytes);
             let now_q = qpc_now();
             last_push_qpc = now_q;
+            next_due = if smooth.lag == 0 || now_q.saturating_sub(next_due) > interval_qpc {
+                now_q + interval_qpc
+            } else { next_due + interval_qpc };
             let live_write = shm.as_ref().and_then(|r| {
-                r.with_latest_nv12(|nv12_slice, sw, sh| {
+                let tel = r.peek_telemetry();
+                let lag = smooth.select(tel.active, tel.seq, last_seq);
+                r.with_buffered_nv12(lag, |nv12_slice, sw, sh| {
                     write_nv12_into_output(nv12_slice, sw, sh, &fmt, dst)
                 })
             });
@@ -3618,4 +3628,48 @@ mod tests {
         }
         assert_eq!(active_lock_count(), locks_before);
     }
+}
+
+// Hold 1–3 decoded frames only after repeated starvation. Never step backwards
+// when raising the reserve, and recover one frame at a time on a stable link.
+#[derive(Default)]
+struct FrameReserve { lag: u64, misses: u32, window: u32, stable: u32 }
+impl FrameReserve {
+    fn select(&mut self, active: bool, newest: u64, previous: u64) -> u64 {
+        if !active || previous == 0 || newest < previous {
+            *self = Self::default();
+            return 0;
+        }
+        let available = newest - previous;
+        self.window += 1;
+        if available == 0 {
+            self.misses += 1;
+            self.stable = 0;
+        } else {
+            self.stable += 1;
+        }
+        if self.misses >= 2 {
+            self.lag = (self.lag + 1).min(3);
+            self.misses = 0;
+            self.window = 0;
+        } else if self.window >= 120 {
+            self.misses = 0;
+            self.window = 0;
+        }
+        if self.stable >= 600 {
+            self.lag = self.lag.saturating_sub(1);
+            self.stable = 0;
+        }
+        self.lag.min(available.saturating_sub(1))
+    }
+}
+#[test]
+fn automatic_video_reserve_bounds_delay_and_recovers() {
+    let mut b = FrameReserve::default();
+    for _ in 0..10 { assert_eq!(b.select(true, 50, 50),0); }
+    assert_eq!(b.select(true, 55, 50),3);
+    assert_eq!(b.select(true, 51, 50),0);
+    for _ in 0..1800 {b.select(true, 55, 50);}
+    assert_eq!(b.lag,0);
+    assert_eq!(b.select(true, 2, 50),0);
 }

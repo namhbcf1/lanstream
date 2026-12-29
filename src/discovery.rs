@@ -26,6 +26,8 @@ pub struct DiscoveredHost {
     pub ip: String,
     pub gpu_name: String,
     pub refresh_hz: u32,
+    #[serde(default)]
+    pub wifi: Option<bool>,
     pub stream_port: u16,
     pub pair_port: u16,
     pub capture_method: String,
@@ -49,6 +51,8 @@ struct WireInfo {
     gpu_name: String,
     #[serde(rename = "refreshHz")]
     refresh_hz: u32,
+    #[serde(default)]
+    wifi: Option<bool>,
     #[serde(rename = "streamPort")]
     stream_port: u16,
     #[serde(rename = "pairPort")]
@@ -70,6 +74,7 @@ struct AutoPairPayload {
 
 #[derive(Debug, Clone)]
 pub struct SenderMetadata {
+    pub wifi: bool,
     pub host_id: String,
     pub host_name: String,
     pub gpu_name: String,
@@ -169,6 +174,7 @@ impl SenderHub {
                 }
 
                 if let Ok((n, src)) = udp.recv_from(&mut buf) {
+                    if crate::quality::echo(&udp,src,&buf[..n]) {continue;}
                     if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf[..n]) {
                         let proto = val.get("proto").and_then(|v| v.as_str()).unwrap_or("");
                         let typ = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -207,6 +213,7 @@ fn build_wire_json(meta: &SenderMetadata, pair_port: u16, msg_type: &str) -> Str
         host_name: meta.host_name.clone(),
         gpu_name: meta.gpu_name.clone(),
         refresh_hz: meta.refresh_hz,
+        wifi: Some(meta.wifi),
         stream_port: meta.stream_port,
         pair_port,
         capture_method: meta.capture_method.clone(),
@@ -287,6 +294,10 @@ fn handle_http_client(
         return;
     };
 
+    if method == "GET" && path == "/link-sample" {
+        crate::quality::reply(stream,peer);
+        return;
+    }
     if method == "GET" && path == "/info" {
         let info = build_wire_json(meta, pair_port, "INFO");
         write_http_json(stream, 200, "OK", &info);
@@ -537,7 +548,7 @@ impl ReceiverScanner {
     }
 }
 
-fn classify_ip_nic_kind(ip_str: &str, nics: &[LanInterface]) -> Option<NicKind> {
+pub(crate) fn classify_ip_nic_kind(ip_str: &str, nics: &[LanInterface]) -> Option<NicKind> {
     let ip: Ipv4Addr = ip_str.trim().parse().ok()?;
     let ip_u = u32::from(ip);
     nics.iter()
@@ -592,6 +603,7 @@ fn insert_discovered_host_with_nics(
         ip: sender_ip,
         gpu_name: wire.gpu_name,
         refresh_hz: wire.refresh_hz,
+        wifi: wire.wifi,
         stream_port: wire.stream_port,
         pair_port: wire.pair_port,
         capture_method: wire.capture_method,
@@ -674,6 +686,7 @@ fn probe_host_info_tcp(
         ip: ip.to_string(),
         gpu_name: wire.gpu_name,
         refresh_hz: wire.refresh_hz,
+        wifi: wire.wifi,
         stream_port: wire.stream_port,
         pair_port: effective_pair_port,
         capture_method: wire.capture_method,
@@ -788,6 +801,7 @@ mod tests {
         let paired_cb = Arc::clone(&paired);
 
         let meta = SenderMetadata {
+            wifi: false,
             host_id: "rust-pc1-420".to_owned(),
             host_name: "PC1-VALORANT".to_owned(),
             gpu_name: "NVIDIA GeForce RTX 2070".to_owned(),
@@ -879,6 +893,7 @@ mod tests {
         ];
 
         let wire = || WireInfo {
+            wifi: Some(false),
             ok: true,
             proto: DISCOVERY_PROTO.to_owned(),
             msg_type: "ANNOUNCE".to_owned(),
@@ -926,6 +941,7 @@ mod tests {
         drop(dummy_udp);
 
         let meta = SenderMetadata {
+            wifi: false,
             host_id: "seed-pc1-test".to_owned(),
             host_name: "SEED-PC1".to_owned(),
             gpu_name: "NVIDIA GeForce RTX 3070".to_owned(),

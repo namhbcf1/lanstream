@@ -111,6 +111,7 @@ mod tests {
         assert_eq!(parsed, direct);
 
         let host = DiscoveredHost {
+            wifi: None,
             host_id: "pc1-id".to_owned(),
             host_name: "PC1".to_owned(),
             ip: "192.168.1.50".to_owned(),

@@ -44,7 +44,7 @@ const DANGER_LINE: u32 = 0x5A2733;
 const UI_FONT: &str = "Segoe UI";
 const MONO_FONT: &str = "Consolas";
 
-const BITRATE_PRESETS: [u32; 10] = [30, 50, 60, 70, 100, 150, 200, 300, 400, 500];
+
 
 fn c(hex: u32) -> Hsla {
     rgb(hex).into()
@@ -180,25 +180,6 @@ fn note_box(tone: Tone, text: impl Into<SharedString>) -> Div {
                 .truncate()
                 .child(text.into()),
         )
-}
-
-fn bitrate_down(v: u32) -> u32 {
-    BITRATE_PRESETS
-        .iter()
-        .rev()
-        .find(|&&p| p < v)
-        .copied()
-        .unwrap_or(10)
-        .max(10)
-}
-
-fn bitrate_up(v: u32) -> u32 {
-    BITRATE_PRESETS
-        .iter()
-        .find(|&&p| p > v)
-        .copied()
-        .unwrap_or(500)
-        .min(500)
 }
 
 /// Short card name for the dense GPU picker buttons (full names stay in the GPU tile/logs).
@@ -1086,43 +1067,6 @@ impl LanStreamView {
     }
 
     fn settings_card(&self, m: &ViewModel, locked: bool) -> Div {
-        let res_seg = seg(vec![
-            self.opt(
-                "res-900",
-                "900p",
-                m.resolution != "1920x1080",
-                locked,
-                UiAction::SetResolution("1600x900".to_owned()),
-            ),
-            self.opt(
-                "res-1080",
-                "1080p",
-                m.resolution == "1920x1080",
-                locked,
-                UiAction::SetResolution("1920x1080".to_owned()),
-            ),
-        ]);
-        let fps_seg = seg(vec![
-            self.opt("fps-60", "60", m.fps == 60, locked, UiAction::SetFps(60)),
-            self.opt("fps-30", "30", m.fps == 30, locked, UiAction::SetFps(30)),
-        ]);
-
-        let bitrate_ctrl = div()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .child(self.opt("br-down", "−", false, locked, UiAction::SetBitrate(bitrate_down(m.bitrate_mbps))))
-            .child(
-                div()
-                    .min_w(px(88.))
-                    .text_center()
-                    .text_size(px(14.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c(TEXT))
-                    .child(format!("{} Mbps", m.bitrate_mbps)),
-            )
-            .child(self.opt("br-up", "+", false, locked, UiAction::SetBitrate(bitrate_up(m.bitrate_mbps))));
-
         // Audio is fixed to the LANStream virtual Capture Card's shared PCM ring.
         // No external mixer / virtual cable is selectable or required.
         let audio_value = div()
@@ -1155,19 +1099,9 @@ impl LanStreamView {
 
         let mut card_el = card()
             .child(section_title("Cài đặt"))
-            .child(setting_row("Độ phân giải", res_seg))
-            .child(setting_row("FPS", fps_seg))
-            .child(setting_row("Bitrate", bitrate_ctrl))
+            .child(setting_row("Video LAN", div().text_color(c(TEXT)).child("1920 × 1080 · 60 FPS")))
+            .child(setting_row("Bitrate", div().text_color(c(TEXT)).child("Tự động theo kết nối")))
             .child(setting_row("Âm thanh", audio_value));
-
-        if m.wifi_only && m.bitrate_mbps > 150 {
-            card_el = card_el.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(c(WARN))
-                    .child("Wi-Fi: nên để 60–100 Mbps"),
-            );
-        }
 
         card_el = card_el
             .child(setting_row("Video", codec_seg))
@@ -1377,7 +1311,7 @@ impl LanStreamView {
 
     /// Sender audio source (all system audio vs one app) + webcam mic mute/voice-only toggle.
     fn sender_audio_card(&self, m: &ViewModel, cx: &mut Context<Self>) -> Div {
-        let locked = m.sender_active || m.sender_busy;
+        let locked = m.sender_busy;
         let mode_seg = seg(vec![
             self.opt(
                 "aud-sys",
@@ -1457,7 +1391,7 @@ impl LanStreamView {
                     ),
             );
             if open {
-                let mut list = div()
+                let mut list = div().id("sender-app-list").max_h(px(216.)).overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .gap(px(4.))
@@ -1477,7 +1411,7 @@ impl LanStreamView {
                             .child("Chưa có app/game nào đang chạy — mở app rồi thử lại."),
                     );
                 } else {
-                    let shown: Vec<_> = m.audio_apps.iter().take(8).collect();
+                    let shown: Vec<_> = m.audio_apps.iter().collect();
                     let mut idx = 0usize;
                     for app in shown {
                         let active = app.exe.eq_ignore_ascii_case(m.audio_app_exe.trim());
@@ -1498,7 +1432,7 @@ impl LanStreamView {
                                 .label(label)
                                 .small()
                                 .rounded(px(8.))
-                                .w_full()
+                                .w_full().flex_shrink_0()
                                 .when(active, |b| b.primary())
                                 .when(!active, |b| b.ghost())
                                 .on_click(cx.listener(
@@ -1516,15 +1450,6 @@ impl LanStreamView {
                         );
                         idx += 1;
                     }
-                    if m.audio_apps.len() > 8 {
-                        list = list.child(
-                            div()
-                                .px(px(6.))
-                                .text_size(px(11.))
-                                .text_color(c(FAINT))
-                                .child(format!("+{} app khác", m.audio_apps.len() - 8)),
-                        );
-                    }
                 }
                 el = el.child(list);
             }
@@ -1532,7 +1457,7 @@ impl LanStreamView {
                 div()
                     .text_size(px(11.5))
                     .text_color(c(FAINT))
-                    .child("Máy 2 chỉ nhận đúng tiếng của phần mềm được chọn."),
+                    .child("Tự bắt lại khi game mở lại. Có thể đổi ứng dụng khi đang gửi."),
             );
         } else {
             el = el.child(

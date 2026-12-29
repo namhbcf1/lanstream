@@ -5,3 +5,5 @@
 *.tmp
 *.part
 Thumbs.db
+
+/cloud-logs-worker/.wrangler/

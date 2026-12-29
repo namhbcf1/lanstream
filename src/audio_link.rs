@@ -49,7 +49,7 @@ fn acquire_listener(port: u16) -> Result<TcpListener, String> {
 
 struct LatestFrame {
     seq: u64,
-    pcm: Arc<Vec<u8>>,
+    pcm: std::collections::VecDeque<Arc<Vec<u8>>>,
     metadata: String,
 }
 
@@ -75,7 +75,7 @@ impl AudioStreamServer {
             stop: AtomicBool::new(false),
             latest: Mutex::new(LatestFrame {
                 seq: 0,
-                pcm: Arc::new(Vec::new()),
+                pcm: std::collections::VecDeque::with_capacity(5),
                 metadata: String::new(),
             }),
             cv: Condvar::new(),
@@ -105,7 +105,9 @@ impl AudioStreamServer {
             Err(p) => p.into_inner(),
         };
         latest.seq = latest.seq.wrapping_add(1);
-        latest.pcm = Arc::new(pcm.to_vec());
+        // Keep 100 ms so a short scheduler delay does not skip intermediate 20 ms packets.
+        if latest.pcm.len() == 5 { latest.pcm.pop_front(); }
+        latest.pcm.push_back(Arc::new(pcm.to_vec()));
         drop(latest);
         self.shared.cv.notify_all();
     }
@@ -226,7 +228,8 @@ fn client_loop(mut stream: TcpStream, shared: Arc<ServerShared>) {
         }
         let meta = guard.metadata.clone();
         let needs_meta = !meta.is_empty() && meta != last_meta;
-        let pcm = Arc::clone(&guard.pcm);
+        let pending = (guard.seq.wrapping_sub(last_seq) as usize).min(guard.pcm.len());
+        let packets: Vec<_> = guard.pcm.iter().skip(guard.pcm.len()-pending).cloned().collect();
         let seq = guard.seq;
         drop(guard);
         if needs_meta {
@@ -235,9 +238,9 @@ fn client_loop(mut stream: TcpStream, shared: Arc<ServerShared>) {
             }
             last_meta = meta;
         }
-        if seq != last_seq && !pcm.is_empty() {
+        for pcm in packets {
             if write_message(&mut stream, MSG_PCM_S16, &pcm).is_err() {
-                break;
+                return;
             }
         }
         last_seq = seq;
@@ -397,6 +400,8 @@ fn receive_loop(
             if shared.stop.load(Ordering::Acquire) {
                 break;
             }
+            // Metadata alone must not keep a dead PCM connection looking healthy.
+            if last_rx.elapsed()>Duration::from_millis(2500) {break;}
             let read_res = stream.read_exact(&mut len_buf);
             match read_res {
                 Ok(()) => {}
@@ -418,7 +423,6 @@ fn receive_loop(
             if stream.read_exact(&mut payload).is_err() {
                 break;
             }
-            last_rx = Instant::now();
             match payload[0] {
                 MSG_PCM_S16 => {
                     let data = &payload[1..];
@@ -430,7 +434,8 @@ fn receive_loop(
                     for pair in data[..even].chunks_exact(2) {
                         pcm_scratch.push(i16::from_le_bytes([pair[0], pair[1]]));
                     }
-                    writer.write_s16_stereo(&pcm_scratch);
+                    last_rx=Instant::now();
+                    writer.write_network_audio(&pcm_scratch);
                     shared.last_packet_ms.store(now_tick_ms(), Ordering::Release);
                     shared.connected.store(true, Ordering::Release);
                     if !got_first {

@@ -200,7 +200,10 @@ pub struct AudioShmHeader {
     /// dedicated virtual microphone (`Micro Máy 1`) so DirectShow Capture Card Pin 1 outputs
     /// pure silence and avoids duplicate speaker monitoring / echo.
     pub vcam_mute_hb_ms: AtomicU64,
-    pub reserved: [u64; 3],
+    // Use two reserved words without changing the 64-byte ABI used by TP Audio Router.
+    pub network_audio_ms: AtomicU64,
+    pub writing_since: AtomicU64,
+    pub reserved: [u64; 1],
 }
 
 #[repr(C)]
@@ -663,7 +666,12 @@ impl ShmVideoReader {
     /// Zero-copy read of the latest active NV12 frame directly from the 8-slot shared-memory ring.
     /// Passes `&[u8]` (`(width * height * 3) / 2` bytes) to `f` and verifies via sequence counter
     /// that the slot was not overwritten mid-read.
-    pub fn with_latest_nv12<R, F>(&self, mut f: F) -> Option<(u32, u32, u64, R)>
+    pub fn with_latest_nv12<R, F>(&self, f: F) -> Option<(u32, u32, u64, R)>
+    where F: FnMut(&[u8], u32, u32) -> R {
+        self.with_buffered_nv12(0, f)
+    }
+
+    pub fn with_buffered_nv12<R, F>(&self, lag: u64, mut f: F) -> Option<(u32, u32, u64, R)>
     where
         F: FnMut(&[u8], u32, u32) -> R,
     {
@@ -701,7 +709,9 @@ impl ShmVideoReader {
             if bytes > MAX_SLOT_BYTES {
                 return None;
             }
-            let slot_idx = (seq_before as usize) % VIDEO_SLOT_COUNT;
+            // A new stream may not yet contain enough history.
+            let selected = seq_before.saturating_sub(lag.min(3)).max(1);
+            let slot_idx = (selected as usize) % VIDEO_SLOT_COUNT;
             let slot_offset = HEADER_BYTES + slot_idx * MAX_SLOT_BYTES;
             if slot_offset + bytes > self.map.size {
                 return None;
@@ -714,11 +724,12 @@ impl ShmVideoReader {
             fence(Ordering::Acquire);
             let seq_after = hdr.write_seq.load(Ordering::Acquire);
             if hdr.state.load(Ordering::Acquire) == STATE_STREAMING
-                && seq_after.saturating_sub(seq_before) <= (VIDEO_SLOT_COUNT.saturating_sub(2) as u64)
+                && seq_after >= seq_before
+                && seq_after.saturating_sub(selected) <= (VIDEO_SLOT_COUNT.saturating_sub(2) as u64)
                 && hdr.width.load(Ordering::Acquire) == w
                 && hdr.height.load(Ordering::Acquire) == h
             {
-                return Some((w, h, seq_before, res));
+                return Some((w, h, selected, res));
             }
         }
         None
@@ -1104,6 +1115,26 @@ impl ShmAudioWriter {
         hdr.write_frame_pos.store(cur_pos, Ordering::Release);
     }
 
+    // The dedicated channel has priority over legacy audio, including silent samples.
+    // Avoid interleaving two independent 48 kHz clocks in the same ring.
+    fn write_source(&self, samples: &[i16], network: bool) {
+        let h = self.header();
+        let now = now_tick_ms().max(1);
+        if network { h.network_audio_ms.store(now, Ordering::Release); }
+        let old = h.writing_since.load(Ordering::Acquire);
+        if old != 0 && now.saturating_sub(old) < 1000 { return; }
+        if h.writing_since.compare_exchange(old,now,Ordering::AcqRel,Ordering::Acquire).is_err() { return; }
+        let last = h.network_audio_ms.load(Ordering::Acquire);
+        if network || last == 0 || now.saturating_sub(last) > 2000 {
+            self.write_s16_stereo(samples);
+        }
+        h.writing_since.store(0,Ordering::Release);
+    }
+
+    pub fn write_network_audio(&self, samples: &[i16]) {
+        self.write_source(samples,true);
+    }
+
     /// Converts raw PCM (`S16LSB` or `F32LSB`, arbitrary channel count & sample rate) to 48kHz stereo i16 and writes.
     pub fn write_pcm_converted(
         &self,
@@ -1136,7 +1167,7 @@ impl ShmAudioWriter {
                 scratch.push(l);
                 scratch.push(r);
             }
-            self.write_s16_stereo(scratch);
+            self.write_source(scratch,false);
             return;
         }
 
@@ -1167,7 +1198,7 @@ impl ShmAudioWriter {
             scratch.push(l);
             scratch.push(r);
         }
-        self.write_s16_stereo(scratch);
+        self.write_source(scratch,false);
     }
 
     pub fn mark_stopped(&self) {
@@ -2108,6 +2139,20 @@ mod tests {
         assert!(reader.read_slot_by_seq(seq, 64, 32, &mut freeze));
         assert_eq!(freeze, out);
         assert!(!reader.read_slot_by_seq(seq + 10, 64, 32, &mut freeze));
+    }
+
+    #[test]
+    fn network_audio_prevents_silent_legacy_overwrite() {
+        let name = format!("Local\\LANStream_Priority_{}",std::process::id());
+        let writer = ShmAudioWriter::open_named(&name).unwrap();
+        let other = ShmAudioWriter::open_named(&name).unwrap();
+        let mut scratch = Vec::new();
+        writer.write_network_audio(&[1500,-1500]);
+        other.write_pcm_converted(48000,2,false,&[0;16],&mut scratch);
+        assert_eq!(writer.header().write_frame_pos.load(Ordering::Acquire),1);
+        writer.header().network_audio_ms.store(0,Ordering::Release);
+        other.write_pcm_converted(48000,2,false,&[0;16],&mut scratch);
+        assert_eq!(writer.header().write_frame_pos.load(Ordering::Acquire),5);
     }
 
     #[test]

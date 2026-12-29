@@ -4,7 +4,7 @@ SetCompressor /SOLID lzma
 !include "MUI2.nsh"
 
 !ifndef APP_VERSION
-!define APP_VERSION "2.3.1"
+!define APP_VERSION "2.3.2"
 !endif
 
 Name "LANStream v${APP_VERSION}"
@@ -55,6 +55,10 @@ Section "LANStream" SecMain
   File "/oname=discord-rpc.dll" "target\release\lanstream_tap.dll"
 
   SetOutPath "$INSTDIR\vendor\streamer"
+  File "scripts\abr\LICENSE"
+  File "scripts\abr\README.txt"
+  File "scripts\abr\sunshine.patch"
+  File "scripts\abr\test.cpp"
   File /r /x "sunshinesvc.exe" "vendor\streamer\*.*"
 
   SetOutPath "$INSTDIR"

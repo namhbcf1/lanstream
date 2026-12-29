@@ -7,6 +7,7 @@ mod discovery;
 mod engine;
 mod fmp4;
 mod profile;
+mod quality;
 mod recorder;
 mod sender_audio;
 mod telemetry;
@@ -345,8 +346,69 @@ fn local_computer_name() -> String {
         .unwrap_or_else(|| "LANStream-PC".to_owned())
 }
 
-fn is_wifi_only_nics(nics: &[LanInterface]) -> bool {
-    !nics.is_empty() && nics.iter().all(|n| n.kind == win_native::NicKind::Wifi)
+// Count newly published frames instead of displaying the configured frame clock.
+#[derive(Default)]
+struct ReceivedFrameRate {
+    baseline: Option<(u64, u64)>,
+    measured: Option<f64>,
+}
+
+impl ReceivedFrameRate {
+    fn sample(&mut self, active: bool, seq: u64, now_ms: u64) {
+        if !active {
+            *self = Self::default();
+            return;
+        }
+        let (start, first) = *self.baseline.get_or_insert((now_ms, seq));
+        let elapsed = now_ms.saturating_sub(start);
+        if seq < first || elapsed > 5000 {
+            self.baseline = Some((now_ms, seq));
+            self.measured = None;
+        } else if elapsed >= 2000 {
+            self.measured = Some((seq - first) as f64 * 1000.0 / elapsed as f64);
+            self.baseline = Some((now_ms, seq));
+        }
+    }
+}
+
+#[test]
+fn received_rate_counts_frames_and_resets_on_reconnect() {
+    let mut rate = ReceivedFrameRate::default();
+    rate.sample(true, 42, 100);
+    assert_eq!(rate.measured, None);
+    rate.sample(true, 162, 2100);
+    assert_eq!(rate.measured, Some(60.0));
+    rate.sample(true, 262, 4600);
+    assert_eq!(rate.measured, Some(40.0));
+    rate.sample(true, 1, 4800);
+    assert_eq!(rate.measured, None);
+    rate.sample(true, 1, 6800);
+    assert_eq!(rate.measured, Some(0.0));
+    rate.sample(false, 1, 6900);
+    assert_eq!(rate.measured, None);
+}
+
+// This installation uses Wi-Fi 6. Apply the same quality target on wired and
+// wireless paths, with a conservative fallback for unclassified legacy peers.
+fn link_mbps(local: Option<win_native::NicKind>, remote_wifi: Option<bool>) -> u32 {
+    use win_native::NicKind::*;
+    match (local, remote_wifi) {
+        (Some(Wifi), _) | (_, Some(true)) | (Some(Ethernet | DirectCable), Some(false)) => 60,
+        _ => 36,
+    }
+}
+
+#[test]
+fn link_selection_accounts_for_both_computers() {
+    use win_native::NicKind::*;
+    for local in [Some(Wifi), Some(Ethernet), Some(DirectCable), None] {
+        assert_eq!(link_mbps(local, Some(true)), 60);
+    }
+    assert_eq!(link_mbps(Some(Wifi), Some(false)), 60);
+    assert_eq!(link_mbps(Some(Wifi), None), 60);
+    assert_eq!(link_mbps(Some(Ethernet), Some(false)), 60);
+    assert_eq!(link_mbps(Some(DirectCable), None), 36);
+    assert_eq!(link_mbps(None, None), 36);
 }
 
 fn is_intel_igpu_only(hw: &GpuDisplayReport) -> bool {
@@ -586,12 +648,15 @@ pub(crate) struct LanStreamApp {
     recorder_session: Option<recorder::RecorderSession>,
     /// True while the user wants a receiver session running (set on start, cleared on explicit stop).
     user_wants_receiver: bool,
+    resume_host: Option<String>,
     warned_recorder_error: bool,
     pending_recorder_restart: bool,
     recorder_stopping: bool,
     recorder_stop_handle: Option<thread::JoinHandle<()>>,
     last_record_summary: Option<String>,
     shm_reader: Option<lanstream_shm::ShmVideoReader>,
+    health_tick: u64,
+    received_rate: ReceivedFrameRate,
     vcam_telemetry: lanstream_shm::VideoTelemetry,
     logs: Vec<String>,
     banner_error: Option<String>,
@@ -640,7 +705,12 @@ impl LanStreamApp {
     pub(crate) fn new(cli: CliArgs) -> Self {
         let vendor = resolve_vendor_paths();
         let caps = SystemSnapshot::collect();
-        let (settings, settings_migrated) = load_or_default_settings(&caps, cli.mode_override);
+        let (mut settings, mut settings_migrated) = load_or_default_settings(&caps, cli.mode_override);
+        if settings.resolution != "1920x1080" || settings.fps != 60 {
+            settings.resolution = "1920x1080".into();
+            settings.fps = 60;
+            settings_migrated = true;
+        }
         if settings_migrated && !cli.smoke_test {
             save_settings(&settings);
         }
@@ -682,12 +752,18 @@ impl LanStreamApp {
             receiver_status_detail: "Sẵn sàng".to_owned(),
             recorder_session: None,
             user_wants_receiver: false,
+            resume_host: if !cli.smoke_test && std::env::args().any(|a|a=="--resume-source") {
+                std::fs::read_to_string(get_app_data_dir().join("last-connected-host.txt")).ok()
+                    .filter(|s| !s.trim().is_empty())
+            } else {None},
             warned_recorder_error: false,
             pending_recorder_restart: false,
             recorder_stopping: false,
             recorder_stop_handle: None,
             last_record_summary: None,
             shm_reader: lanstream_shm::ShmVideoReader::open_default().ok(),
+            health_tick: 0,
+            received_rate: ReceivedFrameRate::default(),
             vcam_telemetry: lanstream_shm::VideoTelemetry::default(),
             logs: Vec::new(),
             banner_error: None,
@@ -1152,14 +1228,22 @@ impl LanStreamApp {
                         .to_owned(),
                 );
             }
-            let pid = audio_capture::find_pid_by_exe(exe).ok_or_else(|| {
-                format!(
-                    "Không thấy phần mềm {exe} đang chạy. Hãy mở app rồi chọn lại hoặc chuyển về Cả máy."
-                )
-            })?;
-            Ok(sender_audio::AudioSource::App { pid })
+            Ok(sender_audio::AudioSource::App {exe:exe.to_owned()})
         } else {
             Ok(sender_audio::AudioSource::System)
+        }
+    }
+
+    fn apply_audio_selection(&mut self) {
+        save_settings(&self.settings);
+        if self.sender_session.is_some() {
+            let source = sender_audio::AudioSource::App { exe:self.settings.audio_app_exe.clone() };
+            let source = if self.settings.audio_send_mode == "app" {source} else {sender_audio::AudioSource::System};
+            if let Some(session) = &self.audio_session {
+                session.select_source(source);
+            } else {
+                self.start_sender_audio(source);
+            }
         }
     }
 
@@ -1466,6 +1550,7 @@ impl LanStreamApp {
         if self.receiver_busy || self.receiver_session.is_some() {
             return;
         }
+        self.resume_host=None;
         let host_opt = self.selected_host();
         if host_opt.is_none() && self.settings.manual_ip.trim().is_empty() {
             self.banner_error =
@@ -1532,7 +1617,7 @@ impl LanStreamApp {
                     let _ = tx.send(UiEvent::Log(msg));
                 }
             }
-            // Audio path is fixed: Moonlight tap -> LANStream shared PCM ring -> Capture Card ảo
+            // Audio uses the dedicated TCP stream and the profile-specific PCM ring.
             // (read by TP Audio Router / OBS / TikTok). No external mixer is driven here.
             let target_host = match host_opt {
                 Some(h) => h,
@@ -1548,9 +1633,14 @@ impl LanStreamApp {
                 },
             };
 
+            let nics = win_native::list_lan_interfaces();
+            let local_kind = discovery::classify_ip_nic_kind(&target_host.ip, &nics);
+            let mbps = link_mbps(local_kind, target_host.wifi);
+            let _ = tx.send(UiEvent::Log(format!("1080p60 · trần {mbps} Mbps · FEC 20% với máy gửi mới")));
             let status_tx = tx.clone();
             let log_tx = tx.clone();
 
+            let remembered=target_host.host_id.clone();
             let res = ReceiverSession::start(
                 moon_exe,
                 ReceiverLaunchOpts {
@@ -1560,7 +1650,7 @@ impl LanStreamApp {
                     width,
                     height,
                     fps: cfg.fps,
-                    bitrate_kbps: cfg.bitrate_mbps.clamp(10, 500) * 1000,
+                    bitrate_kbps: mbps * 1000,
                     display_mode: "windowed".to_owned(),
                     video_codec: cfg.video_codec.clone(),
                     audio_device: "vcam".to_owned(),
@@ -1581,6 +1671,9 @@ impl LanStreamApp {
 
             match res {
                 Ok(sess) => {
+                    if !remembered.is_empty() {
+                        let _ = std::fs::write(get_app_data_dir().join("last-connected-host.txt"),remembered);
+                    }
                     let _ = tx.send(UiEvent::ReceiverStarted(sess));
                 }
                 Err(e) => {
@@ -2109,9 +2202,7 @@ pub(crate) struct ViewModel {
     pub update: UpdateView,
 
     // settings
-    pub resolution: String,
-    pub fps: u32,
-    pub bitrate_mbps: u32,
+
     pub video_codec: String,
     pub gpu_hardware_decode: bool,
     pub virtual_capture_card: bool,
@@ -2144,7 +2235,7 @@ pub(crate) struct ViewModel {
     // capabilities
     pub displays: Vec<DisplayRow>,
     pub intel_igpu_only: bool,
-    pub wifi_only: bool,
+
 
     // sender
     pub sender_active: bool,
@@ -2202,9 +2293,7 @@ pub(crate) enum UiAction {
     ProbeManualIp(String),
     StartReceiver,
     StopReceiver,
-    SetResolution(String),
-    SetFps(u32),
-    SetBitrate(u32),
+
     SetCodec(String),
     SetHardwareDecode(bool),
     SetVirtualCaptureCard(bool),
@@ -2228,9 +2317,21 @@ impl LanStreamApp {
         if self.settings.mode == TabMode::Receiver {
             if let Some(ref reader) = self.shm_reader {
                 self.vcam_telemetry = reader.peek_telemetry();
+                self.received_rate.sample(
+                    self.vcam_telemetry.active,
+                    self.vcam_telemetry.seq,
+                    lanstream_shm::now_tick_ms(),
+                );
             }
         }
         let now_ms = now_epoch_ms();
+        if !self.smoke_mode && self.settings.mode == TabMode::Receiver && now_ms.saturating_sub(self.health_tick)>=1000 {
+            self.health_tick=now_ms;
+            let t=&self.vcam_telemetry;
+            quality::publish("lan",serde_json::json!({"video":t.active,"width":t.width,"height":t.height,
+                "fps":self.received_rate.measured,"audio":self.audio_client.as_ref().is_some_and(|c|c.is_connected()),
+                "connected":self.receiver_connected}));
+        }
         if let Some(notice) = &self.report_notice {
             if notice.expires_at_ms != 0 && now_ms >= notice.expires_at_ms {
                 self.report_notice = None;
@@ -2251,12 +2352,16 @@ impl LanStreamApp {
             self.last_webcam_scan_ms = now_ms;
             self.webcams = webcam::list_webcams();
         }
-        if self.settings.mode == TabMode::Sender
-            && self.audio_session.is_none()
+        if (self.settings.mode == TabMode::Sender || self.audio_session.is_some())
             && now_ms.saturating_sub(self.last_audio_scan_ms) >= 2000
         {
             self.last_audio_scan_ms = now_ms;
             self.audio_apps = audio_capture::list_audio_apps();
+            if let Some(session) = &self.audio_session {
+                session.update_metadata();
+            } else if self.sender_session.is_some() && !self.sender_busy {
+                if let Ok(source) = self.resolve_audio_source() { self.start_sender_audio(source); }
+            }
         }
         self.handle_automation() || self.exit_requested
     }
@@ -2289,6 +2394,14 @@ impl LanStreamApp {
 
     pub(crate) fn view_model(&mut self) -> ViewModel {
         self.sync_discovered_hosts();
+        if self.settings.mode==TabMode::Receiver && !self.receiver_busy && self.receiver_session.is_none() {
+            if let Some(id)=self.resume_host.as_ref() {
+                if let Some(h)=self.discovered_hosts.iter().find(|h|h.host_id==*id){
+                    self.selected_host_key=format!("{}:{}",h.ip,h.stream_port);
+                    self.start_receiver();
+                }
+            }
+        }
         // Slot 0 is the legacy no-argument launch and behaves as profile P1.
         let slot = profile::active_slot().max(1);
         let is_recording_now = self
@@ -2447,7 +2560,7 @@ impl LanStreamApp {
             audio_rows.insert(
                 0,
                 AudioAppRow {
-                    pid: audio_capture::find_pid_by_exe(selected_audio_exe).unwrap_or(0),
+                    pid: 0,
                     exe: selected_audio_exe.to_owned(),
                     label: if self.settings.audio_app_label.trim().is_empty() {
                         selected_audio_exe.to_owned()
@@ -2524,9 +2637,7 @@ impl LanStreamApp {
                 .map(|n| (n.tone, n.text.clone())),
             logs: self.logs.clone(),
             update,
-            resolution: self.settings.resolution.clone(),
-            fps: self.settings.fps,
-            bitrate_mbps: self.settings.bitrate_mbps,
+
             video_codec: self.settings.video_codec.clone(),
             gpu_hardware_decode: self.settings.gpu_hardware_decode,
             virtual_capture_card: self.settings.virtual_capture_card,
@@ -2573,7 +2684,7 @@ impl LanStreamApp {
                 })
                 .collect(),
             intel_igpu_only: is_intel_igpu_only(&self.caps.hw),
-            wifi_only: is_wifi_only_nics(&self.caps.nics),
+
             sender_active: self.sender_session.is_some(),
             sender_busy: self.sender_busy,
             sender_port: self.sender_port,
@@ -2590,8 +2701,12 @@ impl LanStreamApp {
             vcam_active: self.vcam_telemetry.active,
             vcam_text: if self.vcam_telemetry.active {
                 format!(
-                    "{}×{} · 60",
-                    self.vcam_telemetry.width, self.vcam_telemetry.height
+                    "{}×{} · {}",
+                    self.vcam_telemetry.width,
+                    self.vcam_telemetry.height,
+                    self.received_rate.measured
+                        .map(|fps| format!("{fps:.1} FPS"))
+                        .unwrap_or_else(|| "Đang đo".to_owned())
                 )
             } else {
                 "Chờ tín hiệu".to_owned()
@@ -2676,20 +2791,20 @@ impl LanStreamApp {
                 }
             }
             UiAction::SetAudioSendMode(mode) => {
-                if self.sender_session.is_none() && !self.sender_busy {
+                if !self.sender_busy {
                     let mode = if mode == "app" { "app" } else { "system" };
                     if self.settings.audio_send_mode != mode {
                         self.settings.audio_send_mode = mode.to_owned();
-                        save_settings(&self.settings);
+                        self.apply_audio_selection();
                     }
                 }
             }
             UiAction::SelectAudioApp { exe, label } => {
-                if self.sender_session.is_none() && !self.sender_busy {
+                if !self.sender_busy {
                     self.settings.audio_app_exe = exe.trim().to_owned();
                     self.settings.audio_app_label = label.trim().to_owned();
                     self.settings.audio_send_mode = "app".to_owned();
-                    save_settings(&self.settings);
+                    self.apply_audio_selection();
                 }
             }
             UiAction::RefreshAudioApps => {
@@ -2719,8 +2834,12 @@ impl LanStreamApp {
                 }
                 self.push_log("Đang quét mạng LAN...".to_owned());
             }
-            UiAction::SelectHost(key) => self.selected_host_key = key,
+            UiAction::SelectHost(key) => {
+                self.resume_host=None;
+                self.selected_host_key = key;
+            },
             UiAction::ProbeManualIp(ip) => {
+                self.resume_host=None;
                 self.settings.manual_ip = ip.trim().to_owned();
                 self.probe_manual_ip_async();
             }
@@ -2729,18 +2848,6 @@ impl LanStreamApp {
                 if self.receiver_session.is_some() {
                     self.stop_receiver();
                 }
-            }
-            UiAction::SetResolution(res) => {
-                self.settings.resolution = res;
-                save_settings(&self.settings);
-            }
-            UiAction::SetFps(v) => {
-                self.settings.fps = if v == 30 { 30 } else { 60 };
-                save_settings(&self.settings);
-            }
-            UiAction::SetBitrate(v) => {
-                self.settings.bitrate_mbps = v.clamp(10, 500);
-                save_settings(&self.settings);
             }
             UiAction::SetCodec(v) => {
                 self.settings.video_codec = v;

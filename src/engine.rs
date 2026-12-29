@@ -295,7 +295,7 @@ pub fn build_sunshine_config(opts: &SunshineConfigOpts) -> String {
         "lan_encryption_mode = 0".to_owned(),
         "wan_encryption_mode = 0".to_owned(),
         format!("capture = {capture}"),
-        "fec_percentage = 10".to_owned(),
+        "fec_percentage = 20".to_owned(),
         "av1_mode = 0".to_owned(),
         "min_threads = 4".to_owned(),
     ];
@@ -557,6 +557,7 @@ impl SenderSession {
 
         let mut child = Command::new(sunshine_exe)
             .arg(&conf_path)
+            .env("LANSTREAM_ABR", "1")
             .current_dir(bin_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -576,6 +577,10 @@ impl SenderSession {
                 let mut audio_logs = 0usize;
                 let mut codec_logs = 0usize;
                 for line in reader.lines().map_while(Result::ok) {
+                    if let Some((_,report))=line.split_once("LS_ABR ") {
+                        crate::quality::encoder_report(report);
+                        continue;
+                    }
                     let low = line.to_ascii_lowercase();
                     let is_err = (low.contains("error:") || low.contains("fatal:"))
                         && !low.contains("nvapi")
@@ -639,6 +644,7 @@ impl SenderSession {
         }
 
         let meta = SenderMetadata {
+            wifi: crate::win_native::list_lan_interfaces().iter().any(|n| n.kind == crate::win_native::NicKind::Wifi),
             host_id: host_id.to_owned(),
             host_name: host_name.to_owned(),
             gpu_name: gpu_name.to_owned(),
@@ -1531,12 +1537,14 @@ impl ReceiverSession {
                     &on_log,
                 );
 
+                let link=crate::quality::Monitor::start(&active_host,opts.bitrate_kbps);
+                if sup_stop.load(Ordering::Relaxed){break;}
                 let args = build_moonlight_stream_args(
                     &host_target,
                     opts.width,
                     opts.height,
                     opts.fps,
-                    opts.bitrate_kbps,
+                    link.kbps,
                     &opts.display_mode,
                     &opts.video_codec,
                     use_sw_decode,
@@ -1580,7 +1588,7 @@ impl ReceiverSession {
                     opts.width,
                     opts.height,
                     opts.fps,
-                    opts.bitrate_kbps / 1000,
+                    link.kbps / 1000,
                     opts.video_codec
                 ));
 
@@ -1612,7 +1620,7 @@ impl ReceiverSession {
                         };
 
                         let aud_label = "LANStream Capture Card";
-                        on_status(true, format!("{} -> {}", active_host.ip, aud_label));
+                        on_status(true, format!("{} · {} Mbps · {}", active_host.ip,link.kbps/1000,aud_label));
                         stream_attempt += 1;
                         let (ev_name, ev_msg) = if stream_attempt == 1 {
                             (
@@ -1623,7 +1631,7 @@ impl ReceiverSession {
                                     opts.width,
                                     opts.height,
                                     opts.fps,
-                                    opts.bitrate_kbps,
+                                    link.kbps,
                                     opts.video_codec,
                                     if use_sw_decode { "software" } else { "hardware" }
                                 ),
@@ -1637,7 +1645,7 @@ impl ReceiverSession {
                                     opts.width,
                                     opts.height,
                                     opts.fps,
-                                    opts.bitrate_kbps,
+                                    link.kbps,
                                     opts.video_codec,
                                     if use_sw_decode { "software" } else { "hardware" }
                                 ),
@@ -1657,7 +1665,7 @@ impl ReceiverSession {
                                 opts.width,
                                 opts.height,
                                 opts.fps,
-                                opts.bitrate_kbps
+                                link.kbps
                             ),
                         );
 
@@ -1789,6 +1797,48 @@ mod tests {
     use crate::win_native::detect_gpus_and_displays;
 
     #[test]
+    #[ignore = "Runs a local desktop stream with isolated binaries and pairing state"]
+    fn live_abr_loopback() {
+        let dir = PathBuf::from(std::env::var_os("LANSTREAM_ABR_TEST_DIR").unwrap());
+        let hw = detect_gpus_and_displays();
+        let sender = SenderSession::start(
+            &dir.join("streamer/sunshine.exe"), &dir.join("state"), "abr-loopback", "ABR-SENDER",
+            &hw.primary_gpu, 60, "auto", "auto", "", hw.has_nvidia,
+            crate::win_native::get_windows_build_number(), true, "",
+            Arc::new(|_| {}), Arc::new(|s| eprintln!("{s}")),
+        ).unwrap();
+        let host=crate::discovery::probe_manual_ip("127.0.0.1",LAN_PAIR_PORT).unwrap();
+        assert_eq!(host.ip,"127.0.0.1");
+        let rec=ReceiverSession::start(dir.join("moonlight/Moonlight.exe"),ReceiverLaunchOpts {
+            host, client_name:"ABR-RECEIVER".into(),tap_dll:dir.join("lanstream_tap.dll"),
+            width:1920,height:1080,fps:60,bitrate_kbps:36000,display_mode:"windowed".into(),
+            video_codec:"HEVC".into(),audio_device:"vcam".into(),available_audio:vec![],
+            virtual_capture_card:true,force_software_decoder:false,prevent_minimize_freeze:true,
+            auto_reconnect:false,
+        },Arc::new(Mutex::new(None)),Arc::new(|_,_|{}),Arc::new(|s|eprintln!("{s}"))).unwrap();
+        let reader=lanstream_shm::ShmVideoReader::open_default().unwrap();
+        let mut pid=None;
+        let mut rates=Vec::new();
+        for _ in 0..36 {
+            thread::sleep(Duration::from_secs(1));
+            let tel=reader.peek_telemetry();
+            if tel.active && tel.seq>5 {
+                let p=rec.child_pid().unwrap();
+                assert_eq!(*pid.get_or_insert(p),p);
+                let rate=crate::quality::current("127.0.0.1".parse().unwrap());
+                eprintln!("pid={p} seq={} rate={rate:?}",tel.seq);
+                if let Some((_,v))=rate {
+                    if rates.last()!=Some(&v) {rates.push(v);}
+                }
+                if rates.len()>=3 {break;}
+            }
+        }
+        rec.stop();
+        sender.stop();
+        assert!(rates.len()>=2,"{rates:?}");
+    }
+
+    #[test]
     fn sunshine_config_enforces_420hz_0cuda_and_vanguard_safety() {
         let win10_nv = build_sunshine_config(&SunshineConfigOpts {
             state_dir: r"C:\Users\Admin\AppData\Roaming\LANStream\sender".to_owned(),
@@ -1806,7 +1856,7 @@ mod tests {
         assert!(win10_nv.contains("capture = ddx\n"));
         assert!(win10_nv.contains("encoder = nvenc\n"));
         assert!(win10_nv.contains("stream_audio = disabled\n"));
-        assert!(win10_nv.contains("fec_percentage = 10\n"));
+        assert!(win10_nv.contains("fec_percentage = 20\n"));
         assert!(win10_nv.contains("min_threads = 4\n"));
         assert!(win10_nv.contains("nvenc_preset = 1\n"));
         assert!(win10_nv.contains("nvenc_twopass = disabled\n"));

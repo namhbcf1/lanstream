@@ -137,6 +137,10 @@ impl LoopbackCapture {
         }
     }
 
+    pub fn finished(&self) -> bool {
+        self.handle.as_ref().is_none_or(|h| h.is_finished())
+    }
+
     /// Dừng thu và chờ luồng kết thúc tối đa 1 giây. Gọi nhiều lần vẫn an toàn.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -190,8 +194,10 @@ pub fn list_audio_apps() -> Vec<AudioAppSession> {
 
     // 1. Owners of live render audio sessions (enumeration may fail: the window list still works).
     let mut sessions: Vec<(u32, String)> = Vec::new();
-    if let Ok(session_pids) = unsafe { enumerate_render_session_pids() } {
-        for pid in session_pids {
+    let mut active = Vec::new();
+    if let Ok(session_pids) = unsafe { render_sessions() } {
+        for (pid,playing) in session_pids {
+            if playing {active.push(pid);}
             if pid == 0 || pid == own_pid || !in_own_session(pid, own_session) {
                 continue;
             }
@@ -212,26 +218,23 @@ pub fn list_audio_apps() -> Vec<AudioAppSession> {
         }
     }
 
-    merge_app_sources(&sessions, &windows, own_pid)
+    let mut apps = merge_app_sources(&sessions, &windows, own_pid);
+    for app in &mut apps {
+        if let Some(pid) = sessions.iter().filter(|(pid,name)| active.contains(pid) && name.eq_ignore_ascii_case(&app.exe)).map(|(pid,_)| *pid).min() {
+            app.pid=pid;
+        }
+    }
+    apps.sort_by_key(|app| !active.contains(&app.pid));
+    apps
 }
 
 /// Tìm PID đang chạy theo tên tệp thực thi (không phân biệt hoa thường, có hoặc không có `.exe`).
 ///
 /// Ưu tiên tiến trình đang sở hữu phiên âm thanh (theo [`list_audio_apps`]); nếu không có thì lấy
 /// tiến trình khớp đầu tiên (PID nhỏ nhất) từ ảnh chụp danh sách tiến trình.
+#[cfg(test)]
 pub fn find_pid_by_exe(exe: &str) -> Option<u32> {
-    let wanted = normalize_exe_name(exe)?;
-    if let Some(session) = list_audio_apps().into_iter().find(|s| s.exe == wanted) {
-        return Some(session.pid);
-    }
-    let own_pid = std::process::id();
-    snapshot_processes()
-        .into_iter()
-        .filter(|(pid, name)| {
-            *pid != 0 && *pid != own_pid && name.eq_ignore_ascii_case(&wanted)
-        })
-        .map(|(pid, _)| pid)
-        .min()
+    resolve_process(exe,None)
 }
 
 // ---------------------------------------------------------------------------
@@ -729,44 +732,67 @@ fn target_label_for(target: &CaptureTarget) -> String {
 // WASAPI session enumeration
 // ---------------------------------------------------------------------------
 
-/// PID của mọi phiên render (còn hiệu lực) trên thiết bị phát mặc định.
-///
-/// Gồm cả phiên đang `Inactive` (ứng dụng vẫn mở, vừa phát xong hoặc tạm dừng) để ứng dụng không
-/// biến mất khỏi danh sách mỗi khi tạm ngừng phát; chỉ bỏ phiên đã `Expired`.
-unsafe fn enumerate_render_session_pids() -> Result<Vec<u32>, String> {
-    let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-        .map_err(|e| format!("Không truy cập được thiết bị âm thanh: {}", hr_text(e.code())))?;
-    let device = enumerator
-        .GetDefaultAudioEndpoint(eRender, eConsole)
-        .map_err(|e| format!("Không có thiết bị phát âm thanh mặc định: {}", hr_text(e.code())))?;
-    let manager: IAudioSessionManager2 = device
-        .Activate(CLSCTX_ALL, None)
-        .map_err(|e| format!("Không truy cập được danh sách phiên âm thanh: {}", hr_text(e.code())))?;
-    let sessions = manager
-        .GetSessionEnumerator()
-        .map_err(|e| format!("Không lấy được danh sách phiên âm thanh: {}", hr_text(e.code())))?;
-    let count = sessions
-        .GetCount()
-        .map_err(|e| format!("Không đếm được phiên âm thanh: {}", hr_text(e.code())))?;
-    let mut pids = Vec::new();
-    for index in 0..count.max(0) {
-        let Ok(control) = sessions.GetSession(index) else {
-            continue;
-        };
-        let Ok(state) = control.GetState() else {
-            continue;
-        };
-        if state.0 == AudioSessionStateExpired.0 {
-            continue;
-        }
-        let Ok(control2) = control.cast::<IAudioSessionControl2>() else {
-            continue;
-        };
-        if let Ok(pid) = control2.GetProcessId() {
-            pids.push(pid);
+pub fn default_output_id() -> Option<String> {
+    let _com = ComGuard::mta();
+    unsafe {
+        let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let dev = e.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        let id = dev.GetId().ok()?;
+        let name = id.to_string().ok();
+        CoTaskMemFree(Some(id.0.cast()));
+        name
+    }
+}
+
+// Include games routed to USB/Bluetooth outputs even when the default output is HDMI.
+unsafe fn render_sessions() -> Result<Vec<(u32,bool)>, String> {
+    let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        .map_err(|e| e.to_string())?;
+    let devices = e.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).map_err(|e| e.to_string())?;
+    let mut result = Vec::new();
+    for d in 0..devices.GetCount().unwrap_or(0) {
+        let Ok(device) = devices.Item(d) else { continue };
+        let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+        let Ok(sessions) = manager.GetSessionEnumerator() else { continue };
+        for i in 0..sessions.GetCount().unwrap_or(0) {
+            let Ok(control) = sessions.GetSession(i) else { continue };
+            let Ok(state) = control.GetState() else { continue };
+            if state == AudioSessionStateExpired { continue; }
+            let Ok(ctrl) = control.cast::<IAudioSessionControl2>() else { continue };
+            if let Ok(pid) = ctrl.GetProcessId() {
+                result.push((pid, state == AudioSessionStateActive));
+            }
         }
     }
-    Ok(pids)
+    Ok(result)
+}
+
+fn choose_process(candidates: &[(u32,bool)], current: Option<u32>) -> Option<u32> {
+    candidates.iter().min_by_key(|(pid,active)| (!active,Some(*pid)!=current,*pid)).map(|pair| pair.0)
+}
+
+pub fn has_render_session(pid:u32)->bool {
+    let _com = ComGuard::mta();
+    unsafe { render_sessions() }.is_ok_and(|sessions| sessions.contains(&(pid,true)))
+}
+pub fn resolve_process(exe: &str, current: Option<u32>) -> Option<u32> {
+    let wanted = normalize_exe_name(exe)?;
+    let own = std::process::id();
+    let session = process_session_id(own);
+    let _com = ComGuard::mta();
+    let sessions = unsafe {render_sessions()}.unwrap_or_default();
+    let candidates: Vec<_> = snapshot_processes().into_iter()
+        .filter(|(pid,name)| *pid != 0 && *pid != own && name.eq_ignore_ascii_case(&wanted) && in_own_session(*pid,session))
+        .map(|(pid,_)| (pid,sessions.contains(&(pid,true)))).collect();
+    choose_process(&candidates,current)
+}
+
+#[test]
+fn prefer_active_game_and_follow_restart() {
+    assert_eq!(choose_process(&[(11,false),(20,true)],Some(11)),Some(20));
+    assert_eq!(choose_process(&[(11,true),(20,true)],Some(20)),Some(20));
+    assert_eq!(choose_process(&[(21,true)],Some(20)),Some(21));
+    assert_eq!(choose_process(&[],Some(20)),None);
 }
 
 // ---------------------------------------------------------------------------
@@ -1404,20 +1430,16 @@ fn run_capture_loop(
     let mut queue: VecDeque<[f32; 2]> = VecDeque::with_capacity(OUT_RATE as usize);
     let mut clock_start = Instant::now();
     let mut emitted_frames: u64 = 0;
-    let mut pump_failed = false;
+
     let mut panic_logged = false;
 
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        if !pump_failed {
-            if let Err(error) = unsafe { pump_packets(capture, &mut converter, &mut queue) } {
-                // Thiết bị bị ngắt/đổi (ví dụ AUDCLNT_E_DEVICE_INVALIDATED): báo lỗi một lần rồi
-                // tiếp tục phát im lặng để nhịp phía sau không chết; dừng vẫn hoạt động bình thường.
-                pump_failed = true;
-                log_line(on_log, format!("Lỗi thu âm thanh: {}", hr_text(error.code())));
-            }
+        if let Err(error) = unsafe { pump_packets(capture, &mut converter, &mut queue) } {
+            log_line(on_log, format!("Lỗi thu âm thanh: {}", hr_text(error.code())));
+            break; // supervisor reopens WASAPI while the mixer keeps the TCP stream alive
         }
 
         let due_frames =
