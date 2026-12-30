@@ -835,7 +835,7 @@ impl LanStreamApp {
             if app.settings.mode == TabMode::Receiver {
                 app.ensure_scanner_started();
             }
-            if !profile::is_scoped() {
+            if !profile::is_scoped() && std::env::var("TP_ALLOW_GITHUB_CHECK").as_deref() == Ok("1") {
                 app.spawn_update_check(false);
             }
             if app.settings.mode == TabMode::Sender && app.settings.auto_start_sender {
@@ -2945,6 +2945,10 @@ fn to_wide_for_message(s: &str) -> Vec<u16> {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--farm-version")) {
+        println!("{}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if let Err(err) = profile::configure_from_args(std::env::args().skip(1)) {
         lanstream_shm::append_diag_event(
             "lanstream_app",
