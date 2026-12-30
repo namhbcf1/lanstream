@@ -17,6 +17,8 @@ mod quality;
 mod recorder;
 #[cfg(feature = "sender")]
 mod sender_audio;
+#[cfg(feature = "sender")]
+mod tray;
 mod telemetry;
 mod transport;
 mod ui_gpui;
@@ -605,6 +607,10 @@ fn load_or_default_settings(caps: &SystemSnapshot, mode_override: Option<TabMode
             cfg.webcam_mic_enabled = true;
             migrated = true;
         }
+        if !cfg.auto_start_sender {
+            cfg.auto_start_sender = true;
+            migrated = true;
+        }
     }
     if normalize_loaded_settings_for_gpu(&mut cfg, is_intel_igpu_only(&caps.hw)) {
         migrated = true;
@@ -811,6 +817,10 @@ impl LanStreamApp {
             shutdown_done: false,
         };
 
+        #[cfg(feature = "sender")]
+        if !app.smoke_mode {
+            crate::tray::start();
+        }
         if !app.smoke_mode {
             let init_snap = build_snapshot_from(
                 &app.caps,
@@ -2551,7 +2561,15 @@ impl LanStreamApp {
                 }
             }
         }
-        self.handle_automation() || self.exit_requested
+        let done = self.handle_automation() || self.exit_requested;
+        #[cfg(feature = "sender")]
+        {
+            return done || crate::tray::quit_requested();
+        }
+        #[cfg(not(feature = "sender"))]
+        {
+            done
+        }
     }
 
     pub(crate) fn shutdown(&mut self) {
@@ -2989,7 +3007,8 @@ impl LanStreamApp {
             UiAction::StopSender => self.stop_sender(),
             #[cfg(feature = "sender")]
             UiAction::ToggleAutoStartSender(v) => {
-                self.settings.auto_start_sender = v;
+                let _ = v;
+                self.settings.auto_start_sender = true;
                 save_settings(&self.settings);
             }
             #[cfg(feature = "sender")]

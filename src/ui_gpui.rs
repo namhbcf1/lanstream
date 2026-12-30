@@ -198,51 +198,6 @@ fn note_box(tone: Tone, text: impl Into<SharedString>) -> Div {
         )
 }
 
-/// Short card name for the dense GPU picker buttons (full names stay in the GPU tile/logs).
-fn short_gpu_name(name: &str) -> &str {
-    for prefix in [
-        "NVIDIA GeForce ",
-        "NVIDIA ",
-        "AMD Radeon ",
-        "AMD ",
-        "Intel(R) ",
-        "Intel ",
-    ] {
-        if let Some(rest) = name.strip_prefix(prefix) {
-            if !rest.is_empty() {
-                return rest;
-            }
-        }
-    }
-    name
-}
-
-/// Compact camera button label; full friendly names remain in the tooltip-less status line.
-fn short_camera_label(name: &str) -> String {
-    let trimmed = name.trim();
-    let count = trimmed.chars().count();
-    if count <= 28 {
-        trimmed.to_owned()
-    } else {
-        let mut out: String = trimmed.chars().take(27).collect();
-        out.push('…');
-        out
-    }
-}
-
-fn short_app_label(name: &str) -> String {
-    let trimmed = name.trim();
-    let count = trimmed.chars().count();
-    if count <= 22 {
-        trimmed.to_owned()
-    } else {
-        let mut out: String = trimmed.chars().take(21).collect();
-        out.push('…');
-        out
-    }
-}
-
-// ── Entry point ──────────────────────────────────────────────────────────────
 pub(crate) fn run(title: &str, cli: CliArgs) {
     let title = title.to_owned();
     gpui_kit::application()
@@ -273,18 +228,35 @@ pub(crate) fn run(title: &str, cli: CliArgs) {
             }
 
             let controller = Rc::new(RefCell::new(LanStreamApp::new(cli)));
-            let bounds = Bounds {
-                origin: point(px(90.), px(60.)),
-                size: gpui_kit::size(px(1160.), px(760.)),
-            };
-            let options = WindowOptions {
-                titlebar: Some(TitlebarOptions {
-                    title: Some(title.clone().into()),
+            #[cfg(all(feature = "sender", not(feature = "receiver")))]
+            let options = {
+                let bounds = Bounds::centered(None, gpui_kit::size(px(380.), px(190.)), cx);
+                WindowOptions {
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(title.clone().into()),
+                        ..Default::default()
+                    }),
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    is_resizable: false,
+                    is_minimizable: true,
                     ..Default::default()
-                }),
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(gpui_kit::size(px(1020.), px(690.))),
-                ..Default::default()
+                }
+            };
+            #[cfg(not(all(feature = "sender", not(feature = "receiver"))))]
+            let options = {
+                let bounds = Bounds {
+                    origin: point(px(90.), px(60.)),
+                    size: gpui_kit::size(px(1160.), px(760.)),
+                };
+                WindowOptions {
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(title.clone().into()),
+                        ..Default::default()
+                    }),
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(gpui_kit::size(px(1020.), px(690.))),
+                    ..Default::default()
+                }
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
                 let controller = controller.clone();
@@ -300,7 +272,6 @@ struct LanStreamView {
     ip_input: Entity<InputState>,
     record_path_input: Entity<InputState>,
     show_logs: bool,
-    apps_open: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -337,6 +308,14 @@ impl LanStreamView {
                 }
             },
         ));
+        #[cfg(feature = "sender")]
+        window.on_window_should_close(cx, move |_window, _cx| {
+            if crate::tray::quit_requested() {
+                return true;
+            }
+            crate::tray::hide_main_window();
+            false
+        });
         // Heartbeat: drains controller events, refreshes the view, closes on request.
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
             cx.background_executor()
@@ -363,7 +342,6 @@ impl LanStreamView {
             ip_input,
             record_path_input,
             show_logs: false,
-            apps_open: false,
             _subs: subs,
         }
     }
@@ -1357,640 +1335,7 @@ impl LanStreamView {
             .into_any_element()
     }
 
-    // ── Sender ───────────────────────────────────────────────────────────────
-    fn stat_tile(&self, label: &'static str, value: impl Into<SharedString>) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .flex_1()
-            .min_w(px(0.))
-            .p(px(14.))
-            .rounded(px(14.))
-            .bg(c(SURFACE))
-            .border_1()
-            .border_color(c(BORDER))
-            .child(div().text_size(px(12.)).text_color(c(MUTED)).child(label))
-            .child(
-                div()
-                    .text_size(px(15.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c(TEXT))
-                    .truncate()
-                    .child(value.into()),
-            )
-    }
-
-    /// Sender audio source (all system audio vs one app) + webcam mic mute/voice-only toggle.
-    #[cfg(feature = "sender")]
-    fn sender_audio_card(&self, m: &ViewModel, cx: &mut Context<Self>) -> Div {
-        let locked = m.sender_busy;
-        let mode_seg = seg(vec![
-            self.opt(
-                "aud-sys",
-                "Cả máy",
-                m.audio_send_mode != "app",
-                locked,
-                UiAction::SetAudioSendMode("system".to_owned()),
-            ),
-            self.opt(
-                "aud-app",
-                "Theo phần mềm",
-                m.audio_send_mode == "app",
-                locked,
-                UiAction::SetAudioSendMode("app".to_owned()),
-            ),
-        ]);
-        let mut el = card().p(px(14.)).gap(px(8.)).child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(10.))
-                .child(section_title("Âm thanh gửi (Máy 1)"))
-                .child(mode_seg),
-        );
-        if m.audio_send_mode == "app" {
-            let selected_row = m
-                .audio_apps
-                .iter()
-                .find(|a| a.exe.eq_ignore_ascii_case(m.audio_app_exe.trim()));
-            let selected_label = if m.audio_app_exe.trim().is_empty() {
-                "Chọn phần mềm...".to_owned()
-            } else if let Some(row) = selected_row {
-                if row.pid > 0 {
-                    format!("{} · {} · PID {}", row.label, row.exe, row.pid)
-                } else {
-                    format!("{} · {}", row.label, row.exe)
-                }
-            } else {
-                format!("{} · {}", m.audio_app_label, m.audio_app_exe)
-            };
-            let open = self.apps_open && !locked;
-            el = el.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(
-                        Button::new("audio-app-dropdown")
-                            .label(format!("{selected_label}  ▾"))
-                            .small()
-                            .rounded(px(8.))
-                            .flex_1()
-                            .disabled(locked)
-                            .when(open, |b| b.primary())
-                            .when(!open, |b| b.secondary())
-                            .on_click(cx.listener(
-                                |this, _: &ClickEvent, _: &mut Window, cx| {
-                                    this.apps_open = !this.apps_open;
-                                    if this.apps_open {
-                                        this.app
-                                            .borrow_mut()
-                                            .apply_action(UiAction::RefreshAudioApps);
-                                    }
-                                    cx.notify();
-                                },
-                            )),
-                    )
-                    .child(
-                        Button::new("audio-app-refresh")
-                            .label("Quét lại")
-                            .small()
-                            .rounded(px(8.))
-                            .secondary()
-                            .disabled(locked)
-                            .on_click(click(&self.app, UiAction::RefreshAudioApps)),
-                    ),
-            );
-            if open {
-                let mut list = div().id("sender-app-list").max_h(px(216.)).overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .p(px(6.))
-                    .rounded(px(10.))
-                    .bg(c(SURFACE_2))
-                    .border_1()
-                    .border_color(c(BORDER))
-                    .w_full();
-                if m.audio_apps.is_empty() {
-                    list = list.child(
-                        div()
-                            .px(px(6.))
-                            .py(px(6.))
-                            .text_size(px(12.))
-                            .text_color(c(MUTED))
-                            .child("Chưa có app/game nào đang chạy — mở app rồi thử lại."),
-                    );
-                } else {
-                    let shown: Vec<_> = m.audio_apps.iter().collect();
-                    let mut idx = 0usize;
-                    for app in shown {
-                        let active = app.exe.eq_ignore_ascii_case(m.audio_app_exe.trim());
-                        let label = if app.pid > 0 {
-                            format!(
-                                "{} · {} · PID {}",
-                                short_app_label(&app.label),
-                                app.exe,
-                                app.pid
-                            )
-                        } else {
-                            format!("{} · {}", short_app_label(&app.label), app.exe)
-                        };
-                        let exe = app.exe.clone();
-                        let app_label = app.label.clone();
-                        list = list.child(
-                            Button::new(format!("audio-app-{idx}"))
-                                .label(label)
-                                .small()
-                                .rounded(px(8.))
-                                .w_full().flex_shrink_0()
-                                .when(active, |b| b.primary())
-                                .when(!active, |b| b.ghost())
-                                .on_click(cx.listener(
-                                    move |this, _: &ClickEvent, _: &mut Window, cx| {
-                                        this.apps_open = false;
-                                        this.app.borrow_mut().apply_action(
-                                            UiAction::SelectAudioApp {
-                                                exe: exe.clone(),
-                                                label: app_label.clone(),
-                                            },
-                                        );
-                                        cx.notify();
-                                    },
-                                )),
-                        );
-                        idx += 1;
-                    }
-                }
-                el = el.child(list);
-            }
-            el = el.child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(c(FAINT))
-                    .child("Tự bắt lại khi game mở lại. Có thể đổi ứng dụng khi đang gửi."),
-            );
-        } else {
-            el = el.child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(c(FAINT))
-                    .child("Gửi toàn bộ âm thanh đang phát trên Máy 1 (game, Chrome, TikTok...)."),
-            );
-        }
-        let mic_caption = if !m.webcam_available {
-            "Không có webcam trên máy gửi — bắt buộc cần webcam có micro".to_owned()
-        } else {
-            "Bắt buộc lấy tiếng webcam · RNNoise + VAD tự lọc ồn, chỉ giữ giọng nói".to_owned()
-        };
-        el = el.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .flex_1()
-                        .min_w(px(0.))
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(c(TEXT_2))
-                                .child("Tiếng webcam (bắt buộc, tự lọc ồn)"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(c(FAINT))
-                                .truncate()
-                                .child(mic_caption),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .flex_none()
-                        .child(dot(Tone::Ok, 7.))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c(OK))
-                                .child("Bắt buộc bật"),
-                        ),
-                ),
-        );
-        let status = if m.audio_send_active && !m.audio_send_summary.is_empty() {
-            format!("Đang gửi: {}", m.audio_send_summary)
-        } else {
-            "Máy 2 chỉ nhận đúng nguồn tiếng đã chọn ở Máy 1.".to_owned()
-        };
-        el.child(
-            div()
-                .text_size(px(11.))
-                .text_color(c(FAINT))
-                .truncate()
-                .child(status),
-        )
-    }
-
-    #[cfg(feature = "sender")]
-    fn sender_view(&self, m: &ViewModel, cx: &mut Context<Self>) -> AnyElement {
-        let scoped = m.slot != 1;
-        let (tone, title, sub) = if m.sender_active {
-            let sub = if m.paired_count > 0 {
-                format!("Cổng {} · {} máy đã ghép", m.sender_port, m.paired_count)
-            } else {
-                format!("Cổng {} · chờ Máy 2 kết nối", m.sender_port)
-            };
-            (Tone::Ok, "Đang gửi", sub)
-        } else if m.sender_busy {
-            (Tone::Warn, "Đang khởi động...", "Chuẩn bị Sunshine".to_owned())
-        } else if scoped {
-            (Tone::Neutral, "Chưa gửi", "P2/P3 chỉ dùng để thu".to_owned())
-        } else {
-            (Tone::Neutral, "Chưa gửi", "Bấm Bắt đầu gửi để phát từ Máy 1".to_owned())
-        };
-
-        let main_btn: Button = if m.sender_active {
-            let a = self.app.clone();
-            Button::new("send-main")
-                .label(if m.sender_busy { "Đang dừng..." } else { "Dừng gửi" })
-                .danger()
-                .large()
-                .rounded(px(10.))
-                .disabled(m.sender_busy)
-                .on_click(move |_, _, _cx| {
-                    a.borrow_mut().apply_action(UiAction::StopSender);
-                })
-        } else {
-            let a = self.app.clone();
-            Button::new("send-main")
-                .label(if m.sender_busy { "Đang khởi động..." } else { "Bắt đầu gửi" })
-                .primary()
-                .large()
-                .rounded(px(10.))
-                .disabled(m.sender_busy || scoped)
-                .on_click(move |_, _, _cx| {
-                    a.borrow_mut().apply_action(UiAction::StartSender);
-                })
-        };
-
-        let mut hero = card()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(14.))
-                    .child(dot(tone, 12.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .flex_1()
-                            .min_w(px(0.))
-                            .child(
-                                div()
-                                    .text_size(px(26.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c(TEXT))
-                                    .child(title),
-                            )
-                            .child(div().text_size(px(13.5)).text_color(c(MUTED)).child(sub)),
-                    ),
-            )
-            .child(main_btn);
-        if let Some(client) = m.last_paired_client.as_str().strip_prefix("") {
-            if !client.is_empty() && m.sender_active {
-                hero = hero.child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(c(MUTED))
-                        .child(format!("Máy thu gần nhất: {client}")),
-                );
-            }
-        }
-
-        let tiles = div()
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(14.))
-                    .child(self.stat_tile("Màn hình gốc", m.display_summary.clone()))
-                    .child(self.stat_tile("GPU", m.gpu.clone())),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(14.))
-                    .child(self.stat_tile("Chế độ gửi", m.pipeline_summary.clone()))
-                    .child(self.stat_tile(
-                        "Mạng LAN",
-                        format!(
-                            "{} · {}",
-                            m.primary_ip.clone().unwrap_or_else(|| "--".to_owned()),
-                            m.nic_label
-                        ),
-                    )),
-            );
-
-        let guide = card()
-            .child(section_title("Hướng dẫn"))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .text_size(px(13.))
-                    .text_color(c(TEXT_2))
-                    .child("1 · Bấm Bắt đầu gửi trên Máy 1")
-                    .child("2 · Trên Máy 2, mở tab Nhận và chọn Máy 1")
-                    .child("3 · Chọn LANStream Capture Card trong OBS / TikTok LIVE"),
-            );
-
-        let left = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w(px(0.))
-            .min_h(px(0.))
-            .gap(px(14.))
-            .child(hero)
-            .child(tiles)
-            .child(guide)
-            .child(self.sender_audio_card(m, cx));
-
-        // Settings column.
-        let mut settings = card().child(section_title("Cài đặt"));
-        if m.displays.len() > 1 {
-            let locked = m.sender_active || m.sender_busy;
-            let mut list = div().flex().flex_col().gap(px(6.)).child(
-                div()
-                    .text_size(px(13.5))
-                    .text_color(c(TEXT_2))
-                    .child("Màn hình gửi"),
-            );
-            let auto_active = m.output_name.is_empty();
-            list = list.child(
-                Button::new("disp-auto")
-                    .label("Tự động (màn chính)")
-                    .small()
-                    .rounded(px(8.))
-                    .w_full()
-                    .disabled(locked)
-                    .when(auto_active, |b| b.primary())
-                    .when(!auto_active, |b| b.ghost())
-                    .on_click(click(&self.app, UiAction::SetOutputDisplay(String::new()))),
-            );
-            for (i, d) in m.displays.iter().enumerate() {
-                let active = m.output_name == d.device_name;
-                let label = format!("{} · {}×{} · {} Hz", d.label, d.width, d.height, d.refresh_hz);
-                list = list.child(
-                    Button::new(format!("disp-{i}"))
-                        .label(label)
-                        .small()
-                        .rounded(px(8.))
-                        .w_full()
-                        .disabled(locked)
-                        .when(active, |b| b.primary())
-                        .when(!active, |b| b.ghost())
-                        .on_click(click(&self.app, UiAction::SetOutputDisplay(d.device_name.clone()))),
-                );
-            }
-            settings = settings.child(list).child(divider());
-        } else {
-            settings = settings
-                .child(kv_row("Màn hình", m.display_summary.clone(), Some(Tone::Ok)))
-                .child(divider());
-        }
-
-        let sender_locked = m.sender_active || m.sender_busy;
-        let mut gpu_block = div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(
-                div()
-                    .text_size(px(13.5))
-                    .text_color(c(TEXT_2))
-                    .child("GPU thu & mã hoá"),
-            );
-        let auto_active = m.encoder_gpu.trim().is_empty();
-        gpu_block = gpu_block.child(
-            Button::new("enc-auto")
-                .label("Tự động (GPU đang xuất màn hình)")
-                .small()
-                .rounded(px(8.))
-                .w_full()
-                .disabled(sender_locked)
-                .when(auto_active, |b| b.primary())
-                .when(!auto_active, |b| b.ghost())
-                .on_click(click(&self.app, UiAction::SetEncoderGpu(String::new()))),
-        );
-        for (i, g) in m.gpus.iter().enumerate() {
-            let active = m.encoder_gpu == g.name;
-            let short = short_gpu_name(&g.name);
-            let label = if g.has_output {
-                format!("{short} · {}", g.backend_label)
-            } else {
-                format!("{short} · {} · không xuất màn hình", g.backend_label)
-            };
-            gpu_block = gpu_block.child(
-                Button::new(format!("enc-gpu-{i}"))
-                    .label(label)
-                    .small()
-                    .rounded(px(8.))
-                    .w_full()
-                    .disabled(sender_locked || !g.has_output)
-                    .when(active, |b| b.primary())
-                    .when(!active, |b| b.ghost())
-                    .on_click(click(&self.app, UiAction::SetEncoderGpu(g.name.clone()))),
-            );
-        }
-        if let Some(warn) = &m.encoder_warning {
-            gpu_block = gpu_block.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(c(WARN))
-                    .child(warn.clone()),
-            );
-        } else {
-            gpu_block = gpu_block.child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(c(FAINT))
-                    .child("Sunshine thu và mã hoá trên cùng GPU đang xuất màn hình."),
-            );
-        }
-        settings = settings.child(gpu_block).child(divider());
-
-        // Sender-side webcam: captured headlessly on Máy 1 (video only, no window on P1's
-        // desktop) and served to Máy 2 over LAN; Máy 2 never uses its own camera.
-        let mut webcam_block = div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .text_color(c(TEXT_2))
-                            .child("Webcam gửi kèm (Máy 1)"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .flex_none()
-                            .child(dot(Tone::Ok, 7.))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c(OK))
-                                    .child("Bắt buộc bật"),
-                            ),
-                    ),
-            );
-        if m.webcam_available {
-            let selected = m.webcam_device.trim().to_ascii_lowercase();
-            let missing = !selected.is_empty()
-                && !m
-                    .webcams
-                    .iter()
-                    .any(|n| n.eq_ignore_ascii_case(&selected));
-            for (i, cam) in m.webcams.iter().take(4).enumerate() {
-                let active = if selected.is_empty() {
-                    i == 0
-                } else {
-                    cam.eq_ignore_ascii_case(&selected)
-                };
-                webcam_block = webcam_block.child(
-                    Button::new(format!("webcam-dev-{i}"))
-                        .label(short_camera_label(cam))
-                        .small()
-                        .rounded(px(8.))
-                        .w_full()
-                        .when(active && m.webcam_overlay, |b| b.primary())
-                        .when(!(active && m.webcam_overlay), |b| b.ghost())
-                        .on_click(click(&self.app, UiAction::SetWebcamDevice(cam.clone()))),
-                );
-            }
-            if m.webcams.len() > 4 {
-                webcam_block = webcam_block.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(c(FAINT))
-                        .child(format!("+{} webcam khác", m.webcams.len() - 4)),
-                );
-            }
-            if missing {
-                webcam_block = webcam_block.child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(c(WARN))
-                        .child("Không thấy webcam đã chọn — dùng webcam khả dụng"),
-                );
-            }
-            let status = if m.webcam_active {
-                format!(
-                    "Đang gửi kèm luồng: {}",
-                    m.webcam_name.clone().unwrap_or_else(|| "Webcam".to_owned())
-                )
-            } else {
-                "Bắt buộc bật — tự ghép khi bấm Bắt đầu gửi".to_owned()
-            };
-            webcam_block = webcam_block.child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(c(FAINT))
-                    .truncate()
-                    .child(status),
-            );
-        } else {
-            webcam_block = webcam_block.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(c(FAINT))
-                    .child("Không phát hiện webcam trên máy gửi"),
-            );
-        }
-        webcam_block = webcam_block.child(
-            div()
-                .text_size(px(11.5))
-                .text_color(c(FAINT))
-                .child("Bắt buộc bật trên Máy 1 · không hiện trên màn hình P1 · mic webcam tự lọc ồn."),
-        );
-        settings = settings.child(webcam_block).child(divider());
-
-        settings = settings.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(13.5))
-                                .text_color(c(TEXT_2))
-                                .child("Tự phát khi mở ứng dụng"),
-                        )
-                        .child(
-                            Switch::new("auto-send")
-                                .checked(m.auto_start_sender)
-                                .on_change(switch(&self.app, UiAction::ToggleAutoStartSender)),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(c(FAINT))
-                        .child(format!("Cổng gửi {} · {} Hz", m.sender_port, m.refresh_hz)),
-                ),
-        );
-
-        let right = div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .min_h(px(0.))
-            .w(px(392.))
-            .gap(px(14.))
-            .child(settings);
-        div()
-            .flex()
-            .flex_1()
-            .min_h(px(0.))
-            .gap(px(14.))
-            .child(left)
-            .child(right)
-            .into_any_element()
-    }
-
-    // ── Log panel / footer ───────────────────────────────────────────────────
-    fn log_panel(&self, m: &ViewModel) -> Div {
+fn log_panel(&self, m: &ViewModel) -> Div {
         let start = m.logs.len().saturating_sub(9);
         let mut lines = div().flex().flex_col().gap(px(3.));
         if m.logs.is_empty() {
@@ -2088,51 +1433,132 @@ impl LanStreamView {
 }
 
 impl Render for LanStreamView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let m = self.app.borrow_mut().view_model();
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w(px(0.))
-            .child(self.top_bar(&m));
-        if let Some(notices) = self.notices(&m) {
-            body = body.child(div().flex_none().px(px(22.)).pt(px(14.)).child(notices));
+        #[cfg(feature = "sender")]
+        if m.mode == crate::TabMode::Sender {
+            return self.minimal_sender_view(&m);
         }
-        #[cfg(all(feature = "sender", feature = "receiver"))]
-        let content = match m.mode {
-            crate::TabMode::Sender => self.sender_view(&m, cx),
-            crate::TabMode::Receiver => self.receiver_view(&m),
-        };
-        #[cfg(all(feature = "sender", not(feature = "receiver")))]
-        let content = self.sender_view(&m, cx);
-        #[cfg(all(feature = "receiver", not(feature = "sender")))]
-        let content = self.receiver_view(&m);
-        body = body.child(
-            div()
+        #[cfg(feature = "receiver")]
+        {
+            let mut body = div()
                 .flex()
                 .flex_col()
                 .flex_1()
-                .min_h(px(0.))
-                .px(px(22.))
-                .pt(px(16.))
-                .pb(px(14.))
-                .overflow_hidden()
-                .child(content),
-        );
-        if self.show_logs {
-            body = body.child(self.log_panel(&m));
+                .min_w(px(0.))
+                .child(self.top_bar(&m));
+            if let Some(notices) = self.notices(&m) {
+                body = body.child(div().flex_none().px(px(22.)).pt(px(14.)).child(notices));
+            }
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .px(px(22.))
+                    .pt(px(16.))
+                    .pb(px(14.))
+                    .overflow_hidden()
+                    .child(self.receiver_view(&m)),
+            );
+            if self.show_logs {
+                body = body.child(self.log_panel(&m));
+            }
+            body = body.child(self.footer(&m, _cx));
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(c(BG))
+                .text_color(c(TEXT))
+                .font_family(UI_FONT)
+                .text_size(px(14.))
+                .child(body)
+                .into_any_element();
         }
-        body = body.child(self.footer(&m, cx));
-        div()
+        #[cfg(not(feature = "receiver"))]
+        {
+            self.minimal_sender_view(&m)
+        }
+    }
+}
+
+impl LanStreamView {
+    /// Ultra-minimal sender window (Máy 1): one ON/OFF button and a one-line status.
+    #[cfg(feature = "sender")]
+    fn minimal_sender_view(&self, m: &ViewModel) -> AnyElement {
+        let active = m.sender_active;
+        let busy = m.sender_busy;
+        let (status_text, status_tone) = if busy {
+            (
+                if active { "Đang dừng..." } else { "Đang khởi động..." },
+                Tone::Warn,
+            )
+        } else if active {
+            ("Đang gửi", Tone::Ok)
+        } else {
+            ("Đã tắt", Tone::Neutral)
+        };
+        let app = self.app.clone();
+        let button = Button::new("power-toggle")
+            .label(if busy {
+                "Đang xử lý..."
+            } else if active {
+                "TẮT"
+            } else {
+                "BẬT"
+            })
+            .large()
+            .rounded(px(12.))
+            .when(active, |b| b.danger())
+            .when(!active, |b| b.primary())
+            .disabled(busy)
+            .w_full()
+            .on_click(move |_, _, _cx| {
+                app.borrow_mut().apply_action(if active {
+                    UiAction::StopSender
+                } else {
+                    UiAction::StartSender
+                });
+            });
+        let mut root = div()
             .size_full()
             .flex()
             .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(12.))
+            .p(px(18.))
             .bg(c(BG))
             .text_color(c(TEXT))
             .font_family(UI_FONT)
-            .text_size(px(14.))
-            .child(body)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(dot(status_tone, 8.))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(TEXT_2))
+                            .child(status_text),
+                    ),
+            )
+            .child(div().w(px(250.)).child(button));
+        if let Some(err) = m.banner_error.as_ref().filter(|e| !e.trim().is_empty()) {
+            root = root.child(
+                div()
+                    .w_full()
+                    .max_w(px(320.))
+                    .text_size(px(11.5))
+                    .text_color(c(DANGER))
+                    .child(err.clone()),
+            );
+        }
+        root.into_any_element()
     }
 }
 

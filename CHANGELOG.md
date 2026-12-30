@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.5.1 — 2026-12-31 — Giao diện Gửi tối giản, tự bật khi mở, thu nhỏ vào khay hệ thống
+
+- **LANStream.exe (Máy 1) chỉ còn 1 nút BẬT/TẮT:** toàn bộ thẻ cài đặt, nguồn, hướng dẫn, nhật ký, IP/GPU, báo lỗi… được ẩn/xóa khỏi giao diện; chỉ còn nút Bật/Tắt lớn, dòng trạng thái ngắn (Đang gửi / Đang khởi động… / Đang dừng… / Đã tắt) và thông báo lỗi nếu có. Toàn bộ chức năng gửi, webcam bắt buộc, âm thanh, Sunshine, cập nhật… giữ nguyên.
+- **Tự bật khi mở app (auto-on):** `LANStream.exe` bật gửi ngay khi khởi động (webcam + tiếng webcam vẫn bắt buộc như v2.5.0); nếu thiếu webcam/mic sẽ báo lỗi dưới nút và không chạy.
+- **Khay hệ thống (mini tray):** thu nhỏ hoặc đóng cửa sổ sẽ ẩn xuống khay hệ thống, tiến trình và phiên gửi vẫn chạy bình thường. Click trái icon khay để mở lại; chuột phải có menu **Hiện LANStream** / **Thoát**. Chọn Thoát sẽ dừng gửi an toàn và gỡ icon khay.
+- Cửa sổ Gửi thu gọn còn 380×190, không cho kéo giãn; bản Nhận (`LANStreamReceiver.exe`) giữ nguyên giao diện và các công tắc webcam/tiếng webcam.
+
 ## v2.5.0 — 2026-12-30 — Tách app Gửi (Máy 1) và worker Nhận (TP Farm)
 
 - Cargo package `lanstream` giờ build hai binary một vai trò từ cùng mã nguồn:

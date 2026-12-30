@@ -1,6 +1,6 @@
 [package]
 name = "lanstream"
-version = "2.5.0"
+version = "2.5.1"
 edition = "2021"
 description = "LANStream - Dual-PC 420Hz Zero-HDMI Wireless Capture Card & Audio Bridge"
 autobins = false
