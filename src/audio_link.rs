@@ -20,6 +20,8 @@ pub const AUDIO_TCP_PORT: u16 = 48210;
 const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const MSG_PCM_S16: u8 = 1;
 const MSG_METADATA: u8 = 2;
+/// Receiver → sender control: include (`1`) or mute (`0`) the webcam mic in the PCM mix.
+const MSG_CONTROL_WEBCAM_MIC: u8 = 3;
 const CLIENT_FRESH_MS: u64 = 2_000;
 
 fn listener_cache() -> &'static Mutex<HashMap<u16, TcpListener>> {
@@ -57,6 +59,8 @@ struct ServerShared {
     stop: AtomicBool,
     latest: Mutex<LatestFrame>,
     cv: Condvar,
+    /// Receiver-requested webcam-mic inclusion. Sender capture itself stays always on.
+    remote_webcam_mic: AtomicBool,
 }
 
 /// Sender-side TCP fan-out server. One instance per sender audio session.
@@ -79,6 +83,7 @@ impl AudioStreamServer {
                 metadata: String::new(),
             }),
             cv: Condvar::new(),
+            remote_webcam_mic: AtomicBool::new(true),
         });
         let thread_shared = Arc::clone(&shared);
         let join = thread::Builder::new()
@@ -126,6 +131,11 @@ impl AudioStreamServer {
         self.shared.cv.notify_all();
     }
 
+    /// Whether a paired receiver currently wants the webcam mic mixed into its audio.
+    pub fn remote_webcam_mic_enabled(&self) -> bool {
+        self.shared.remote_webcam_mic.load(Ordering::Acquire)
+    }
+
     pub fn stop(&self) {
         self.shared.stop.store(true, Ordering::Release);
         self.shared.cv.notify_all();
@@ -159,7 +169,20 @@ fn accept_loop(
     while !shared.stop.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, addr)) => {
+                // A fresh receiver defaults to mic included; it immediately sends its own
+                // desired state over the reverse direction of this connection.
+                shared.remote_webcam_mic.store(true, Ordering::Release);
                 let client_shared = Arc::clone(&shared);
+                let ctrl_shared = Arc::clone(&shared);
+                if let Ok(mut ctrl_stream) = stream.try_clone() {
+                    let _ = thread::Builder::new()
+                        .name("lanstream-audio-ctrl".to_owned())
+                        .spawn(move || {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                control_reader_loop(&mut ctrl_stream, ctrl_shared);
+                            }));
+                        });
+                }
                 let log = Arc::clone(&on_log);
                 let _ = thread::Builder::new()
                     .name("lanstream-audio-client".to_owned())
@@ -186,6 +209,62 @@ fn write_message(stream: &mut TcpStream, kind: u8, bytes: &[u8]) -> std::io::Res
     stream.write_all(&[kind])?;
     stream.write_all(bytes)?;
     Ok(())
+}
+
+fn read_exact_interruptible(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    shared: &ServerShared,
+) -> bool {
+    let mut got = 0usize;
+    while got < buf.len() {
+        if shared.stop.load(Ordering::Acquire) {
+            return false;
+        }
+        match stream.read(&mut buf[got..]) {
+            Ok(0) => return false,
+            Ok(n) => got += n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Reads tiny receiver → sender control frames (`[len BE][kind][value]`) on a clone of the
+/// audio socket. Unknown frames are ignored; disconnect simply ends the loop.
+fn control_reader_loop(stream: &mut TcpStream, shared: Arc<ServerShared>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    loop {
+        let mut header = [0u8; 4];
+        if !read_exact_interruptible(stream, &mut header, &shared) {
+            break;
+        }
+        let len = u32::from_be_bytes(header) as usize;
+        if !(2..=64).contains(&len) {
+            break;
+        }
+        let mut payload = vec![0u8; len];
+        if !read_exact_interruptible(stream, &mut payload, &shared) {
+            break;
+        }
+        if payload[0] == MSG_CONTROL_WEBCAM_MIC && payload[1] <= 1 {
+            shared
+                .remote_webcam_mic
+                .store(payload[1] == 1, Ordering::Release);
+        }
+    }
+}
+
+fn send_control_webcam_mic(stream: &mut TcpStream, enabled: bool) -> std::io::Result<()> {
+    stream.write_all(&[0, 0, 0, 2, MSG_CONTROL_WEBCAM_MIC, u8::from(enabled)])
 }
 
 fn client_loop(mut stream: TcpStream, shared: Arc<ServerShared>) {
@@ -252,6 +331,8 @@ struct ClientShared {
     connected: AtomicBool,
     last_packet_ms: AtomicU64,
     metadata: Mutex<String>,
+    webcam_mic_wanted: AtomicBool,
+    control_stream: Mutex<Option<TcpStream>>,
 }
 
 /// Receiver-side audio client: pulls PCM from the sender's TCP server and writes it into the
@@ -267,7 +348,17 @@ impl AudioStreamClient {
         port: u16,
         on_log: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Self {
-        Self::start_impl(host, port, on_log, None)
+        Self::start_with_mic(host, port, true, on_log)
+    }
+
+    /// Starts the receiver audio link with an initial webcam-mic preference sent to Máy 1.
+    pub fn start_with_mic(
+        host: String,
+        port: u16,
+        webcam_mic_enabled: bool,
+        on_log: Arc<dyn Fn(String) + Send + Sync>,
+    ) -> Self {
+        Self::start_impl(host, port, on_log, None, webcam_mic_enabled)
     }
 
     fn start_impl(
@@ -275,12 +366,15 @@ impl AudioStreamClient {
         port: u16,
         on_log: Arc<dyn Fn(String) + Send + Sync>,
         shm_name: Option<String>,
+        webcam_mic_enabled: bool,
     ) -> Self {
         let shared = Arc::new(ClientShared {
             stop: AtomicBool::new(false),
             connected: AtomicBool::new(false),
             last_packet_ms: AtomicU64::new(0),
             metadata: Mutex::new(String::new()),
+            webcam_mic_wanted: AtomicBool::new(webcam_mic_enabled),
+            control_stream: Mutex::new(None),
         });
         let thread_shared = Arc::clone(&shared);
         let shm_clone = shm_name;
@@ -311,6 +405,21 @@ impl AudioStreamClient {
             }
             if handle.is_finished() {
                 let _ = handle.join();
+            }
+        }
+    }
+
+    /// Receiver toggle: ask Máy 1 to include or mute the webcam mic in the PCM mix.
+    /// The sender keeps capturing the webcam mic; only its inclusion in the stream changes.
+    pub fn set_webcam_mic(&self, enabled: bool) {
+        self.shared.webcam_mic_wanted.store(enabled, Ordering::Release);
+        let mut guard = match self.shared.control_stream.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(stream) = guard.as_mut() {
+            if stream.set_write_timeout(Some(Duration::from_millis(500))).is_ok() {
+                let _ = send_control_webcam_mic(stream, enabled);
             }
         }
     }
@@ -391,6 +500,20 @@ fn receive_loop(
         };
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+        // Send our webcam-mic preference immediately and keep a write clone for live toggles.
+        let ctrl = stream.try_clone().ok();
+        if let Some(mut c) = ctrl {
+            let _ = c.set_write_timeout(Some(Duration::from_millis(500)));
+            let _ = send_control_webcam_mic(
+                &mut c,
+                shared.webcam_mic_wanted.load(Ordering::Acquire),
+            );
+            let mut guard = match shared.control_stream.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            *guard = Some(c);
+        }
         waiting_logged = false;
         let mut got_first = false;
         let mut last_rx = Instant::now();
@@ -471,6 +594,13 @@ fn receive_loop(
                 _ => {}
             }
         }
+        {
+            let mut guard = match shared.control_stream.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            *guard = None;
+        }
         shared.connected.store(false, Ordering::Release);
         if !shared.stop.load(Ordering::Acquire) {
             on_log("Mất âm thanh từ Máy 1, đang thử lại...".to_owned());
@@ -525,6 +655,7 @@ mod tests {
                 }
             }),
             Some(shm_name.clone()),
+            true,
         );
 
         // Push a constant stereo pattern: L=+3000, R=-3000, 480 frames per packet.
@@ -548,6 +679,19 @@ mod tests {
         assert!(connected, "client did not connect: {logs:?}");
         assert!(client.metadata().contains("chrome.exe"));
         assert!(client.metadata().contains("Mic webcam: bật"));
+        // Receiver → sender webcam-mic toggle travels over the reverse direction.
+        client.set_webcam_mic(false);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && server.remote_webcam_mic_enabled() {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!server.remote_webcam_mic_enabled(), "mic-off control did not reach sender");
+        client.set_webcam_mic(true);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !server.remote_webcam_mic_enabled() {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(server.remote_webcam_mic_enabled(), "mic-on control did not reach sender");
 
         // Keep feeding while reading the SHM ring from a separate reader.
         let reader = ShmAudioReader::open_named(&shm_name).expect("audio reader");

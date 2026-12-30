@@ -1,14 +1,21 @@
-#![cfg_attr(not(test), windows_subsystem = "windows")]
+#![cfg_attr(not(all(feature = "sender", feature = "receiver")), allow(dead_code, unused_imports))]
 
+#[cfg(feature = "receiver")]
+mod farm_background;
+#[cfg(feature = "receiver")]
 mod aac_mft;
+#[cfg(feature = "sender")]
 mod audio_capture;
 mod audio_link;
 mod discovery;
 mod engine;
+#[cfg(feature = "receiver")]
 mod fmp4;
 mod profile;
 mod quality;
+#[cfg(feature = "receiver")]
 mod recorder;
+#[cfg(feature = "sender")]
 mod sender_audio;
 mod telemetry;
 mod transport;
@@ -16,6 +23,7 @@ mod ui_gpui;
 mod updater;
 mod voice_dsp;
 mod webcam;
+#[cfg(feature = "sender")]
 mod webcam_audio;
 mod win_native;
 
@@ -587,6 +595,17 @@ fn load_or_default_settings(caps: &SystemSnapshot, mode_override: Option<TabMode
     if let Some(m) = mode_override {
         cfg.mode = m;
     }
+    // Sender (Máy 1) is mandatory webcam + webcam-audio: old/off values are forced on.
+    if matches!(mode_override, Some(TabMode::Sender)) {
+        if !cfg.webcam_overlay {
+            cfg.webcam_overlay = true;
+            migrated = true;
+        }
+        if !cfg.webcam_mic_enabled {
+            cfg.webcam_mic_enabled = true;
+            migrated = true;
+        }
+    }
     if normalize_loaded_settings_for_gpu(&mut cfg, is_intel_igpu_only(&caps.hw)) {
         migrated = true;
     }
@@ -632,8 +651,10 @@ pub(crate) struct LanStreamApp {
     webcam_feed: Option<webcam::WebcamFeed>,
     webcams: Vec<String>,
     last_webcam_scan_ms: u64,
+    #[cfg(feature = "sender")]
     audio_session: Option<sender_audio::SenderAudioSession>,
     audio_client: Option<audio_link::AudioStreamClient>,
+    #[cfg(feature = "sender")]
     audio_apps: Vec<audio_capture::AudioAppSession>,
     last_audio_scan_ms: u64,
     paired_count: u32,
@@ -645,13 +666,17 @@ pub(crate) struct LanStreamApp {
     receiver_busy: bool,
     receiver_connected: bool,
     receiver_status_detail: String,
+    remote_host_ip: String,
+    #[cfg(feature = "receiver")]
     recorder_session: Option<recorder::RecorderSession>,
     /// True while the user wants a receiver session running (set on start, cleared on explicit stop).
     user_wants_receiver: bool,
     resume_host: Option<String>,
     warned_recorder_error: bool,
     pending_recorder_restart: bool,
+    #[cfg(feature = "receiver")]
     recorder_stopping: bool,
+    #[cfg(feature = "receiver")]
     recorder_stop_handle: Option<thread::JoinHandle<()>>,
     last_record_summary: Option<String>,
     shm_reader: Option<lanstream_shm::ShmVideoReader>,
@@ -737,8 +762,10 @@ impl LanStreamApp {
             webcam_feed: None,
             webcams: webcam::list_webcams(),
             last_webcam_scan_ms: 0,
+            #[cfg(feature = "sender")]
             audio_session: None,
             audio_client: None,
+            #[cfg(feature = "sender")]
             audio_apps: Vec::new(),
             last_audio_scan_ms: 0,
             paired_count: 0,
@@ -750,6 +777,8 @@ impl LanStreamApp {
             receiver_busy: false,
             receiver_connected: false,
             receiver_status_detail: "Sẵn sàng".to_owned(),
+            remote_host_ip: String::new(),
+            #[cfg(feature = "receiver")]
             recorder_session: None,
             user_wants_receiver: false,
             resume_host: if !cli.smoke_test && std::env::args().any(|a|a=="--resume-source") {
@@ -758,7 +787,9 @@ impl LanStreamApp {
             } else {None},
             warned_recorder_error: false,
             pending_recorder_restart: false,
+            #[cfg(feature = "receiver")]
             recorder_stopping: false,
+            #[cfg(feature = "receiver")]
             recorder_stop_handle: None,
             last_record_summary: None,
             shm_reader: lanstream_shm::ShmVideoReader::open_default().ok(),
@@ -815,6 +846,7 @@ impl LanStreamApp {
             if !profile::is_scoped() && !app.caps.firewall_ready && app.caps.elevated {
                 app.spawn_install_firewall(true);
             }
+            #[cfg(feature = "receiver")]
             if !app.caps.vcam_ready && app.caps.elevated {
                 app.spawn_register_vcam(true);
             }
@@ -832,14 +864,18 @@ impl LanStreamApp {
                     }
                 });
             }
+            #[cfg(feature = "receiver")]
             if app.settings.mode == TabMode::Receiver {
                 app.ensure_scanner_started();
             }
-            if !profile::is_scoped() && std::env::var("TP_ALLOW_GITHUB_CHECK").as_deref() == Ok("1") {
-                app.spawn_update_check(false);
-            }
-            if app.settings.mode == TabMode::Sender && app.settings.auto_start_sender {
-                app.start_sender();
+            #[cfg(feature = "sender")]
+            {
+                if !profile::is_scoped() && std::env::var("TP_ALLOW_GITHUB_CHECK").as_deref() == Ok("1") {
+                    app.spawn_update_check(false);
+                }
+                if app.settings.mode == TabMode::Sender && app.settings.auto_start_sender {
+                    app.start_sender();
+                }
             }
         }
         app.push_log(format!(
@@ -873,6 +909,7 @@ impl LanStreamApp {
         if let Some(err) = self.banner_error.as_deref().and_then(non_empty) {
             return Some(err);
         }
+        #[cfg(feature = "receiver")]
         if let Some(err) = self
             .recorder_session
             .as_ref()
@@ -915,6 +952,7 @@ impl LanStreamApp {
         if let Some(err) = &self.host_issue {
             details.insert("host_issue".to_owned(), serde_json::json!(err));
         }
+        #[cfg(feature = "receiver")]
         if let Some(err) = self
             .recorder_session
             .as_ref()
@@ -994,6 +1032,7 @@ impl LanStreamApp {
         }
     }
 
+    #[cfg(feature = "receiver")]
     fn ensure_scanner_started(&mut self) {
         if let Ok(mut guard) = self.scanner.lock() {
             if guard.is_none() {
@@ -1012,6 +1051,7 @@ impl LanStreamApp {
         }
     }
 
+    #[cfg(feature = "receiver")]
     fn sync_discovered_hosts(&mut self) {
         if let Ok(guard) = self.scanner.lock() {
             if let Some(ref sc) = *guard {
@@ -1046,6 +1086,7 @@ impl LanStreamApp {
         }
     }
 
+    #[cfg(feature = "receiver")]
     fn selected_host(&self) -> Option<DiscoveredHost> {
         self.discovered_hosts
             .iter()
@@ -1066,6 +1107,7 @@ impl LanStreamApp {
         });
     }
 
+    #[cfg(feature = "receiver")]
     fn spawn_register_vcam(&mut self, silent: bool) {
         let tx = self.tx.clone();
         let vcam_dll = self.vendor.vcam_dll.clone();
@@ -1076,6 +1118,7 @@ impl LanStreamApp {
         });
     }
 
+    #[cfg(feature = "sender")]
     fn spawn_update_check(&mut self, manual: bool) {
         if matches!(
             self.update_state,
@@ -1094,6 +1137,7 @@ impl LanStreamApp {
         });
     }
 
+    #[cfg(feature = "sender")]
     fn start_update_download(&mut self, info: updater::ReleaseInfo) {
         if matches!(
             self.update_state,
@@ -1138,19 +1182,23 @@ impl LanStreamApp {
         });
     }
 
+    #[cfg(feature = "sender")]
     fn apply_downloaded_update(&mut self, installer_path: PathBuf) {
         self.update_state = UpdateUiState::Applying;
-        self.stop_recorder_blocking();
-        self.stop_webcam_feed();
-        self.stop_webcam_server();
-        self.stop_receiver_audio();
-        self.stop_sender_audio();
-        if let Some(sess) = self.receiver_session.take() {
-            sess.stop();
+        #[cfg(feature = "receiver")]
+        {
+            self.stop_recorder_blocking();
+            self.stop_webcam_feed();
+            self.stop_receiver_audio();
+            if let Some(sess) = self.receiver_session.take() {
+                sess.stop();
+            }
+            self.receiver_busy = false;
+            self.receiver_connected = false;
+            self.receiver_status_detail = "Sẵn sàng".to_owned();
         }
-        self.receiver_busy = false;
-        self.receiver_connected = false;
-        self.receiver_status_detail = "Sẵn sàng".to_owned();
+        self.stop_webcam_server();
+        self.stop_sender_audio();
 
         if let Some(sess) = self.sender_session.take() {
             sess.stop();
@@ -1178,6 +1226,7 @@ impl LanStreamApp {
     }
 
     /// Display that Sunshine will capture when the sender starts (device name like `\\.\DISPLAY5`).
+    #[cfg(feature = "sender")]
     fn sender_target_display(&self) -> String {
         let selected = if self.caps.hw.displays.len() > 1 {
             self.settings.output_name.trim()
@@ -1199,11 +1248,13 @@ impl LanStreamApp {
 
     /// `(encoder_mode, adapter_name)` for Sunshine. Rejects a GPU that does not own the
     /// captured display so Sunshine cannot silently fall back to another encoder.
+    #[cfg(feature = "sender")]
     fn resolve_sender_encoder(&self) -> Result<(String, String), String> {
         let target = self.sender_target_display();
         engine::resolve_encoder_for_output(&self.caps.hw.gpus, &self.settings.encoder_gpu, &target)
     }
 
+    #[cfg(feature = "sender")]
     fn selected_webcam_name(&self) -> Option<String> {
         let sel = self.settings.webcam_device.trim();
         if !sel.is_empty() {
@@ -1219,6 +1270,7 @@ impl LanStreamApp {
     }
 
     /// Resolves the sender audio source (all system audio or one application's process tree).
+    #[cfg(feature = "sender")]
     fn resolve_audio_source(&self) -> Result<sender_audio::AudioSource, String> {
         if self.settings.audio_send_mode == "app" {
             let exe = self.settings.audio_app_exe.trim();
@@ -1234,6 +1286,7 @@ impl LanStreamApp {
         }
     }
 
+    #[cfg(feature = "sender")]
     fn apply_audio_selection(&mut self) {
         save_settings(&self.settings);
         if self.sender_session.is_some() {
@@ -1242,18 +1295,20 @@ impl LanStreamApp {
             if let Some(session) = &self.audio_session {
                 session.select_source(source);
             } else {
-                self.start_sender_audio(source);
+                let _ = self.start_sender_audio(source);
             }
         }
     }
 
+    #[cfg(feature = "sender")]
     fn stop_sender_audio(&mut self) {
         if let Some(mut sess) = self.audio_session.take() {
             sess.stop();
         }
     }
 
-    fn start_sender_audio(&mut self, source: sender_audio::AudioSource) {
+    #[cfg(feature = "sender")]
+    fn start_sender_audio(&mut self, source: sender_audio::AudioSource) -> Result<(), String> {
         self.stop_sender_audio();
         let tx = self.tx.clone();
         let on_log: Arc<dyn Fn(String) + Send + Sync> =
@@ -1261,28 +1316,28 @@ impl LanStreamApp {
                 let _ = tx.send(UiEvent::Log(m));
             });
         let webcam_name = self.selected_webcam_name();
-        match sender_audio::SenderAudioSession::start(
-            source,
-            webcam_name,
-            self.settings.webcam_mic_enabled,
-            on_log,
-        ) {
+        // Webcam mic is mandatory on the sender; receivers may only mute its inclusion.
+        match sender_audio::SenderAudioSession::start(source, webcam_name, true, on_log) {
             Ok(sess) => {
                 self.push_log(format!("Nguồn âm thanh Máy 1: {}", sess.metadata()));
                 self.audio_session = Some(sess);
+                Ok(())
             }
             Err(e) => {
                 self.push_log(format!("Không bật được âm thanh Máy 1: {e}"));
+                Err(e)
             }
         }
     }
 
+    #[cfg(feature = "receiver")]
     fn stop_receiver_audio(&mut self) {
         if let Some(client) = self.audio_client.take() {
             client.stop();
         }
     }
 
+    #[cfg(feature = "receiver")]
     fn start_receiver_audio(&mut self, host_ip: String) {
         self.stop_receiver_audio();
         let ip = host_ip.trim().to_owned();
@@ -1294,22 +1349,29 @@ impl LanStreamApp {
             Arc::new(move |m| {
                 let _ = tx.send(UiEvent::Log(m));
             });
-        let client = audio_link::AudioStreamClient::start(ip, audio_link::AUDIO_TCP_PORT, on_log);
+        let client = audio_link::AudioStreamClient::start_with_mic(
+            ip,
+            audio_link::AUDIO_TCP_PORT,
+            self.settings.webcam_mic_enabled,
+            on_log,
+        );
         self.audio_client = Some(client);
     }
 
     /// Sender side (Máy 1): starts the headless webcam server (video only, no window on
     /// P1's desktop). Receivers connect to it over TCP 48197 and bake the camera into
     /// their received video frames.
-    fn start_webcam_server(&mut self) {
-        if self.webcam_server.is_some() || !self.settings.webcam_overlay {
-            return;
+    #[cfg(feature = "sender")]
+    fn start_webcam_server(&mut self) -> Result<(), String> {
+        if self.webcam_server.is_some() {
+            return Ok(());
         }
         // Re-scan at start so a webcam plugged in after the app launched is picked up.
         self.webcams = webcam::list_webcams();
         if self.webcams.is_empty() {
-            self.push_log("Máy gửi không có webcam — bỏ qua webcam.".to_owned());
-            return;
+            return Err(
+                "Bắt buộc bật webcam nhưng không phát hiện webcam trên Máy 1.".to_owned(),
+            );
         }
         let chosen = if self.settings.webcam_device.trim().is_empty() {
             None
@@ -1324,16 +1386,16 @@ impl LanStreamApp {
         match webcam::start_server(chosen, webcam::WEBCAM_TCP_PORT, on_log) {
             Ok(Some(server)) => {
                 self.webcam_server = Some(server);
+                Ok(())
             }
-            Ok(None) => {
-                self.push_log("Máy gửi không có webcam — bỏ qua webcam.".to_owned());
-            }
-            Err(e) => {
-                self.push_log(format!("Không bật được webcam máy gửi: {e}"));
-            }
+            Ok(None) => Err(
+                "Bắt buộc bật webcam nhưng không phát hiện webcam trên Máy 1.".to_owned(),
+            ),
+            Err(e) => Err(format!("Không bật được webcam Máy 1: {e}")),
         }
     }
 
+    #[cfg(feature = "sender")]
     fn stop_webcam_server(&mut self) {
         if let Some(mut server) = self.webcam_server.take() {
             server.stop();
@@ -1343,6 +1405,7 @@ impl LanStreamApp {
     /// Receiver side (Máy 2): connects to the sender's webcam server and bakes the
     /// received camera into the decoded video frames (Capture Card ảo / OBS / TikTok).
     /// Never opens a local camera on the receiver machine.
+    #[cfg(feature = "receiver")]
     fn start_remote_webcam_feed(&mut self, host_ip: String, video_w: u32, video_h: u32) {
         if self.webcam_feed.is_some() || host_ip.trim().is_empty() {
             return;
@@ -1369,6 +1432,7 @@ impl LanStreamApp {
         }
     }
 
+    #[cfg(feature = "receiver")]
     fn stop_webcam_feed(&mut self) {
         if let Some(mut feed) = self.webcam_feed.take() {
             feed.stop();
@@ -1377,6 +1441,7 @@ impl LanStreamApp {
 
     /// Opens (or focuses) another LANStream profile window. Each profile is its own process
     /// with its own data folder / SHM namespace; P2 and P3 are receive-only.
+    #[cfg(feature = "receiver")]
     fn open_profile(&mut self, slot: u8) {
         if slot == 0 || slot > profile::MAX_PROFILE_SLOTS {
             return;
@@ -1414,6 +1479,7 @@ impl LanStreamApp {
         }
     }
 
+    #[cfg(feature = "sender")]
     fn start_sender(&mut self) {
         if self.sender_busy || self.sender_session.is_some() {
             return;
@@ -1444,15 +1510,30 @@ impl LanStreamApp {
             }
         };
 
+        // Webcam + webcam audio are mandatory on Máy 1: no UI/action may turn them off.
+        self.settings.webcam_overlay = true;
+        self.settings.webcam_mic_enabled = true;
+        self.webcams = webcam::list_webcams();
+        if self.webcams.is_empty() {
+            self.banner_error = Some(
+                "Bắt buộc bật webcam nhưng không phát hiện webcam trên Máy 1.".to_owned(),
+            );
+            return;
+        }
         self.banner_error = None;
-        self.sender_busy = true;
         // Webcam is captured on Máy 1 and served to receivers over LAN; no window is
         // created on P1's desktop. Audio is captured/mixed separately by sender_audio.
         self.stop_webcam_server();
-        if self.settings.webcam_overlay {
-            self.start_webcam_server();
+        if let Err(e) = self.start_webcam_server() {
+            self.banner_error = Some(e);
+            return;
         }
-        self.start_sender_audio(audio_source);
+        if let Err(e) = self.start_sender_audio(audio_source) {
+            self.stop_webcam_server();
+            self.banner_error = Some(e);
+            return;
+        }
+        self.sender_busy = true;
         save_settings(&self.settings);
 
         let tx = self.tx.clone();
@@ -1508,6 +1589,7 @@ impl LanStreamApp {
         });
     }
 
+    #[cfg(feature = "sender")]
     fn stop_sender(&mut self) {
         self.stop_sender_audio();
         self.stop_webcam_server();
@@ -1521,6 +1603,7 @@ impl LanStreamApp {
         }
     }
 
+    #[cfg(feature = "receiver")]
     fn probe_manual_ip_async(&mut self) {
         let ip = self.settings.manual_ip.trim().to_owned();
         if ip.is_empty() {
@@ -1550,6 +1633,7 @@ impl LanStreamApp {
         });
     }
 
+    #[cfg(feature = "receiver")]
     fn start_receiver(&mut self) {
         if self.receiver_busy || self.receiver_session.is_some() {
             return;
@@ -1585,11 +1669,14 @@ impl LanStreamApp {
                 raw.split(':').next().unwrap_or(raw).to_owned()
             });
         let (width, height) = resolution_dims(&self.settings.resolution);
+        self.remote_host_ip = remote_webcam_ip.clone();
         self.stop_webcam_feed();
         self.stop_receiver_audio();
         // The webcam belongs to Máy 1 (sender); Máy 2 only receives the side-channel
-        // feed and bakes it into the decoded video. Máy 2 never opens a local camera.
-        self.start_remote_webcam_feed(remote_webcam_ip.clone(), width, height);
+        // feed when its own webcam toggle is ON. Máy 2 never opens a local camera.
+        if self.settings.webcam_overlay {
+            self.start_remote_webcam_feed(remote_webcam_ip.clone(), width, height);
+        }
         self.start_receiver_audio(remote_webcam_ip);
 
         let tx = self.tx.clone();
@@ -1687,6 +1774,7 @@ impl LanStreamApp {
         });
     }
 
+    #[cfg(feature = "receiver")]
     fn resolve_record_target(&self) -> Result<recorder::RecordTarget, String> {
         // Recordings always go to the user-chosen local folder (or a manually entered SMB path).
         let folder = self.settings.record_path.trim();
@@ -1701,6 +1789,7 @@ impl LanStreamApp {
     }
 
     /// Folder shown in the UI, opened by "Mở thư mục" and used for the free-space hint.
+    #[cfg(feature = "receiver")]
     fn record_dir(&self) -> PathBuf {
         let p = self.settings.record_path.trim();
         if p.is_empty() {
@@ -1710,6 +1799,7 @@ impl LanStreamApp {
         }
     }
 
+    #[cfg(feature = "receiver")]
     fn start_recorder(&mut self) {
         if self.recorder_session.is_some() {
             return;
@@ -1764,6 +1854,7 @@ impl LanStreamApp {
         }
     }
 
+    #[cfg(feature = "receiver")]
     fn tick_recorder_watchdog(&mut self) {
         let Some(ref rec) = self.recorder_session else {
             return;
@@ -1791,6 +1882,7 @@ impl LanStreamApp {
         }
     }
 
+    #[cfg(feature = "receiver")]
     fn stop_recorder(&mut self) {
         if let Some(rec) = self.recorder_session.take() {
             if let Some(prev_h) = self.recorder_stop_handle.take() {
@@ -1805,6 +1897,7 @@ impl LanStreamApp {
         }
     }
 
+    #[cfg(feature = "receiver")]
     fn stop_recorder_blocking(&mut self) {
         if let Some(rec) = self.recorder_session.take() {
             let summary = rec.stop_with_summary();
@@ -1820,6 +1913,7 @@ impl LanStreamApp {
         }
     }
 
+    #[cfg(feature = "receiver")]
     fn open_folder_in_explorer(&mut self, dir_str: &str) {
         let trimmed = dir_str.trim();
         if trimmed.is_empty() {
@@ -1843,6 +1937,7 @@ impl LanStreamApp {
             self.push_log(format!("Không mở được thư mục {trimmed}: {e}"));
         }
     }
+    #[cfg(feature = "receiver")]
     fn stop_receiver(&mut self) {
         self.user_wants_receiver = false;
         self.stop_receiver_audio();
@@ -1881,6 +1976,7 @@ impl LanStreamApp {
                         self.banner_error = Some(e);
                     }
                 }
+                #[cfg(feature = "receiver")]
                 UiEvent::VcamRegistered { result: Ok(ok), silent } => {
                     self.caps.vcam_ready = ok;
                     if ok {
@@ -1889,17 +1985,20 @@ impl LanStreamApp {
                         self.push_log("Chưa xác nhận được driver LANStream Capture Card.".to_owned());
                     }
                 }
+                #[cfg(feature = "receiver")]
                 UiEvent::VcamRegistered { result: Err(e), silent } => {
                     if !silent {
                         self.record_error_telemetry("VcamRegError", &e);
                         self.banner_error = Some(e);
                     }
                 }
+                #[cfg(feature = "sender")]
                 UiEvent::SenderStarted(port, sess) => {
                     self.sender_busy = false;
                     self.sender_port = port;
                     self.sender_session = Some(sess);
                 }
+                #[cfg(feature = "sender")]
                 UiEvent::SenderFailed(e) => {
                     self.stop_webcam_server();
                     self.stop_sender_audio();
@@ -1907,6 +2006,7 @@ impl LanStreamApp {
                     self.record_error_telemetry("SenderFailed", &e);
                     self.banner_error = Some(e);
                 }
+                #[cfg(feature = "sender")]
                 UiEvent::SenderStopped => {
                     self.stop_webcam_server();
                     self.stop_sender_audio();
@@ -1915,10 +2015,12 @@ impl LanStreamApp {
                     self.last_paired_client.clear();
                     self.push_log("Đã dừng phát tín hiệu LAN.".to_owned());
                 }
+                #[cfg(feature = "sender")]
                 UiEvent::SenderPaired(who) => {
                     self.paired_count += 1;
                     self.last_paired_client = who;
                 }
+                #[cfg(feature = "receiver")]
                 UiEvent::ManualHostFound(host) => {
                     self.selected_host_key = format!("{}:{}", host.ip, host.stream_port);
                     if host.ip != "127.0.0.1" && self.settings.last_sender_ip != host.ip {
@@ -1939,6 +2041,7 @@ impl LanStreamApp {
                         self.discovered_hosts.push(host);
                     }
                 }
+                #[cfg(feature = "receiver")]
                 UiEvent::ReceiverStarted(sess) => {
                     self.receiver_busy = false;
                     self.receiver_connected = true;
@@ -1947,6 +2050,7 @@ impl LanStreamApp {
                         self.start_recorder();
                     }
                 }
+                #[cfg(feature = "receiver")]
                 UiEvent::ReceiverFailed(e) => {
                     self.stop_receiver_audio();
                     self.stop_webcam_feed();
@@ -1957,6 +2061,7 @@ impl LanStreamApp {
                     self.record_error_telemetry("ReceiverFailed", &e);
                     self.banner_error = Some(e);
                 }
+                #[cfg(feature = "receiver")]
                 UiEvent::ReceiverStatus(connected, detail) => {
                     self.receiver_connected = connected;
                     self.receiver_status_detail = detail;
@@ -1974,6 +2079,7 @@ impl LanStreamApp {
                         }
                     }
                 }
+                #[cfg(feature = "receiver")]
                 UiEvent::ReceiverStopped => {
                     self.stop_receiver_audio();
                     self.stop_webcam_feed();
@@ -1984,6 +2090,7 @@ impl LanStreamApp {
                     // Receiver stopped by the user: do not auto-restart it.
                     self.user_wants_receiver = false;
                 }
+                #[cfg(feature = "sender")]
                 UiEvent::UpdateChecked { outcome, manual } => {
                     if matches!(
                         self.update_state,
@@ -2021,6 +2128,7 @@ impl LanStreamApp {
                         }
                     }
                 }
+                #[cfg(feature = "sender")]
                 UiEvent::UpdateDownloadProgress {
                     version,
                     downloaded,
@@ -2032,9 +2140,11 @@ impl LanStreamApp {
                     };
                     self.update_state = UpdateUiState::Downloading { version, percent };
                 }
+                #[cfg(feature = "sender")]
                 UiEvent::UpdateReadyToApply(installer_path) => {
                     self.apply_downloaded_update(installer_path);
                 }
+                #[cfg(feature = "sender")]
                 UiEvent::UpdateFailed(e) => {
                     self.update_state = UpdateUiState::Idle;
                     self.record_error_telemetry("UpdateFailed", &e);
@@ -2068,6 +2178,7 @@ impl LanStreamApp {
                     });
                     self.push_log(text);
                 }
+                #[cfg(feature = "receiver")]
                 UiEvent::RecorderStopped(summary) => {
                     self.recorder_stopping = false;
                     if let Some(h) = self.recorder_stop_handle.take() {
@@ -2090,6 +2201,8 @@ impl LanStreamApp {
                         }
                     }
                 }
+                #[cfg(not(all(feature = "sender", feature = "receiver")))]
+                _ => {}
             }
         }
     }
@@ -2317,22 +2430,89 @@ impl LanStreamApp {
     /// Returns `true` when the front-end should close.
     pub(crate) fn tick(&mut self) -> bool {
         self.drain_events();
-        self.tick_recorder_watchdog();
-        if self.settings.mode == TabMode::Receiver {
-            if let Some(ref reader) = self.shm_reader {
-                self.vcam_telemetry = reader.peek_telemetry();
-                self.received_rate.sample(
-                    self.vcam_telemetry.active,
-                    self.vcam_telemetry.seq,
-                    lanstream_shm::now_tick_ms(),
-                );
+        #[cfg(feature = "receiver")]
+        {
+            self.tick_recorder_watchdog();
+            if self.settings.mode == TabMode::Receiver {
+                if let Some(ref reader) = self.shm_reader {
+                    self.vcam_telemetry = reader.peek_telemetry();
+                    self.received_rate.sample(
+                        self.vcam_telemetry.active,
+                        self.vcam_telemetry.seq,
+                        lanstream_shm::now_tick_ms(),
+                    );
+                }
             }
         }
         let now_ms = now_epoch_ms();
-        if !self.smoke_mode && self.settings.mode == TabMode::Receiver && now_ms.saturating_sub(self.health_tick)>=1000 {
+        #[cfg(feature = "receiver")]
+        if !self.smoke_mode && (self.settings.mode == TabMode::Receiver || std::env::var_os("TP_FARM_MAILBOX").is_some()) && now_ms.saturating_sub(self.health_tick)>=500 {
             self.health_tick=now_ms;
+        if let Some(dir) = std::env::var_os("TP_FARM_MAILBOX") {
+            farm_background::prepare("LANStream [P");
+            let path = std::path::PathBuf::from(dir).join(format!("{}.json", std::process::id()));
+            if let Ok(raw) = std::fs::read(&path) {
+                if let Ok(cmd) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                    let op = cmd["op"].as_str().unwrap_or_default();
+                    let v=&cmd["value"];
+                    let text=v.as_str().unwrap_or_default();
+                    let idle=!self.receiver_busy && self.receiver_session.is_none();
+                    let action=match op{
+                        "scan"=>Some(UiAction::ScanNetwork),
+                        "probe" if text.parse::<std::net::Ipv4Addr>().is_ok()=>Some(UiAction::ProbeManualIp(text.into())),
+                        "codec" if idle && matches!(text,"auto"|"H.264"|"HEVC")=>Some(UiAction::SetCodec(text.into())),
+                        "decode" if idle=>Some(UiAction::SetHardwareDecode(v==true)),
+                        "capture" if idle=>Some(UiAction::SetVirtualCaptureCard(v==true)),
+                        "auto_record"=>Some(UiAction::ToggleAutoRecord(v==true)),
+                        "record_path" if std::path::Path::new(text).is_dir()=>Some(UiAction::SetRecordPath(text.into())),
+                        _=>None,
+                    };
+                    let ok = if let Some(action)=action{self.apply_action(action);true}else{match op {
+                        "source" if !self.receiver_busy => {
+                            let id=cmd["value"].as_str().unwrap_or_default();
+                            if !id.is_empty() && self.discovered_hosts.iter().any(|h|h.host_id==id) {
+                                self.stop_receiver();
+                                self.resume_host=Some(id.to_owned());
+                                true
+                            } else { false }
+                        },
+                        "disconnect" => { self.resume_host=None; self.stop_receiver(); true },
+                        "record" if self.receiver_connected => { self.start_recorder(); true },
+                        "finish_record" => { self.stop_recorder(); true },
+                        _ => false,
+                    }};
+                    let reply = serde_json::json!({"id":cmd["id"],"ok":ok});
+                    let tmp = path.with_extension("tmp");
+                    if std::fs::write(&tmp,reply.to_string()).is_ok() {
+                        let _ = std::fs::rename(tmp,path.with_extension("ack"));
+                    }
+                }
+                let _ = std::fs::remove_file(path);
+            }
+        }
+
+            if let Some(dir)=std::env::var_os("TP_FARM_MAILBOX"){
+                let out=std::path::PathBuf::from(dir).join(format!("{}.lan",std::process::id()));
+                let tmp=out.with_extension("lan.tmp");
+                let cfg=&self.settings;
+                let state=serde_json::json!({
+                    "codec":cfg.video_codec,"decode":cfg.gpu_hardware_decode,"capture":cfg.virtual_capture_card,
+                    "auto_record":cfg.auto_record_fhd,"record_path":cfg.record_path,"error":self.banner_error,
+                    "sender":false,"sending":false,"webcam":cfg.webcam_overlay,
+                    "webcam_mic":cfg.webcam_mic_enabled,"camera":cfg.webcam_device,"cameras":self.webcams,
+                    "display":cfg.output_name,"encoder":cfg.encoder_gpu,"sound_mode":cfg.audio_send_mode,
+                    "displays":self.caps.hw.displays.iter().map(|d|d.device_name.clone()).collect::<Vec<_>>(),
+                    "gpus":self.caps.hw.gpus.iter().map(|g|g.name.clone()).collect::<Vec<_>>(),
+                    "apps":Vec::<String>::new(),
+                    "audio_app":cfg.audio_app_exe,"busy":self.receiver_busy
+                });
+                if std::fs::write(&tmp,state.to_string()).is_ok(){let _=std::fs::rename(tmp,out);}
+            }
             let t=&self.vcam_telemetry;
-            quality::publish("lan",serde_json::json!({"video":t.active,"width":t.width,"height":t.height,
+            quality::publish("lan",serde_json::json!({"pid":std::process::id(),"version":env!("CARGO_PKG_VERSION"),"role":"lan",
+                "recording":self.recorder_session.as_ref().is_some_and(|r|r.status().recording),
+                "hosts":self.discovered_hosts.iter().take(32).map(|h|serde_json::json!({"id":h.host_id,"name":h.host_name})).collect::<Vec<_>>(),
+                "video":t.active,"width":t.width,"height":t.height,
                 "fps":self.received_rate.measured,"audio":self.audio_client.as_ref().is_some_and(|c|c.is_connected()),
                 "sourceWidth":t.source_width,"motion":t.motion,"reserveFrames":t.reserve,
                 "gpuScale":t.gpu_scale,"connected":self.receiver_connected}));
@@ -2351,21 +2531,24 @@ impl LanStreamApp {
                 }
             }
         }
-        if self.settings.mode == TabMode::Sender
-            && now_ms.saturating_sub(self.last_webcam_scan_ms) >= 2000
+        #[cfg(feature = "sender")]
         {
-            self.last_webcam_scan_ms = now_ms;
-            self.webcams = webcam::list_webcams();
-        }
-        if (self.settings.mode == TabMode::Sender || self.audio_session.is_some())
-            && now_ms.saturating_sub(self.last_audio_scan_ms) >= 2000
-        {
-            self.last_audio_scan_ms = now_ms;
-            self.audio_apps = audio_capture::list_audio_apps();
-            if let Some(session) = &self.audio_session {
-                session.update_metadata();
-            } else if self.sender_session.is_some() && !self.sender_busy {
-                if let Ok(source) = self.resolve_audio_source() { self.start_sender_audio(source); }
+            if self.settings.mode == TabMode::Sender
+                && now_ms.saturating_sub(self.last_webcam_scan_ms) >= 2000
+            {
+                self.last_webcam_scan_ms = now_ms;
+                self.webcams = webcam::list_webcams();
+            }
+            if (self.settings.mode == TabMode::Sender || self.audio_session.is_some())
+                && now_ms.saturating_sub(self.last_audio_scan_ms) >= 2000
+            {
+                self.last_audio_scan_ms = now_ms;
+                self.audio_apps = audio_capture::list_audio_apps();
+                if let Some(session) = &self.audio_session {
+                    session.update_metadata();
+                } else if self.sender_session.is_some() && !self.sender_busy {
+                    if let Ok(source) = self.resolve_audio_source() { let _ = self.start_sender_audio(source); }
+                }
             }
         }
         self.handle_automation() || self.exit_requested
@@ -2376,16 +2559,22 @@ impl LanStreamApp {
             return;
         }
         self.shutdown_done = true;
-        self.stop_recorder_blocking();
-        self.stop_webcam_feed();
-        self.stop_webcam_server();
-        self.stop_receiver_audio();
-        self.stop_sender_audio();
-        if let Some(sess) = self.receiver_session.take() {
-            sess.stop();
+        #[cfg(feature = "receiver")]
+        {
+            self.stop_recorder_blocking();
+            self.stop_webcam_feed();
+            self.stop_receiver_audio();
+            if let Some(sess) = self.receiver_session.take() {
+                sess.stop();
+            }
         }
-        if let Some(sess) = self.sender_session.take() {
-            sess.stop();
+        #[cfg(feature = "sender")]
+        {
+            self.stop_webcam_server();
+            self.stop_sender_audio();
+            if let Some(sess) = self.sender_session.take() {
+                sess.stop();
+            }
         }
         if let Ok(mut guard) = self.scanner.lock() {
             if let Some(sc) = guard.take() {
@@ -2398,22 +2587,28 @@ impl LanStreamApp {
     }
 
     pub(crate) fn view_model(&mut self) -> ViewModel {
-        self.sync_discovered_hosts();
-        if self.settings.mode==TabMode::Receiver && !self.receiver_busy && self.receiver_session.is_none() {
-            if let Some(id)=self.resume_host.as_ref() {
-                if let Some(h)=self.discovered_hosts.iter().find(|h|h.host_id==*id){
-                    self.selected_host_key=format!("{}:{}",h.ip,h.stream_port);
-                    self.start_receiver();
+        #[cfg(feature = "receiver")]
+        {
+            self.sync_discovered_hosts();
+            if self.settings.mode==TabMode::Receiver && !self.receiver_busy && self.receiver_session.is_none() {
+                if let Some(id)=self.resume_host.as_ref() {
+                    if let Some(h)=self.discovered_hosts.iter().find(|h|h.host_id==*id){
+                        self.selected_host_key=format!("{}:{}",h.ip,h.stream_port);
+                        self.start_receiver();
+                    }
                 }
             }
         }
         // Slot 0 is the legacy no-argument launch and behaves as profile P1.
         let slot = profile::active_slot().max(1);
+        #[cfg(feature = "receiver")]
         let is_recording_now = self
             .recorder_session
             .as_ref()
             .map(|r| r.status().recording)
             .unwrap_or(false);
+        #[cfg(not(feature = "receiver"))]
+        let is_recording_now = false;
         let (top_status, top_tone) = if self.sender_session.is_some() {
             ("Đang gửi", Tone::Ok)
         } else if self.receiver_connected && is_recording_now {
@@ -2452,10 +2647,12 @@ impl LanStreamApp {
         let refresh_hz = primary_display
             .map(|d| d.refresh_hz)
             .unwrap_or(self.caps.hw.max_refresh_hz);
+        #[cfg(feature = "sender")]
+        let (gpu_tile, pipeline_summary, encoder_warning) = {
         let cap_method =
             engine::resolve_capture_method("auto", self.caps.win_build).to_ascii_uppercase();
         let target_display = self.sender_target_display();
-        let (gpu_tile, pipeline_summary, encoder_warning) = match engine::resolve_encoder_for_output(
+        match engine::resolve_encoder_for_output(
             &self.caps.hw.gpus,
             &self.settings.encoder_gpu,
             &target_display,
@@ -2500,7 +2697,11 @@ impl LanStreamApp {
                     Some(warn),
                 )
             }
+        }
         };
+        #[cfg(not(feature = "sender"))]
+        let (gpu_tile, pipeline_summary, encoder_warning) =
+            (self.caps.hw.primary_gpu.clone(), String::new(), None::<String>);
         let gpus: Vec<GpuRow> = self
             .caps
             .hw
@@ -2538,6 +2739,8 @@ impl LanStreamApp {
             .as_ref()
             .map(|f| f.is_connected())
             .unwrap_or(false);
+        #[cfg(feature = "sender")]
+        let (audio_rows, audio_send_summary) = {
         let mut audio_rows: Vec<AudioAppRow> = Vec::new();
         for app in &self.audio_apps {
             if audio_rows
@@ -2580,6 +2783,10 @@ impl LanStreamApp {
             .as_ref()
             .map(|s| s.metadata())
             .unwrap_or_default();
+        (audio_rows, audio_send_summary)
+        };
+        #[cfg(not(feature = "sender"))]
+        let (audio_rows, audio_send_summary): (Vec<AudioAppRow>, String) = (Vec::new(), String::new());
         let remote_audio_status = self
             .audio_client
             .as_ref()
@@ -2596,6 +2803,8 @@ impl LanStreamApp {
                 refresh_hz: h.refresh_hz,
             })
             .collect();
+        #[cfg(feature = "receiver")]
+        let (rec, record_free_gb, record_low_disk) = {
         let rec = self
             .recorder_session
             .as_ref()
@@ -2615,6 +2824,11 @@ impl LanStreamApp {
         let record_low_disk = record_space
             .map(|(f, t)| t > 0 && (f as f64 / (1024.0 * 1024.0 * 1024.0)) < 15.0)
             .unwrap_or(false);
+        (rec, record_free_gb, record_low_disk)
+        };
+        #[cfg(not(feature = "receiver"))]
+        let (rec, record_free_gb, record_low_disk): (RecView, Option<f64>, bool) =
+            (RecView::default(), None, false);
 
         ViewModel {
             mode: self.settings.mode,
@@ -2666,7 +2880,12 @@ impl LanStreamApp {
             audio_app_exe: self.settings.audio_app_exe.clone(),
             audio_app_label: self.settings.audio_app_label.clone(),
             audio_apps: audio_rows,
-            audio_send_active: self.audio_session.is_some(),
+            audio_send_active: {
+                #[cfg(feature = "sender")]
+                { self.audio_session.is_some() }
+                #[cfg(not(feature = "sender"))]
+                { false }
+            },
             audio_send_summary,
             remote_audio_active: self
                 .audio_client
@@ -2717,8 +2936,18 @@ impl LanStreamApp {
             } else {
                 "Chờ tín hiệu".to_owned()
             },
-            rec_active: self.recorder_session.is_some(),
-            rec_stopping: self.recorder_stopping,
+            rec_active: {
+                #[cfg(feature = "receiver")]
+                { self.recorder_session.is_some() }
+                #[cfg(not(feature = "receiver"))]
+                { false }
+            },
+            rec_stopping: {
+                #[cfg(feature = "receiver")]
+                { self.recorder_stopping }
+                #[cfg(not(feature = "receiver"))]
+                { false }
+            },
             rec,
             last_record_summary: self.last_record_summary.clone(),
             record_free_gb,
@@ -2729,6 +2958,7 @@ impl LanStreamApp {
     pub(crate) fn apply_action(&mut self, action: UiAction) {
         match action {
             UiAction::SetMode(mode) => {
+                #[cfg(all(feature = "sender", feature = "receiver"))]
                 if self.settings.mode != mode {
                     self.settings.mode = mode;
                     self.banner_error = None;
@@ -2737,7 +2967,10 @@ impl LanStreamApp {
                     }
                     save_settings(&self.settings);
                 }
+                #[cfg(not(all(feature = "sender", feature = "receiver")))]
+                let _ = mode;
             }
+            #[cfg(feature = "sender")]
             UiAction::DownloadUpdate => {
                 if let UpdateUiState::Available(info) = self.update_state.clone() {
                     self.start_update_download(info);
@@ -2750,16 +2983,21 @@ impl LanStreamApp {
                 self.push_log(format!("Đã sao chép địa chỉ IP LAN: {ip}"))
             }
 
+            #[cfg(feature = "sender")]
             UiAction::StartSender => self.start_sender(),
+            #[cfg(feature = "sender")]
             UiAction::StopSender => self.stop_sender(),
+            #[cfg(feature = "sender")]
             UiAction::ToggleAutoStartSender(v) => {
                 self.settings.auto_start_sender = v;
                 save_settings(&self.settings);
             }
+            #[cfg(feature = "sender")]
             UiAction::SetOutputDisplay(name) => {
                 self.settings.output_name = name;
                 save_settings(&self.settings);
             }
+            #[cfg(feature = "sender")]
             UiAction::SetEncoderGpu(name) => {
                 if self.sender_session.is_none() && !self.sender_busy {
                     let name = name.trim().to_owned();
@@ -2770,22 +3008,59 @@ impl LanStreamApp {
                 }
             }
             UiAction::ToggleWebcamOverlay(v) => {
-                self.settings.webcam_overlay = v;
-                save_settings(&self.settings);
-                if !v {
-                    self.stop_webcam_server();
-                } else if self.sender_session.is_some() && self.webcam_server.is_none() {
-                    self.start_webcam_server();
+                #[cfg(feature = "sender")]
+                if self.settings.mode == TabMode::Sender {
+                    // Mandatory on Máy 1: always force it back ON.
+                    let _ = v;
+                    self.settings.webcam_overlay = true;
+                    save_settings(&self.settings);
+                    if self.sender_session.is_some() && self.webcam_server.is_none() {
+                        if let Err(e) = self.start_webcam_server() {
+                            self.banner_error = Some(e);
+                        }
+                    }
+                }
+                #[cfg(feature = "receiver")]
+                if self.settings.mode == TabMode::Receiver {
+                    self.settings.webcam_overlay = v;
+                    save_settings(&self.settings);
+                    if self.settings.webcam_overlay {
+                        if self.receiver_session.is_some() && self.webcam_feed.is_none() {
+                            let ip = if !self.remote_host_ip.is_empty() {
+                                self.remote_host_ip.clone()
+                            } else {
+                                self.selected_host()
+                                    .map(|h| h.ip)
+                                    .unwrap_or_else(|| {
+                                        self.settings
+                                            .manual_ip
+                                            .trim()
+                                            .split(':')
+                                            .next()
+                                            .unwrap_or("")
+                                            .to_owned()
+                                    })
+                            };
+                            let (width, height) =
+                                resolution_dims(&self.settings.resolution);
+                            self.start_remote_webcam_feed(ip, width, height);
+                        }
+                    } else if let Some(mut feed) = self.webcam_feed.take() {
+                        feed.stop();
+                    }
                 }
             }
+            #[cfg(feature = "sender")]
             UiAction::SetWebcamDevice(name) => {
                 let name = name.trim().to_owned();
                 if self.settings.webcam_device != name {
                     self.settings.webcam_device = name;
                     save_settings(&self.settings);
-                    if self.settings.webcam_overlay && self.sender_session.is_some() {
+                    if self.sender_session.is_some() {
                         self.stop_webcam_server();
-                        self.start_webcam_server();
+                        if let Err(e) = self.start_webcam_server() {
+                            self.banner_error = Some(e);
+                        }
                     }
                     if self.audio_session.is_some() {
                         let webcam = self.selected_webcam_name();
@@ -2796,6 +3071,7 @@ impl LanStreamApp {
                     }
                 }
             }
+            #[cfg(feature = "sender")]
             UiAction::SetAudioSendMode(mode) => {
                 if !self.sender_busy {
                     let mode = if mode == "app" { "app" } else { "system" };
@@ -2805,6 +3081,7 @@ impl LanStreamApp {
                     }
                 }
             }
+            #[cfg(feature = "sender")]
             UiAction::SelectAudioApp { exe, label } => {
                 if !self.sender_busy {
                     self.settings.audio_app_exe = exe.trim().to_owned();
@@ -2813,6 +3090,7 @@ impl LanStreamApp {
                     self.apply_audio_selection();
                 }
             }
+            #[cfg(feature = "sender")]
             UiAction::RefreshAudioApps => {
                 self.audio_apps = audio_capture::list_audio_apps();
                 self.last_audio_scan_ms = now_epoch_ms();
@@ -2822,15 +3100,30 @@ impl LanStreamApp {
                 ));
             }
             UiAction::ToggleWebcamMic(v) => {
-                self.settings.webcam_mic_enabled = v;
-                save_settings(&self.settings);
-                if let Some(sess) = self.audio_session.as_mut() {
-                    sess.set_webcam_mic_enabled(v);
+                #[cfg(feature = "sender")]
+                if self.settings.mode == TabMode::Sender {
+                    // Mandatory on Máy 1: capture stays ON; receivers may mute inclusion only.
+                    let _ = v;
+                    self.settings.webcam_mic_enabled = true;
+                    save_settings(&self.settings);
+                    if let Some(sess) = self.audio_session.as_mut() {
+                        sess.set_webcam_mic_enabled(true);
+                    }
+                }
+                #[cfg(feature = "receiver")]
+                if self.settings.mode == TabMode::Receiver {
+                    self.settings.webcam_mic_enabled = v;
+                    save_settings(&self.settings);
+                    if let Some(client) = &self.audio_client {
+                        client.set_webcam_mic(v);
+                    }
                 }
             }
+            #[cfg(feature = "receiver")]
             UiAction::OpenProfile(slot) => self.open_profile(slot),
             UiAction::InstallFirewall => self.spawn_install_firewall(false),
 
+            #[cfg(feature = "receiver")]
             UiAction::ScanNetwork => {
                 self.ensure_scanner_started();
                 if let Ok(guard) = self.scanner.lock() {
@@ -2840,44 +3133,55 @@ impl LanStreamApp {
                 }
                 self.push_log("Đang quét mạng LAN...".to_owned());
             }
+            #[cfg(feature = "receiver")]
             UiAction::SelectHost(key) => {
                 self.resume_host=None;
                 self.selected_host_key = key;
             },
+            #[cfg(feature = "receiver")]
             UiAction::ProbeManualIp(ip) => {
                 self.resume_host=None;
                 self.settings.manual_ip = ip.trim().to_owned();
                 self.probe_manual_ip_async();
             }
+            #[cfg(feature = "receiver")]
             UiAction::StartReceiver => self.start_receiver(),
+            #[cfg(feature = "receiver")]
             UiAction::StopReceiver => {
                 if self.receiver_session.is_some() {
                     self.stop_receiver();
                 }
             }
+            #[cfg(feature = "receiver")]
             UiAction::SetCodec(v) => {
                 self.settings.video_codec = v;
                 save_settings(&self.settings);
             }
+            #[cfg(feature = "receiver")]
             UiAction::SetHardwareDecode(v) => {
                 self.settings.gpu_hardware_decode = v;
                 save_settings(&self.settings);
             }
+            #[cfg(feature = "receiver")]
             UiAction::SetVirtualCaptureCard(v) => {
                 self.settings.virtual_capture_card = v;
                 save_settings(&self.settings);
             }
 
+            #[cfg(feature = "receiver")]
             UiAction::ToggleAutoRecord(v) => {
                 self.settings.auto_record_fhd = v;
                 save_settings(&self.settings);
             }
+            #[cfg(feature = "receiver")]
             UiAction::StartRecorder => self.start_recorder(),
+            #[cfg(feature = "receiver")]
             UiAction::StopRecorder => {
                 if self.recorder_session.is_some() {
                     self.stop_recorder();
                 }
             }
+            #[cfg(feature = "receiver")]
             UiAction::SetRecordPath(path) => {
                 let path = path.trim().to_owned();
                 if !path.is_empty() {
@@ -2885,6 +3189,7 @@ impl LanStreamApp {
                     save_settings(&self.settings);
                 }
             }
+            #[cfg(feature = "receiver")]
             UiAction::PickRecordFolder => {
                 let initial = self.record_dir();
                 if let Some(chosen) =
@@ -2894,12 +3199,16 @@ impl LanStreamApp {
                     save_settings(&self.settings);
                 }
             }
+            #[cfg(feature = "receiver")]
             UiAction::OpenRecordFolder => {
                 let folder = self.record_dir().to_string_lossy().into_owned();
                 self.open_folder_in_explorer(&folder);
             }
 
+            #[cfg(feature = "receiver")]
             UiAction::RegisterVcam => self.spawn_register_vcam(false),
+            #[cfg(not(all(feature = "sender", feature = "receiver")))]
+            _ => {}
         }
     }
 }
@@ -2944,7 +3253,17 @@ fn to_wide_for_message(s: &str) -> Vec<u16> {
     w
 }
 
-fn main() {
+#[cfg(feature = "sender")]
+pub fn run_sender_app() {
+    run_app(TabMode::Sender);
+}
+
+#[cfg(feature = "receiver")]
+pub fn run_receiver_app() {
+    run_app(TabMode::Receiver);
+}
+
+fn run_app(role: TabMode) {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--farm-version")) {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return;
@@ -2971,7 +3290,9 @@ fn main() {
     }
     let slot = profile::active_slot();
     let title = profile::window_title(slot);
-    let cli = parse_cli();
+    let mut cli = parse_cli();
+    // Each build is a single-role app: never start in (or switch to) the other role.
+    cli.mode_override = Some(role);
     // Legacy `--set-mic-name` / `--restore-mic-name` / `--mic-render` switches are accepted
     // and ignored: the Voicemeeter / VB-Cable microphone bridge no longer exists in LANStream.
     if cli.send_diag_test {

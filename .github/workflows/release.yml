@@ -32,9 +32,13 @@ jobs:
         shell: pwsh
         run: cargo test --workspace
 
-      - name: Build release binary
+      - name: Build sender release binary
         shell: pwsh
-        run: cargo build --release --workspace
+        run: cargo build --release --locked --no-default-features --features sender --bin LANStream
+
+      - name: Check receiver-only worker build
+        shell: pwsh
+        run: cargo check --locked --no-default-features --features receiver --bin LANStreamReceiver
 
       - name: Build NSIS installer
         shell: pwsh

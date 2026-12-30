@@ -1,12 +1,28 @@
 [package]
 name = "lanstream"
-version = "2.4.2"
+version = "2.5.0"
 edition = "2021"
 description = "LANStream - Dual-PC 420Hz Zero-HDMI Wireless Capture Card & Audio Bridge"
+autobins = false
+
+[lib]
+name = "lanstream"
+path = "src/main.rs"
+
+[features]
+default = ["sender", "receiver"]
+sender = []
+receiver = []
 
 [[bin]]
 name = "LANStream"
-path = "src/main.rs"
+path = "src/bin/lanstream.rs"
+required-features = ["sender"]
+
+[[bin]]
+name = "LANStreamReceiver"
+path = "src/bin/lanstream_receiver.rs"
+required-features = ["receiver"]
 
 [workspace]
 resolver = "2"

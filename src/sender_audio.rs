@@ -102,6 +102,16 @@ impl SenderAudioSession {
         };
         if session.mic_enabled {
             session.start_mic();
+            if session.mic.is_none() {
+                let reason = match session.webcam_name.clone() {
+                    Some(name) => format!(
+                        "Bắt buộc lấy tiếng webcam nhưng không tìm thấy micro của webcam {name}."
+                    ),
+                    None => "Bắt buộc lấy tiếng webcam nhưng chưa chọn webcam.".to_owned(),
+                };
+                session.stop();
+                return Err(reason);
+            }
         }
         session.update_metadata();
         Ok(session)
@@ -174,7 +184,7 @@ impl SenderAudioSession {
     }
 
     pub fn metadata(&self) -> String {
-        let mic = if !self.mic_enabled {
+        let mic = if !self.mic_enabled || !self.server.remote_webcam_mic_enabled() {
             "Mic webcam: tắt".to_owned()
         } else if let Some(dev) = self.mic_device() {
             format!("Mic webcam: {dev} (lọc ồn)")
@@ -355,7 +365,9 @@ fn mixer_loop(
     while !stop.load(Ordering::Acquire) {
         drain_backlog(&cap_rx, &mut cap_q, 8);
         drain_backlog(&mic_rx, &mut mic_q, 8);
-        let mic_on = mic_enabled.load(Ordering::Acquire);
+        // Sender always captures the webcam mic; a paired receiver may ask the sender
+        // to exclude it from the PCM stream without stopping capture.
+        let mic_on = mic_enabled.load(Ordering::Acquire) && server.remote_webcam_mic_enabled();
         if !mic_on {
             mic_q.clear();
         }

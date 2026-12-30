@@ -17,9 +17,10 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::{
-    format_bytes_human, format_duration_hms, CliArgs, LanStreamApp, Tone, UiAction, UpdateView,
-    ViewModel,
+    format_bytes_human, format_duration_hms, CliArgs, LanStreamApp, Tone, UiAction, ViewModel,
 };
+#[cfg(feature = "sender")]
+use crate::UpdateView;
 
 // ── Palette ──────────────────────────────────────────────────────────────────
 const BG: u32 = 0x0A0D13;
@@ -135,6 +136,21 @@ fn setting_row(label: &'static str, control: impl IntoElement) -> Div {
         .min_h(px(36.))
         .child(div().text_size(px(13.5)).text_color(c(TEXT_2)).child(label))
         .child(control)
+}
+
+#[cfg(not(all(feature = "sender", feature = "receiver")))]
+fn role_badge(label: &'static str) -> Div {
+    div()
+        .px(px(11.))
+        .py(px(5.))
+        .rounded(px(8.))
+        .bg(c(SURFACE_2))
+        .border_1()
+        .border_color(c(BORDER))
+        .text_size(px(12.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(c(TEXT_2))
+        .child(label)
 }
 
 fn seg(children: Vec<Button>) -> Div {
@@ -394,6 +410,7 @@ impl LanStreamView {
     // ── Header ───────────────────────────────────────────────────────────────
     fn top_bar(&self, m: &ViewModel) -> Div {
         let app = &self.app;
+        #[cfg(all(feature = "sender", feature = "receiver"))]
         let tab = |id: &'static str, label: &'static str, mode: crate::TabMode| -> Button {
             let active = m.mode == mode;
             Button::new(id)
@@ -443,6 +460,7 @@ impl LanStreamView {
                     .child(format!("v{}", m.version)),
             );
 
+        #[cfg(all(feature = "sender", feature = "receiver"))]
         let tabs = div()
             .flex()
             .items_center()
@@ -454,6 +472,10 @@ impl LanStreamView {
             .rounded(px(12.))
             .child(tab("tab-send", "Gửi", crate::TabMode::Sender))
             .child(tab("tab-recv", "Nhận", crate::TabMode::Receiver));
+        #[cfg(all(feature = "sender", not(feature = "receiver")))]
+        let tabs = role_badge("Máy gửi · chỉ phát");
+        #[cfg(all(feature = "receiver", not(feature = "sender")))]
+        let tabs = role_badge("Máy nhận");
 
         let status = div()
             .flex()
@@ -491,22 +513,27 @@ impl LanStreamView {
                 .into_any_element(),
         };
 
-        // P1/P2/P3 are separate LANStream processes (own settings / capture-card namespace);
-        // clicking another slot opens or focuses that profile window.
-        let mut profile_btns = Vec::new();
-        for n in 1u8..=3 {
-            let active = m.slot == n;
-            profile_btns.push(
-                Button::new(format!("profile-{n}"))
-                    .label(format!("P{n}"))
-                    .small()
-                    .rounded(px(8.))
-                    .when(active, |b| b.primary())
-                    .when(!active, |b| b.ghost())
-                    .on_click(click(app, UiAction::OpenProfile(n))),
-            );
-        }
-        let profile = seg(profile_btns);
+        // P1/P2/P3 are separate receiver processes (own settings / capture-card namespace);
+        // clicking another slot opens or focuses that profile window. Sender has no profiles.
+        #[cfg(feature = "receiver")]
+        let profile: AnyElement = {
+            let mut profile_btns = Vec::new();
+            for n in 1u8..=3 {
+                let active = m.slot == n;
+                profile_btns.push(
+                    Button::new(format!("profile-{n}"))
+                        .label(format!("P{n}"))
+                        .small()
+                        .rounded(px(8.))
+                        .when(active, |b| b.primary())
+                        .when(!active, |b| b.ghost())
+                        .on_click(click(app, UiAction::OpenProfile(n))),
+                );
+            }
+            seg(profile_btns).into_any_element()
+        };
+        #[cfg(not(feature = "receiver"))]
+        let profile: AnyElement = div().into_any_element();
 
         let report_button = Button::new("report-error")
             .label(if m.report_inflight {
@@ -577,6 +604,7 @@ impl LanStreamView {
         if let Some(issue) = &m.host_issue {
             rows.push(note_box(Tone::Danger, issue.clone()).into_any_element());
         }
+        #[cfg(feature = "sender")]
         match &m.update {
             UpdateView::Available(ver) => {
                 let app = self.app.clone();
@@ -633,6 +661,7 @@ impl LanStreamView {
     }
 
     // ── Receiver ─────────────────────────────────────────────────────────────
+    #[cfg(feature = "receiver")]
     fn source_card(&self, m: &ViewModel) -> Div {
         let app = &self.app;
         let mut list = div().flex().flex_col().gap(px(8.)).w_full();
@@ -782,6 +811,7 @@ impl LanStreamView {
             .child(manual)
     }
 
+    #[cfg(feature = "receiver")]
     fn control_card(&self, m: &ViewModel) -> Div {
         let app = &self.app;
         let selected_name = m
@@ -1066,6 +1096,7 @@ impl LanStreamView {
             .child(div().flex().items_center().gap(px(6.)).children(extras))
     }
 
+    #[cfg(feature = "receiver")]
     fn settings_card(&self, m: &ViewModel, locked: bool) -> Div {
         // Audio is fixed to the LANStream virtual Capture Card's shared PCM ring.
         // No external mixer / virtual cable is selectable or required.
@@ -1138,6 +1169,7 @@ impl LanStreamView {
             ))
     }
 
+    #[cfg(feature = "receiver")]
     fn device_card(&self, m: &ViewModel) -> Div {
         let app = &self.app;
         let mut el = card().child(section_title("Thiết bị"));
@@ -1175,85 +1207,125 @@ impl LanStreamView {
         el
     }
 
-    /// Receiver-side webcam status (read-only): the camera belongs to Máy 1 (sender)
-    /// and arrives over LAN; Máy 2 never opens a local camera.
+    /// Receiver-side webcam + webcam-audio switches. The camera and its mic live on
+    /// Máy 1 (always ON there); Máy 2 only chooses whether to use them for this slot.
+    #[cfg(feature = "receiver")]
     fn webcam_card(&self, m: &ViewModel) -> Div {
-        let (cam_tone, cam_status) = if !m.receiver_active && !m.receiver_busy {
-            (
-                Tone::Neutral,
-                "Tự nhận webcam từ Máy 1 khi bắt đầu Nhận".to_owned(),
-            )
+        let cam_tone = if !m.webcam_overlay {
+            Tone::Neutral
+        } else if !m.receiver_active && !m.receiver_busy {
+            Tone::Neutral
         } else if m.remote_webcam_active {
-            (
-                Tone::Ok,
-                format!(
-                    "Đang nhận từ Máy 1: {}",
-                    m.remote_webcam_name
-                        .clone()
-                        .unwrap_or_else(|| "Webcam".to_owned())
-                ),
-            )
+            Tone::Ok
         } else {
-            (Tone::Neutral, "Đang chờ webcam từ Máy 1...".to_owned())
+            Tone::Warn
         };
-        let (audio_tone, audio_status) = if !m.receiver_active && !m.receiver_busy {
-            (
-                Tone::Neutral,
-                "Tự nhận âm thanh từ Máy 1 khi bắt đầu Nhận".to_owned(),
-            )
-        } else if m.remote_audio_active {
-            (
-                Tone::Ok,
-                m.remote_audio_status
+        let cam_status = if !m.webcam_overlay {
+            "Đang tắt — không nhận hình webcam từ Máy 1".to_owned()
+        } else if !m.receiver_active && !m.receiver_busy {
+            "Đang bật — tự nhận khi bắt đầu Nhận".to_owned()
+        } else if m.remote_webcam_active {
+            format!(
+                "Đang nhận từ Máy 1: {}",
+                m.remote_webcam_name
                     .clone()
-                    .unwrap_or_else(|| "Đang nhận âm thanh từ Máy 1".to_owned()),
+                    .unwrap_or_else(|| "Webcam".to_owned())
             )
         } else {
-            (Tone::Neutral, "Đang chờ âm thanh từ Máy 1...".to_owned())
+            "Đang chờ webcam từ Máy 1...".to_owned()
+        };
+        let audio_tone = if !m.webcam_mic_enabled {
+            Tone::Neutral
+        } else if !m.receiver_active && !m.receiver_busy {
+            Tone::Neutral
+        } else if m.remote_audio_active {
+            Tone::Ok
+        } else {
+            Tone::Neutral
+        };
+        let audio_status = if !m.webcam_mic_enabled {
+            "Đang tắt tiếng webcam — vẫn nhận tiếng hệ thống/app từ Máy 1".to_owned()
+        } else if !m.receiver_active && !m.receiver_busy {
+            "Đang bật — tự nhận khi bắt đầu Nhận".to_owned()
+        } else if m.remote_audio_active {
+            m.remote_audio_status
+                .clone()
+                .unwrap_or_else(|| "Đang nhận âm thanh từ Máy 1".to_owned())
+        } else {
+            "Đang chờ âm thanh từ Máy 1...".to_owned()
         };
         card()
             .p(px(14.))
-            .gap(px(8.))
+            .gap(px(10.))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .min_w(px(0.))
-                    .child(section_title("Webcam từ Máy 1"))
-                    .child(dot(cam_tone, 7.))
+                    .justify_between()
+                    .gap(px(10.))
                     .child(
                         div()
-                            .text_size(px(12.5))
-                            .text_color(c(TEXT_2))
-                            .truncate()
-                            .child(cam_status),
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(section_title("Webcam"))
+                            .child(dot(cam_tone, 7.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(c(TEXT_2))
+                                    .truncate()
+                                    .child(cam_status),
+                            ),
+                    )
+                    .child(
+                        Switch::new("recv-webcam-switch")
+                            .checked(m.webcam_overlay)
+                            .label("Bật webcam")
+                            .on_change(switch(&self.app, UiAction::ToggleWebcamOverlay)),
                     ),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .min_w(px(0.))
-                    .child(section_title("Âm thanh từ Máy 1"))
-                    .child(dot(audio_tone, 7.))
+                    .justify_between()
+                    .gap(px(10.))
                     .child(
                         div()
-                            .text_size(px(12.5))
-                            .text_color(c(TEXT_2))
-                            .truncate()
-                            .child(audio_status),
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(section_title("Tiếng webcam"))
+                            .child(dot(audio_tone, 7.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(c(TEXT_2))
+                                    .truncate()
+                                    .child(audio_status),
+                            ),
+                    )
+                    .child(
+                        Switch::new("recv-webcam-mic-switch")
+                            .checked(m.webcam_mic_enabled)
+                            .label("Bật tiếng webcam")
+                            .on_change(switch(&self.app, UiAction::ToggleWebcamMic)),
                     ),
             )
             .child(
                 div()
                     .text_size(px(11.5))
                     .text_color(c(FAINT))
-                    .child("Máy 2 chỉ nhận hình webcam + nguồn tiếng Máy 1 chọn (cả máy hoặc theo phần mềm, kèm mic webcam đã lọc ồn); không dùng webcam/mic của máy này."),
+                    .child("Tùy chỉnh ngay trên Máy 2. Máy 1 luôn bật webcam và lấy tiếng webcam; Máy 2 không dùng webcam/mic cục bộ."),
             )
     }
 
+    #[cfg(feature = "receiver")]
     fn receiver_view(&self, m: &ViewModel) -> AnyElement {
         let locked = m.receiver_active || m.receiver_busy;
         let left = div()
@@ -1310,6 +1382,7 @@ impl LanStreamView {
     }
 
     /// Sender audio source (all system audio vs one app) + webcam mic mute/voice-only toggle.
+    #[cfg(feature = "sender")]
     fn sender_audio_card(&self, m: &ViewModel, cx: &mut Context<Self>) -> Div {
         let locked = m.sender_busy;
         let mode_seg = seg(vec![
@@ -1468,11 +1541,9 @@ impl LanStreamView {
             );
         }
         let mic_caption = if !m.webcam_available {
-            "Không có webcam trên máy gửi".to_owned()
-        } else if m.webcam_mic_enabled {
-            "RNNoise + VAD tự lọc ồn, chỉ giữ giọng nói; tắt để mute mic webcam.".to_owned()
+            "Không có webcam trên máy gửi — bắt buộc cần webcam có micro".to_owned()
         } else {
-            "Mic webcam đang tắt (mute).".to_owned()
+            "Bắt buộc lấy tiếng webcam · RNNoise + VAD tự lọc ồn, chỉ giữ giọng nói".to_owned()
         };
         el = el.child(
             div()
@@ -1491,7 +1562,7 @@ impl LanStreamView {
                             div()
                                 .text_size(px(13.))
                                 .text_color(c(TEXT_2))
-                                .child("Tiếng webcam (tự lọc ồn, chỉ giọng nói)"),
+                                .child("Tiếng webcam (bắt buộc, tự lọc ồn)"),
                         )
                         .child(
                             div()
@@ -1502,10 +1573,19 @@ impl LanStreamView {
                         ),
                 )
                 .child(
-                    Switch::new("webcam-mic-switch")
-                        .checked(m.webcam_mic_enabled && m.webcam_available)
-                        .disabled(!m.webcam_available)
-                        .on_change(switch(&self.app, UiAction::ToggleWebcamMic)),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .flex_none()
+                        .child(dot(Tone::Ok, 7.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(OK))
+                                .child("Bắt buộc bật"),
+                        ),
                 ),
         );
         let status = if m.audio_send_active && !m.audio_send_summary.is_empty() {
@@ -1522,6 +1602,7 @@ impl LanStreamView {
         )
     }
 
+    #[cfg(feature = "sender")]
     fn sender_view(&self, m: &ViewModel, cx: &mut Context<Self>) -> AnyElement {
         let scoped = m.slot != 1;
         let (tone, title, sub) = if m.sender_active {
@@ -1774,9 +1855,19 @@ impl LanStreamView {
                             .child("Webcam gửi kèm (Máy 1)"),
                     )
                     .child(
-                        Switch::new("webcam-switch")
-                            .checked(m.webcam_overlay)
-                            .on_change(switch(&self.app, UiAction::ToggleWebcamOverlay)),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .flex_none()
+                            .child(dot(Tone::Ok, 7.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(OK))
+                                    .child("Bắt buộc bật"),
+                            ),
                     ),
             );
         if m.webcam_available {
@@ -1819,15 +1910,13 @@ impl LanStreamView {
                         .child("Không thấy webcam đã chọn — dùng webcam khả dụng"),
                 );
             }
-            let status = if !m.webcam_overlay {
-                "Đang tắt".to_owned()
-            } else if m.webcam_active {
+            let status = if m.webcam_active {
                 format!(
                     "Đang gửi kèm luồng: {}",
                     m.webcam_name.clone().unwrap_or_else(|| "Webcam".to_owned())
                 )
             } else {
-                "Tự ghép khi bấm Bắt đầu gửi".to_owned()
+                "Bắt buộc bật — tự ghép khi bấm Bắt đầu gửi".to_owned()
             };
             webcam_block = webcam_block.child(
                 div()
@@ -1848,7 +1937,7 @@ impl LanStreamView {
             div()
                 .text_size(px(11.5))
                 .text_color(c(FAINT))
-                .child("Chỉ ghép vào luồng gửi (không hiện trên màn hình P1), chỉ hình không tiếng."),
+                .child("Bắt buộc bật trên Máy 1 · không hiện trên màn hình P1 · mic webcam tự lọc ồn."),
         );
         settings = settings.child(webcam_block).child(divider());
 
@@ -2010,10 +2099,15 @@ impl Render for LanStreamView {
         if let Some(notices) = self.notices(&m) {
             body = body.child(div().flex_none().px(px(22.)).pt(px(14.)).child(notices));
         }
+        #[cfg(all(feature = "sender", feature = "receiver"))]
         let content = match m.mode {
             crate::TabMode::Sender => self.sender_view(&m, cx),
             crate::TabMode::Receiver => self.receiver_view(&m),
         };
+        #[cfg(all(feature = "sender", not(feature = "receiver")))]
+        let content = self.sender_view(&m, cx);
+        #[cfg(all(feature = "receiver", not(feature = "sender")))]
+        let content = self.receiver_view(&m);
         body = body.child(
             div()
                 .flex()

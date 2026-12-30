@@ -1,5 +1,11 @@
 # LANStream
 
+> **Phân tách app (mới):** từ bản này repo build 2 app riêng từ cùng mã nguồn:
+> - **`LANStream.exe` — app Gửi (Máy 1):** vẫn là shortcut `LANStream.lnk`/installer công khai, **chỉ phát** (Sunshine/streamer + webcam/audio gửi). Webcam và tiếng webcam là **bắt buộc bật** (không có công tắc tắt). Không còn tab Nhận, không đụng Capture Card ảo/Moonlight/ghi MP4.
+> - **`LANStreamReceiver.exe` — worker Nhận (Máy 2 / TP Live Farm):** chỉ nhận (Moonlight + tap + SHM + Capture Card ảo + PCM ring + ghi MP4 + mailbox TP Farm), hỗ trợ P1/P2/P3. Có công tắc riêng **Bật webcam** và **Bật tiếng webcam** trong thẻ Webcam (gửi yêu cầu bật/tắt tiếng webcam về Máy 1 qua kênh điều khiển trên kết nối âm thanh). TP Farm cài thành `LANStreamReceiver.farm-<hash>.exe`; không tự cập nhật bằng installer của app Gửi.
+>
+> Build: `cargo build --release --locked --no-default-features --features sender --bin LANStream` (app Gửi) và `cargo build --release --locked --no-default-features --features receiver --bin LANStreamReceiver` (worker Nhận). `cargo test --workspace` vẫn chạy bộ test đầy đủ (default features = sender + receiver).
+
 Cầu nối truyền hình ảnh & âm thanh Dual-PC qua mạng LAN biến toàn bộ màn hình Máy 1 thành một thiết bị **Capture Card không dây (`LANStream Capture Card`)** ngay trên Máy 2, không cần dây HDMI Capture Card vật lý và giữ nguyên `420Hz / 900 FPS` trên PC Gaming.
 
 ## Mô hình sử dụng Dual-PC (Wireless Capture Card)
@@ -68,10 +74,14 @@ Yêu cầu: Windows, Rust toolchain (`cargo`), PowerShell và NSIS (`makensis.ex
    ```powershell
    cargo test --workspace
    ```
-3. Build release (gồm `LANStream.exe`, `lanstream_vcam64.dll`, `lanstream_tap.dll`):
+3. Build release:
    ```powershell
+   cargo build --release --locked --no-default-features --features sender --bin LANStream
+   cargo build --release --locked --no-default-features --features receiver --bin LANStreamReceiver
+   # Kèm DLL cho worker Nhận (vcam/tap) theo build workspace hiện có:
    cargo build --release --workspace
    ```
+   (Lưu ý: `cargo build --release --workspace` dùng default features = cả hai vai trò cho mục đích dev; bản phát hành dùng 2 lệnh single-role phía trên.)
 4. Đóng gói bộ cài NSIS (tạo thư mục `dist\` trước nếu chưa có):
    ```powershell
    New-Item -ItemType Directory -Force -Path dist | Out-Null

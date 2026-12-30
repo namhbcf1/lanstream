@@ -1,5 +1,16 @@
 # Changelog
 
+## v2.5.0 — 2026-12-30 — Tách app Gửi (Máy 1) và worker Nhận (TP Farm)
+
+- Cargo package `lanstream` giờ build hai binary một vai trò từ cùng mã nguồn:
+  - `LANStream.exe` (`--no-default-features --features sender`): app công khai cho Máy 1, giữ nguyên shortcut `LANStream.lnk`, installer và updater. Chỉ còn màn hình Gửi; không biên dịch/mở scanner, Moonlight, Capture Card ảo, ghi MP4, TP Farm mailbox hay self-update receiver.
+  - `LANStreamReceiver.exe` (`--no-default-features --features receiver`): worker Nhận cho Máy 2/TP Farm (cài thành `LANStreamReceiver.farm-<hash>.exe`). Chỉ còn màn hình Nhận + P1/P2/P3, mailbox TP Farm và ghi MP4; không còn màn hình/updater Gửi và không nhận các lệnh `mode`/`send` của Máy 1.
+- Installer `LANStream.lnk` chỉ cài app Gửi (Sunshine streamer, không đăng ký Capture Card ảo/Moonlight).
+- Các launcher receiver (`LANStream-Multi.bat`, `Mo-LANStream-P1..P3.bat`) trỏ sang `LANStreamReceiver.exe`.
+- Hợp đồng SHM/TCP/health/CLI `--profile`, `--mode=receiver`, `--farm-version` giữ nguyên.
+- **Webcam bắt buộc trên app Gửi:** `LANStream.exe` luôn bật webcam và luôn lấy tiếng webcam (RNNoise + VAD), không còn công tắc tắt; nếu thiếu webcam hoặc thiếu micro webcam thì từ chối bắt đầu gửi và báo rõ. Giao diện hiển thị nhãn `Bắt buộc bật`.
+- **Tùy chỉnh webcam trên worker Nhận:** `LANStreamReceiver.exe` có 2 công tắc trong thẻ Webcam — `Bật webcam` (nhận/không nhận hình webcam từ Máy 1) và `Bật tiếng webcam` (gửi yêu cầu qua chiều ngược lại của kết nối âm thanh TCP 48210 để Máy 1 bật/tắt tiếng webcam trong luồng PCM; Máy 1 vẫn luôn thu mic webcam). Thiết lập lưu trong `settings.json` của từng profile.
+
 ## v2.3.1 — 28/12/2026 — Webcam overlay to gấp đôi
 
 - Tăng kích thước cửa sổ webcam góc dưới-phải trong luồng nhận lên **gấp đôi**: 1080p từ 304×172 lên **616×346** (lề 28px), 900p từ 256×144 lên **512×288** (lề 24px); 1440p/4K chạm giới hạn **640×360** (lề 30px). Công thức `webcam_overlay_layout` đổi hệ số 0.16 → 0.32, vẫn giữ tỉ lệ 16:9, bo góc, lật gương và chữ ký/alpha mask; camera 4:3 vẫn có viền đen.
