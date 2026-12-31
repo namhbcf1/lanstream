@@ -5,7 +5,7 @@
 //! through `UiAction`. The controller (engine, SHM, recorder) stays in
 //! `main.rs` and is driven by a 100 ms heartbeat task.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -230,7 +230,7 @@ pub(crate) fn run(title: &str, cli: CliArgs) {
             let controller = Rc::new(RefCell::new(LanStreamApp::new(cli)));
             #[cfg(all(feature = "sender", not(feature = "receiver")))]
             let options = {
-                let bounds = Bounds::centered(None, gpui_kit::size(px(380.), px(236.)), cx);
+                let bounds = Bounds::centered(None, gpui_kit::size(px(380.), px(300.)), cx);
                 WindowOptions {
                     titlebar: Some(TitlebarOptions {
                         title: Some(title.clone().into()),
@@ -271,6 +271,10 @@ struct LanStreamView {
     app: Rc<RefCell<LanStreamApp>>,
     ip_input: Entity<InputState>,
     record_path_input: Entity<InputState>,
+    #[cfg(feature = "receiver")]
+    remote_pad_focus: FocusHandle,
+    #[cfg(feature = "receiver")]
+    remote_pad_last_pos: Rc<Cell<Option<(f32, f32)>>>,
     show_logs: bool,
     _subs: Vec<Subscription>,
 }
@@ -278,6 +282,10 @@ struct LanStreamView {
 impl LanStreamView {
     fn new(app: Rc<RefCell<LanStreamApp>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let m = app.borrow_mut().view_model();
+        #[cfg(feature = "receiver")]
+        let remote_pad_focus = cx.focus_handle();
+        #[cfg(feature = "receiver")]
+        let remote_pad_last_pos = Rc::new(Cell::new(None));
 
         let ip_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -341,6 +349,10 @@ impl LanStreamView {
             app,
             ip_input,
             record_path_input,
+            #[cfg(feature = "receiver")]
+            remote_pad_focus,
+            #[cfg(feature = "receiver")]
+            remote_pad_last_pos,
             show_logs: false,
             _subs: subs,
         }
@@ -1037,6 +1049,323 @@ impl LanStreamView {
             )
             .child(save_btn);
 
+        let mut remote_bar: Option<Div> = None;
+        if m.direct_mode_active && m.receiver_connected {
+            let toggle_udp = !m.direct_udp_active;
+            let st = m.remote_sender_state.as_ref();
+            let cur_mbps = st.and_then(|s| s["bitrateMbps"].as_u64()).unwrap_or(0);
+            let cur_codec = st.and_then(|s| s["codec"].as_str()).unwrap_or("");
+            let cur_fps = st.and_then(|s| s["fps"].as_u64()).unwrap_or(0);
+            let cur_w = st.and_then(|s| s["width"].as_u64()).unwrap_or(0);
+            let cur_webcam = st.and_then(|s| s["webcam"].as_bool()).unwrap_or(true);
+            let cur_audio_mode = st.and_then(|s| s["audioMode"].as_str()).unwrap_or("system");
+            let cur_audio_app = st.and_then(|s| s["audioApp"].as_str()).unwrap_or("");
+            let cur_display = st.and_then(|s| s["display"].as_str()).unwrap_or("");
+            let cur_gpu = st.and_then(|s| s["encoderGpu"].as_str()).unwrap_or("");
+            let cur_cam_dev = st.and_then(|s| s["webcamDevice"].as_str()).unwrap_or("");
+            let enc_name = st.and_then(|s| s["encoder"].as_str()).unwrap_or("");
+            let enc_ms = st.and_then(|s| s["encodeMs"].as_f64()).unwrap_or(0.0);
+            let zc = st.and_then(|s| s["zeroCopy"].as_bool()).unwrap_or(false);
+
+            let rc_btn = |id: &'static str, label: String, active: bool, action: UiAction| {
+                Button::new(id)
+                    .label(label)
+                    .small()
+                    .when(active, |b| b.primary())
+                    .when(!active, |b| b.ghost())
+                    .rounded(px(7.))
+                    .on_click(click(&self.app, action))
+            };
+            let rc_btn_str = |id: String, label: String, active: bool, action: UiAction| {
+                Button::new(SharedString::from(id))
+                    .label(label)
+                    .small()
+                    .when(active, |b| b.primary())
+                    .when(!active, |b| b.ghost())
+                    .rounded(px(7.))
+                    .on_click(click(&self.app, action))
+            };
+
+            let mut row1 = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(c(MUTED))
+                        .child("Máy 1:"),
+                )
+                .child(self.ghost_button("rc-idr", "Làm mới hình", UiAction::DirectRequestKeyframe))
+                .child(self.ghost_button(
+                    "rc-tx",
+                    if m.direct_udp_active { "Chuyển TCP" } else { "Chuyển UDP+FEC" },
+                    UiAction::DirectSetTransport(toggle_udp),
+                ))
+                .child(rc_btn("rc-15m", "15M".to_owned(), cur_mbps == 15, UiAction::DirectRemoteConfig(serde_json::json!({"bitrate_kbps": 15000}))))
+                .child(rc_btn("rc-25m", "25M".to_owned(), cur_mbps == 25, UiAction::DirectRemoteConfig(serde_json::json!({"bitrate_kbps": 25000}))))
+                .child(rc_btn("rc-40m", "40M".to_owned(), cur_mbps == 40, UiAction::DirectRemoteConfig(serde_json::json!({"bitrate_kbps": 40000}))))
+                .child(rc_btn("rc-h264", "H.264".to_owned(), cur_codec.eq_ignore_ascii_case("H.264"), UiAction::DirectRemoteConfig(serde_json::json!({"codec": "H.264"}))))
+                .child(rc_btn("rc-hevc", "HEVC".to_owned(), cur_codec.eq_ignore_ascii_case("HEVC"), UiAction::DirectRemoteConfig(serde_json::json!({"codec": "HEVC"}))))
+                .child(rc_btn("rc-60", "60fps".to_owned(), cur_fps == 60, UiAction::DirectRemoteConfig(serde_json::json!({"fps": 60}))))
+                .child(rc_btn("rc-120", "120fps".to_owned(), cur_fps == 120, UiAction::DirectRemoteConfig(serde_json::json!({"fps": 120}))))
+                .child(rc_btn("rc-1080", "1080p".to_owned(), cur_w == 1920, UiAction::DirectRemoteConfig(serde_json::json!({"resolution": "1920x1080"}))))
+                .child(rc_btn("rc-2k", "2K".to_owned(), cur_w == 2560, UiAction::DirectRemoteConfig(serde_json::json!({"resolution": "2560x1440"}))));
+            row1 = row1.child(self.ghost_button("rc-restart", "Khởi động lại M1", UiAction::DirectRemoteConfig(serde_json::json!({"restart_sender": true}))));
+
+            let mut panel = div().flex().flex_col().gap(px(6.)).child(row1);
+            if let Some(s) = st {
+                let mut row2 = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .text_color(c(MUTED))
+                            .child("Thiết bị:"),
+                    )
+                    .child(rc_btn(
+                        "rc-cam-toggle",
+                        if cur_webcam { "Cam M1: Bật".to_owned() } else { "Cam M1: Tắt".to_owned() },
+                        cur_webcam,
+                        UiAction::DirectRemoteConfig(serde_json::json!({"webcam": !cur_webcam})),
+                    ))
+                    .child(rc_btn(
+                        "rc-aud-sys",
+                        "Tiếng: Toàn máy".to_owned(),
+                        cur_audio_mode == "system",
+                        UiAction::DirectRemoteConfig(serde_json::json!({"audio_mode": "system"})),
+                    ));
+                if let Some(apps) = s["audioApps"].as_array() {
+                    for (i, a) in apps.iter().take(4).enumerate() {
+                        let exe = a["exe"].as_str().unwrap_or("");
+                        let lbl = a["label"].as_str().unwrap_or(exe);
+                        if !exe.is_empty() {
+                            row2 = row2.child(rc_btn_str(
+                                format!("rc-aud-app-{i}"),
+                                lbl.to_owned(),
+                                cur_audio_mode == "app" && cur_audio_app.eq_ignore_ascii_case(exe),
+                                UiAction::DirectRemoteConfig(serde_json::json!({"audio_mode": "app", "audio_app": exe})),
+                            ));
+                        }
+                    }
+                }
+                if let Some(disps) = s["displays"].as_array().filter(|d| d.len() > 1) {
+                    for (i, d) in disps.iter().enumerate() {
+                        let id = d["id"].as_str().unwrap_or("");
+                        let lbl = d["label"].as_str().unwrap_or(id);
+                        if !id.is_empty() {
+                            row2 = row2.child(rc_btn_str(
+                                format!("rc-disp-{i}"),
+                                lbl.to_owned(),
+                                cur_display == id,
+                                UiAction::DirectRemoteConfig(serde_json::json!({"display": id})),
+                            ));
+                        }
+                    }
+                }
+                if let Some(gpus) = s["gpus"].as_array().filter(|g| g.len() > 1) {
+                    row2 = row2.child(rc_btn(
+                        "rc-gpu-auto",
+                        "GPU Tự động".to_owned(),
+                        cur_gpu.is_empty(),
+                        UiAction::DirectRemoteConfig(serde_json::json!({"encoder_gpu": ""})),
+                    ));
+                    for (i, g) in gpus.iter().enumerate() {
+                        if let Some(name) = g.as_str().filter(|n| !n.is_empty()) {
+                            row2 = row2.child(rc_btn_str(
+                                format!("rc-gpu-{i}"),
+                                name.to_owned(),
+                                cur_gpu == name,
+                                UiAction::DirectRemoteConfig(serde_json::json!({"encoder_gpu": name})),
+                            ));
+                        }
+                    }
+                }
+                if let Some(cams) = s["webcams"].as_array().filter(|c| c.len() > 1) {
+                    for (i, cam) in cams.iter().enumerate() {
+                        if let Some(name) = cam.as_str().filter(|n| !n.is_empty()) {
+                            row2 = row2.child(rc_btn_str(
+                                format!("rc-wcam-{i}"),
+                                name.to_owned(),
+                                cur_cam_dev.eq_ignore_ascii_case(name),
+                                UiAction::DirectRemoteConfig(serde_json::json!({"webcam_device": name})),
+                            ));
+                        }
+                    }
+                }
+                panel = panel.child(row2);
+                let mut input_row = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .text_color(c(MUTED))
+                            .child("Chuột/Phím:"),
+                    )
+                    .child(rc_btn(
+                        "rc-pad-toggle",
+                        if m.remote_input_pad { "Ẩn Trackpad".to_owned() } else { "Mở Trackpad M1".to_owned() },
+                        m.remote_input_pad,
+                        UiAction::ToggleRemoteInputPad(!m.remote_input_pad),
+                    ))
+                    .child(self.ghost_button("rc-k-wind", "Win+D", UiAction::DirectRemoteInput(crate::direct::RemoteInputEvent::KeyCombo { vks: vec![0x5B, b'D' as u16] })))
+                    .child(self.ghost_button("rc-k-alttab", "Alt+Tab", UiAction::DirectRemoteInput(crate::direct::RemoteInputEvent::KeyCombo { vks: vec![0x12, 0x09] })))
+                    .child(self.ghost_button("rc-k-esc", "Esc", UiAction::DirectRemoteInputs(vec![
+                        crate::direct::RemoteInputEvent::Key { vk: 0x1B, scan: 0, down: true, extended: false },
+                        crate::direct::RemoteInputEvent::Key { vk: 0x1B, scan: 0, down: false, extended: false },
+                    ])))
+                    .child(self.ghost_button("rc-k-enter", "Enter", UiAction::DirectRemoteInputs(vec![
+                        crate::direct::RemoteInputEvent::Key { vk: 0x0D, scan: 0, down: true, extended: false },
+                        crate::direct::RemoteInputEvent::Key { vk: 0x0D, scan: 0, down: false, extended: false },
+                    ])));
+                let _ = &mut input_row;
+                panel = panel.child(input_row);
+
+                if m.remote_input_pad {
+                    let focus = self.remote_pad_focus.clone();
+                    let focus_down = self.remote_pad_focus.clone();
+                    let last_move = self.remote_pad_last_pos.clone();
+                    let last_down = self.remote_pad_last_pos.clone();
+                    let app_move = self.app.clone();
+                    let app_down = self.app.clone();
+                    let app_up = self.app.clone();
+                    let app_wheel = self.app.clone();
+                    let app_key = self.app.clone();
+                    let pad = div()
+                        .id("remote-trackpad")
+                        .track_focus(&focus)
+                        .w_full()
+                        .h(px(120.))
+                        .rounded(px(10.))
+                        .bg(c(SURFACE_2))
+                        .border_1()
+                        .border_color(c(ACCENT_LINE))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.))
+                        .text_color(c(MUTED))
+                        .child("Di chuột, click trái/phải, cuộn, hoặc bấm vào đây rồi gõ phím trực tiếp sang Máy 1")
+                        .on_mouse_move(move |ev: &MouseMoveEvent, _, _| {
+                            let x: f32 = ev.position.x.into();
+                            let y: f32 = ev.position.y.into();
+                            if let Some((px0, py0)) = last_move.get() {
+                                let dx = ((x - px0) * 2.0).round() as i16;
+                                let dy = ((y - py0) * 2.0).round() as i16;
+                                if dx != 0 || dy != 0 {
+                                    app_move.borrow_mut().apply_action(UiAction::DirectRemoteInput(
+                                        crate::direct::RemoteInputEvent::MouseMoveRel { dx, dy },
+                                    ));
+                                }
+                            }
+                            last_move.set(Some((x, y)));
+                        })
+                        .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
+                            window.focus(&focus_down, cx);
+                            last_down.set(Some((ev.position.x.into(), ev.position.y.into())));
+                            app_down.borrow_mut().apply_action(UiAction::DirectRemoteInput(
+                                crate::direct::RemoteInputEvent::MouseButton { button: 0, down: true },
+                            ));
+                        })
+                        .on_mouse_down(MouseButton::Right, {
+                            let app_rd = self.app.clone();
+                            move |_, _, _| {
+                                app_rd.borrow_mut().apply_action(UiAction::DirectRemoteInput(
+                                    crate::direct::RemoteInputEvent::MouseButton { button: 1, down: true },
+                                ));
+                            }
+                        })
+                        .on_mouse_up(MouseButton::Left, move |_, _, _| {
+                            app_up.borrow_mut().apply_action(UiAction::DirectRemoteInput(
+                                crate::direct::RemoteInputEvent::MouseButton { button: 0, down: false },
+                            ));
+                        })
+                        .on_mouse_up(MouseButton::Right, {
+                            let app_ru = self.app.clone();
+                            move |_, _, _| {
+                                app_ru.borrow_mut().apply_action(UiAction::DirectRemoteInput(
+                                    crate::direct::RemoteInputEvent::MouseButton { button: 1, down: false },
+                                ));
+                            }
+                        })
+                        .on_scroll(move |ev: &ScrollEvent, _, _| {
+                            let pd = ev.delta.pixel_delta(px(20.));
+                            let dy = (f32::from(pd.y) * 6.0).round().clamp(-32768.0, 32767.0) as i16;
+                            let dx = (f32::from(pd.x) * 6.0).round().clamp(-32768.0, 32767.0) as i16;
+                            if dy != 0 || dx != 0 {
+                                app_wheel.borrow_mut().apply_action(UiAction::DirectRemoteInput(
+                                    crate::direct::RemoteInputEvent::MouseWheel { delta_y: dy, delta_x: dx },
+                                ));
+                            }
+                        })
+                        .on_key_down(move |ev: &KeyDownEvent, _, _| {
+                            let ks = &ev.keystroke;
+                            let mods = ks.modifiers;
+                            if mods.control || mods.alt || mods.platform {
+                                let mut vks = Vec::new();
+                                if mods.control { vks.push(0x11); }
+                                if mods.alt { vks.push(0x12); }
+                                if mods.platform { vks.push(0x5B); }
+                                if mods.shift { vks.push(0x10); }
+                                if let Some(vk) = crate::direct::key_name_to_vk(&ks.key) {
+                                    vks.push(vk);
+                                    app_key.borrow_mut().apply_action(UiAction::DirectRemoteInput(
+                                        crate::direct::RemoteInputEvent::KeyCombo { vks },
+                                    ));
+                                }
+                                return;
+                            }
+                            if let Some(vk) = crate::direct::key_name_to_vk(&ks.key) {
+                                if ks.key.len() > 1 {
+                                    app_key.borrow_mut().apply_action(UiAction::DirectRemoteInputs(vec![
+                                        crate::direct::RemoteInputEvent::Key { vk, scan: 0, down: true, extended: false },
+                                        crate::direct::RemoteInputEvent::Key { vk, scan: 0, down: false, extended: false },
+                                    ]));
+                                    return;
+                                }
+                            }
+                            if let Some(ref chs) = ks.key_char {
+                                let mut evs = Vec::new();
+                                for u in chs.encode_utf16() {
+                                    evs.push(crate::direct::RemoteInputEvent::UnicodeChar { ch: u, down: true });
+                                    evs.push(crate::direct::RemoteInputEvent::UnicodeChar { ch: u, down: false });
+                                }
+                                if !evs.is_empty() {
+                                    app_key.borrow_mut().apply_action(UiAction::DirectRemoteInputs(evs));
+                                }
+                            }
+                        });
+                    panel = panel.child(pad);
+                }
+                if !enc_name.is_empty() {
+                    let zc_tag = if zc { " · GPU ZC" } else { "" };
+                    let mfps = s["measuredFps"].as_f64().unwrap_or(0.0);
+                    let fps_tag = if mfps > 0.0 {
+                        format!(" · M1 {mfps:.1} fps")
+                    } else {
+                        String::new()
+                    };
+                    panel = panel.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(c(MUTED))
+                            .child(format!("Encoder M1: {enc_name} · {enc_ms:.1} ms{fps_tag}{zc_tag}")),
+                    );
+                }
+            }
+            remote_bar = Some(panel);
+        }
+
         card()
             .child(
                 div()
@@ -1068,6 +1397,7 @@ impl LanStreamView {
                     )
                     .child(status_btn),
             )
+            .when_some(remote_bar, |el, rb| el.child(rb))
             .child(divider())
             .child(rec_block)
             .child(save_row)
@@ -1490,6 +1820,7 @@ impl Render for LanStreamView {
 impl LanStreamView {
     /// Ultra-minimal sender window (Máy 1): one ON/OFF button and a one-line status.
     #[cfg(feature = "sender")]
+    #[allow(dead_code)]
     fn minimal_sender_view(&self, m: &ViewModel) -> AnyElement {
         let active = m.sender_active;
         let busy = m.sender_busy;
@@ -1550,6 +1881,14 @@ impl LanStreamView {
                             .child(status_text),
                     ),
             )
+            .when(active && !m.sender_live_detail.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(c(TEXT_2))
+                        .child(m.sender_live_detail.clone()),
+                )
+            })
             .child(div().w(px(250.)).child(button));
         #[cfg(feature = "sender")]
         match &m.update {
@@ -1606,6 +1945,29 @@ impl LanStreamView {
                     .child(err.clone()),
             );
         }
+        // Compact error-report button (Máy 1): posts the current error/log context to telemetry.
+        let report_button = Button::new("mini-report")
+            .label(if m.report_inflight { "Đang gửi lỗi..." } else { "Báo lỗi" })
+            .small()
+            .ghost()
+            .rounded(px(7.))
+            .disabled(m.report_inflight)
+            .on_click(click(&self.app.clone(), UiAction::ReportIssue));
+        let mut report_row = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .child(report_button);
+        if let Some((tone, text)) = &m.report_notice {
+            report_row = report_row.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(tone_color(*tone))
+                    .child(text.clone()),
+            );
+        }
+        root = root.child(report_row);
         root.into_any_element()
     }
 }

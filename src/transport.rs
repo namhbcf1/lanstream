@@ -6,8 +6,10 @@ use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 pub const DIRECT_STREAM_PORT: u16 = 48300;
 
 /// Flow-control windows (frames) for the LANStream direct stream channel.
+#[allow(dead_code)]
 pub const DIRECT_STREAM_WINDOW: u32 = 16;
 /// Default connection-id used by the direct stream handshake.
+#[allow(dead_code)]
 pub const DIRECT_DEFAULT_CONN_ID: u16 = 0x4C53;
 
 /// Application-level framed message kinds carried over TCP for the receiver -> sender
@@ -24,6 +26,11 @@ pub enum DirectMsg {
     Ping = 6,
     Pong = 7,
     Quit = 8,
+    Nack = 9,
+    TransportSwitch = 10,
+    RemoteConfig = 11,
+    SenderState = 12,
+    RemoteInput = 13,
 }
 
 impl DirectMsg {
@@ -37,6 +44,11 @@ impl DirectMsg {
             6 => Self::Ping,
             7 => Self::Pong,
             8 => Self::Quit,
+            9 => Self::Nack,
+            10 => Self::TransportSwitch,
+            11 => Self::RemoteConfig,
+            12 => Self::SenderState,
+            13 => Self::RemoteInput,
             _ => return None,
         })
     }

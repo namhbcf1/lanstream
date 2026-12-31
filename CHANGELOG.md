@@ -1,5 +1,24 @@
 # Changelog
 
+## v3.0.0 — 2026-12-31 — Engine GPU Rust gốc, UDP+FEC+Pacing & điều khiển Máy 1 toàn diện (bỏ Sunshine, Moonlight & FFmpeg)
+
+- **Hoàn toàn tự chủ bằng Rust + Windows GPU API:**
+  - **Phía Gửi (`LANStream.exe`):** thay `gdigrab` + FFmpeg + Sunshine bằng **DXGI Desktop Duplication + D3D11 GPU Video Processor (ring 8 NV12, ghép Hardware Cursor, chuyển màu HDR scRGB → SDR BT.709) + Media Foundation Hardware Encoder** (khớp đúng `encoder_gpu` / `MFT_ENUM_ADAPTER_LUID`, tự ưu tiên zero-copy GPU, fallback HEVC→H.264 và SW tự động, cấu hình low-latency CBR, zero B-frames). Tự fallback GDI `BitBlt` khi không có DXGI.
+  - **Phía Nhận (`LANStreamReceiver.exe`):** thay Moonlight + FFmpeg bằng **Media Foundation Hardware Decoder (D3D11VA + DXGI Device Manager, fallback `d3d11va:`/`hw:` → phần mềm tự động, tự mở lại khi đổi độ phân giải giữa luồng)**, cắt đúng display aperture (`1920×1088` → `1920×1080`), ghi tách biệt theo profile P1/P2/P3 vào `Video_v2[_p2/_p3]` và chuyển tiếp gói Annex-B nén vào `Packet_v2[_p2/_p3]` để ghi MP4 zero-reencode hoạt động đầy đủ trên TP Farm (tự xoay đoạn sạch sẽ khi đổi codec/độ phân giải nóng).
+- **Truyền tải UDP+FEC+Pacing tốc độ cao & tự hồi phục (`direct.rs`):**
+  - Kênh **UDP + XOR FEC + selective NACK** trên cổng `48300` kèm **micro-pacing** rải burst keyframe IDR (chống tràn buffer router/Wi-Fi), **adaptive FEC** siết mật độ parity `(keyframe: 2, delta: 4)` khi có NACK gần nhất, và bắt tay `LSUP` chống race condition (`pending_punches` + retry).
+  - **Tự động fallback sang TCP** khi UDP bị chặn/im lặng >900 ms (không rớt khung) và tự dò khôi phục lại `UDP+FEC` mỗi 15 s; `ABR` tự hạ/nâng bitrate theo nghẽn thực tế.
+  - **Tự hồi phục chạy dài giờ (8–12 h):** bắt `DXGI_ERROR_DEVICE_REMOVED` / `DXGI_ERROR_DEVICE_RESET` hoặc lỗi liên tiếp để dựng lại trọn bộ `ScreenCapturer` + `MfVideoEncoder`.
+  - **Tự đồng bộ 3 kênh** (Video `48300`, Audio `48210`, Webcam `48197`) khi Máy 1 đổi IP; sửa kết nối IP thủ công đi thẳng kênh trực tiếp không rơi về Moonlight.
+- **Điều khiển 2 chiều toàn diện Máy 2 / TP Controller ↔ Máy 1:**
+  - Đồng bộ trạng thái & danh sách thiết bị 2 chiều (`DirectMsg::SenderState = 12`): `measuredFps`, `encodeMs`, `zeroCopy`, `display`, `encoderGpu`, `webcam`, `audioMode`, `displays`, `gpus`, `webcams`, `audioApps`.
+  - Điều khiển cấu hình nóng (`DirectMsg::RemoteConfig = 11`): đổi bitrate/codec/FPS/độ phân giải/màn hình/GPU/webcam/audio/khởi động lại M1 ngay từ Máy 2 hoặc `tp-controller`, nổi bật nút đang bật.
+  - **Điều khiển chuột & bàn phím từ xa (`DirectMsg::RemoteInput = 13`):** tiêm lệnh `SendInput` trực tiếp trên Máy 1 (hỗ trợ multi-monitor tọa độ âm, coalescing di chuyển chuột); panel Trackpad/Phím tương tác ngay trong `LANStreamReceiver.exe` + phím tắt nhanh (`Win+D`, `Alt+Tab`, `Esc`, `Enter`, `Click giữa`) trên cả Máy 2 và `tp-controller`.
+- **Chẩn đoán, bộ cài gọn nhẹ & tích hợp TP Farm:**
+  - Đẩy `transport`, `rttMs`, `fecRecovered`, `nacks`, `codec`, `decoder`, `decodeMs`, `senderState` (`measuredFps`, `encodeMs`, `zeroCopy`) qua `TPHealth/lanN.json` lên `tp-node-agent` và `tp-controller` (tương thích ngược worker 2.4.2).
+  - Bộ cài `LANStream-Setup-3.0.0.exe` bỏ toàn bộ Sunshine (`vendor/streamer`) và `ffmpeg/`, dọn thư mục cũ khi nâng cấp, mở đủ firewall port (`UDP 48195`, `TCP 48196`, `TCP 48197`, `TCP 48210`, `TCP/UDP 48300`), giữ nguyên kênh tự cập nhật `latest.json` cho máy cũ.
+  - Xóa file rỗng `src/audio.rs` và xử lý sạch **0 warning** trên toàn bộ các target check/test/clippy.
+
 ## v2.6.0 — 2026-12-31 — Kênh video trực tiếp LANStream (không chứng chỉ, không Sunshine/Moonlight)
 
 - **Kênh video trực tiếp riêng của LANStream:** Máy 1 mở TCP 48300 (direct.rs) phát access-unit H.264/HEVC tới bất kỳ client LAN nào, **không xác thực X.509, không PIN, không cặp Moonlight**. Máy 2 kết nối TCP 48300, decode và ghi thẳng vào Video_v1 (NV12) — đúng contract Capture Card ảo/TP Farm.

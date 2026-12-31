@@ -8,6 +8,7 @@ mod aac_mft;
 mod audio_capture;
 mod audio_link;
 mod direct;
+#[cfg(feature = "receiver")]
 mod direct_decoder;
 mod discovery;
 #[cfg(feature = "sender")]
@@ -19,6 +20,8 @@ mod profile;
 mod quality;
 #[cfg(feature = "receiver")]
 mod recorder;
+#[cfg(feature = "sender")]
+mod remote_input;
 #[cfg(feature = "sender")]
 mod sender_audio;
 #[cfg(feature = "sender")]
@@ -141,11 +144,17 @@ fn default_record_split_bytes() -> u64 {
 }
 
 fn resolution_dims(resolution: &str) -> (u32, u32) {
-    if resolution == "1920x1080" {
-        (1920, 1080)
-    } else {
-        (1600, 900)
+    let normalized = resolution.trim().to_ascii_lowercase();
+    if let Some((ws, hs)) = normalized.split_once('x').or_else(|| normalized.split_once('×')) {
+        if let (Ok(w), Ok(h)) = (ws.trim().parse::<u32>(), hs.trim().parse::<u32>()) {
+            if w >= 320 && h >= 240 {
+                let cw = (w.clamp(640, 3840)) & !1;
+                let ch = (h.clamp(360, 2160)) & !1;
+                return (cw, ch);
+            }
+        }
     }
+    (1600, 900)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -265,6 +274,7 @@ enum UpdateUiState {
     Applying,
 }
 
+#[allow(dead_code)]
 enum UiEvent {
     Log(String),
     Error(String),
@@ -280,7 +290,11 @@ enum UiEvent {
     SenderFailed(String),
     SenderStopped,
     SenderPaired(String),
+    #[cfg(feature = "sender")]
+    RemoteConfig(serde_json::Value),
     ManualHostFound(DiscoveredHost),
+    #[cfg(feature = "receiver")]
+    ManualDirectHostReady(DiscoveredHost),
     ReceiverStarted(ReceiverSession),
     ReceiverFailed(String),
     ReceiverStatus(bool, String),
@@ -663,16 +677,24 @@ pub(crate) struct LanStreamApp {
     webcam_server: Option<webcam::WebcamStreamServer>,
     webcam_feed: Option<webcam::WebcamFeed>,
     /// Sender: certificate-free direct video server (LANStream-owned, no Sunshine/Moonlight).
+    #[cfg(feature = "sender")]
     direct_server: Option<direct::DirectServer>,
     /// Sender: LAN discovery/HTTP hub advertising the direct port (no pairing callback needed).
     direct_hub: Option<SenderHub>,
-    /// Receiver: certificate-free direct video client (TCP 48300 -> FFmpeg decode -> Video_v1).
+    /// Receiver: certificate-free direct video client (TCP 48300 -> MF HW decode -> Video_v2 + Packet_v2).
+    #[cfg(feature = "receiver")]
     direct_client: Option<direct::DirectClient>,
-    /// Receiver: FFmpeg decoder feeding Video_v1 from direct AUs.
+    /// Receiver: Native Media Foundation decoder feeding Video_v2 & Packet_v2 SHM.
+    #[cfg(feature = "receiver")]
     direct_decoder: Option<Arc<direct_decoder::DirectDecoder>>,
-    /// Sender: background FFmpeg capture/encode process feeding `direct_server`.
+    /// Sender: Native DXGI Desktop Duplication + Media Foundation hardware encoder.
     #[cfg(feature = "sender")]
     direct_encoder: Option<direct_encoder::DirectEncoder>,
+    #[cfg(feature = "sender")]
+    direct_force_keyframe: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(feature = "sender")]
+    direct_display_rect: Arc<Mutex<Option<(i32, i32, i32, i32)>>>,
+    remote_input_pad: bool,
     webcams: Vec<String>,
     last_webcam_scan_ms: u64,
     #[cfg(feature = "sender")]
@@ -687,8 +709,12 @@ pub(crate) struct LanStreamApp {
     discovered_hosts: Vec<DiscoveredHost>,
     selected_host_key: String,
     receiver_session: Option<ReceiverSession>,
-    /// True while the certificate-free direct channel (TCP 48300) is carrying the stream.
+    /// True while the certificate-free direct channel (TCP/UDP 48300) is carrying the stream.
     direct_active: bool,
+    #[cfg(feature = "receiver")]
+    direct_host_id: String,
+    #[cfg(feature = "receiver")]
+    direct_port: u16,
     receiver_busy: bool,
     receiver_connected: bool,
     receiver_status_detail: String,
@@ -788,12 +814,20 @@ impl LanStreamApp {
             sender_port: 47989,
             webcam_server: None,
             webcam_feed: None,
+            #[cfg(feature = "sender")]
             direct_server: None,
             direct_hub: None,
+            #[cfg(feature = "receiver")]
             direct_client: None,
+            #[cfg(feature = "receiver")]
             direct_decoder: None,
             #[cfg(feature = "sender")]
             direct_encoder: None,
+            #[cfg(feature = "sender")]
+            direct_force_keyframe: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            #[cfg(feature = "sender")]
+            direct_display_rect: Arc::new(Mutex::new(None)),
+            remote_input_pad: false,
             webcams: webcam::list_webcams(),
             last_webcam_scan_ms: 0,
             #[cfg(feature = "sender")]
@@ -809,6 +843,10 @@ impl LanStreamApp {
             selected_host_key: String::new(),
             receiver_session: None,
             direct_active: false,
+            #[cfg(feature = "receiver")]
+            direct_host_id: String::new(),
+            #[cfg(feature = "receiver")]
+            direct_port: 0,
             receiver_busy: false,
             receiver_connected: false,
             receiver_status_detail: "Sẵn sàng".to_owned(),
@@ -1624,17 +1662,45 @@ impl LanStreamApp {
         }
     }
 
-    /// Starts the LANStream-owned certificate-free direct video channel: TCP server +
-    /// FFmpeg capture/encode. Replaces the Sunshine/Moonlight pairing path entirely.
+    /// Starts the LANStream-owned certificate-free direct video channel: native DXGI
+    /// Desktop Duplication + Media Foundation hardware encoder -> TCP+UDP 48300.
+    /// Zero Sunshine, zero Moonlight, zero FFmpeg.
     #[cfg(feature = "sender")]
     fn start_direct_stream(&mut self) -> Result<(), String> {
         self.stop_direct_stream();
-        let ffmpeg_exe = direct_encoder::resolve_ffmpeg_exe(&self.vendor.app_exe).ok_or_else(|| {
-            "Không tìm thấy ffmpeg.exe (đặt cạnh LANStream trong thư mục ffmpeg hoặc đặt biến LANSTREAM_FFMPEG).".to_owned()
-        })?;
-        let server = direct::DirectServer::start(transport::DIRECT_STREAM_PORT, Arc::new(|_| {}))?;
-        let publisher = server.publisher();
+        let force_keyframe = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        self.direct_force_keyframe = Arc::clone(&force_keyframe);
+        let kf_for_server = Arc::clone(&force_keyframe);
+        let tx = self.tx.clone();
+        let tx_cfg = self.tx.clone();
+        let rect_for_input = Arc::clone(&self.direct_display_rect);
+        let log_srv: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |m| {
+            let _ = tx.send(UiEvent::Log(m));
+        });
+        let server = direct::DirectServer::start_with_full_callbacks(
+            transport::DIRECT_STREAM_PORT,
+            Arc::new(move || {
+                kf_for_server.store(true, std::sync::atomic::Ordering::Release);
+            }),
+            Arc::new(move |val| {
+                let _ = tx_cfg.send(UiEvent::RemoteConfig(val));
+            }),
+            Arc::new(move |ev| {
+                let drect = rect_for_input.lock().ok().and_then(|g| *g);
+                remote_input::inject_remote_input(&ev, drect);
+            }),
+            log_srv,
+        )?;
         self.direct_server = Some(server);
+
+        let encoder_label = match self.spawn_direct_encoder() {
+            Ok(label) => label,
+            Err(e) => {
+                self.stop_direct_stream();
+                return Err(e);
+            }
+        };
+
         // Advertise the direct port over LAN discovery/HTTP so receivers find it without pairing.
         let meta = SenderMetadata {
             wifi: list_lan_interfaces().iter().any(|n| n.kind == win_native::NicKind::Wifi),
@@ -1643,36 +1709,295 @@ impl LanStreamApp {
             gpu_name: self.caps.hw.primary_gpu.clone(),
             refresh_hz: self.caps.hw.max_refresh_hz,
             stream_port: transport::DIRECT_STREAM_PORT,
-            capture_method: "ddx".to_owned(),
-            encoder_method: "ffmpeg".to_owned(),
+            capture_method: "dxgi-dda".to_owned(),
+            encoder_method: encoder_label,
             view_only: true,
             direct_port: transport::DIRECT_STREAM_PORT,
         };
-        let hub_meta = meta;
-        self.direct_hub = Some(SenderHub::start(
-            hub_meta,
+        match SenderHub::start(
+            meta,
             LAN_PAIR_PORT,
             LAN_DISCOVERY_PORT,
             Arc::new(|_pin, _name, _ip| Ok(())),
             Arc::new(|_| {}),
-        )?);
-        let opts = direct_encoder::DirectEncoderOpts {
-            ffmpeg_exe,
-            width: 1920,
-            height: 1080,
-            fps: 60,
-            bitrate_kbps: 20000,
-            codec: "h264",
-        };
-        match direct_encoder::DirectEncoder::start_with_publisher(&opts, publisher, Arc::new(|_| {})) {
-            Ok(enc) => {
-                self.direct_encoder = Some(enc);
+        ) {
+            Ok(hub) => {
+                self.direct_hub = Some(hub);
+                self.push_sender_state();
                 Ok(())
             }
             Err(e) => {
                 self.stop_direct_stream();
                 Err(e)
             }
+        }
+    }
+
+    #[cfg(feature = "sender")]
+    fn build_sender_state_json(&self) -> serde_json::Value {
+        let (w, h, fps, measured_fps, bitrate_mbps, codec, encoder, zero_copy, encode_ms) =
+            if let Some(ref enc) = self.direct_encoder {
+                let ms = (enc.encode_us() as f64) / 1000.0;
+                (
+                    enc.width(),
+                    enc.height(),
+                    enc.fps(),
+                    (enc.measured_fps() * 10.0).round() / 10.0,
+                    (enc.current_bitrate_kbps() + 500) / 1000,
+                    enc.codec_label().to_owned(),
+                    enc.encoder_name(),
+                    enc.is_gpu_zero_copy(),
+                    (ms * 10.0).round() / 10.0,
+                )
+            } else {
+                let (rw, rh) = resolution_dims(&self.settings.resolution);
+                (
+                    rw,
+                    rh,
+                    self.settings.fps,
+                    0.0,
+                    self.settings.bitrate_mbps,
+                    self.settings.video_codec.clone(),
+                    String::new(),
+                    false,
+                    0.0,
+                )
+            };
+        let displays: Vec<serde_json::Value> = self
+            .caps
+            .hw
+            .displays
+            .iter()
+            .map(|d| serde_json::json!({ "id": d.device_name, "label": d.label }))
+            .collect();
+        let gpus: Vec<String> = self.caps.hw.gpus.iter().map(|g| g.name.clone()).collect();
+        let audio_apps: Vec<serde_json::Value> = self
+            .audio_apps
+            .iter()
+            .take(12)
+            .map(|a| serde_json::json!({ "exe": a.exe, "label": if a.label.trim().is_empty() { a.exe.as_str() } else { a.label.as_str() } }))
+            .collect();
+        serde_json::json!({
+            "hostName": local_computer_name(),
+            "width": w,
+            "height": h,
+            "fps": fps,
+            "measuredFps": measured_fps,
+            "bitrateMbps": bitrate_mbps,
+            "codec": codec,
+            "encoder": encoder,
+            "zeroCopy": zero_copy,
+            "encodeMs": encode_ms,
+            "display": self.settings.output_name,
+            "encoderGpu": self.settings.encoder_gpu,
+            "webcam": self.settings.webcam_overlay,
+            "webcamDevice": self.settings.webcam_device,
+            "audioMode": self.settings.audio_send_mode,
+            "audioApp": self.settings.audio_app_exe,
+            "displays": displays,
+            "gpus": gpus,
+            "webcams": self.webcams,
+            "audioApps": audio_apps,
+        })
+    }
+
+    #[cfg(feature = "sender")]
+    fn push_sender_state(&self) {
+        if let Some(ref srv) = self.direct_server {
+            srv.set_sender_state(&self.build_sender_state_json());
+        }
+    }
+
+    #[cfg(feature = "sender")]
+    fn spawn_direct_encoder(&mut self) -> Result<String, String> {
+        let Some(ref server) = self.direct_server else {
+            return Err("Kênh video trực tiếp chưa được khởi tạo.".to_owned());
+        };
+        let publisher = server.publisher();
+        let congestion = server.congestion_counter();
+        let force_keyframe = Arc::clone(&self.direct_force_keyframe);
+        let tx_enc = self.tx.clone();
+        let log_enc: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |m| {
+            let _ = tx_enc.send(UiEvent::Log(m));
+        });
+        let codec: &'static str = if self.settings.video_codec.eq_ignore_ascii_case("hevc") {
+            "hevc"
+        } else {
+            "h264"
+        };
+        let (cfg_w, cfg_h) = resolution_dims(&self.settings.resolution);
+        let (enc_w, enc_h) = if self.settings.resolution.trim() == "1600x900" {
+            (1920, 1080)
+        } else {
+            (cfg_w, cfg_h)
+        };
+        let enc_fps = self.settings.fps.clamp(30, 120);
+        let enc_bitrate_kbps = self.settings.bitrate_mbps.clamp(5, 80) * 1000;
+        let opts = direct_encoder::DirectEncoderOpts {
+            display_name: self.sender_target_display(),
+            encoder_gpu: self.settings.encoder_gpu.clone(),
+            width: enc_w,
+            height: enc_h,
+            fps: enc_fps,
+            bitrate_kbps: enc_bitrate_kbps,
+            codec,
+            prefer_hardware: true,
+        };
+        let enc = direct_encoder::DirectEncoder::start_with_controls(
+            &opts,
+            publisher,
+            force_keyframe,
+            Some(congestion),
+            log_enc,
+        )?;
+        let encoder_label = enc.encoder_name();
+        if let Ok(mut dr) = self.direct_display_rect.lock() {
+            *dr = Some(enc.display_rect());
+        }
+        self.direct_encoder = Some(enc);
+        Ok(encoder_label)
+    }
+
+    #[cfg(feature = "sender")]
+    fn restart_direct_encoder_in_place(&mut self) {
+        if self.direct_server.is_none() {
+            return;
+        }
+        if let Some(mut old) = self.direct_encoder.take() {
+            old.stop();
+        }
+        self.direct_force_keyframe
+            .store(true, std::sync::atomic::Ordering::Release);
+        match self.spawn_direct_encoder() {
+            Ok(label) => {
+                self.push_log(format!("Đã khởi động lại bộ mã hoá từ xa: {label}"));
+                self.push_sender_state();
+            }
+            Err(e) => {
+                self.push_log(format!("Lỗi khởi động lại bộ mã hoá từ xa: {e}"));
+                self.banner_error = Some(e);
+            }
+        }
+    }
+
+    #[cfg(feature = "sender")]
+    fn apply_remote_config(&mut self, cfg: serde_json::Value) {
+        let Some(obj) = cfg.as_object() else {
+            return;
+        };
+        if obj.get("stop_sender").and_then(|v| v.as_bool()) == Some(true) {
+            self.push_log("Máy 2 yêu cầu dừng phát từ xa.".to_owned());
+            self.stop_sender();
+            return;
+        }
+
+        let mut need_enc_restart = obj.get("restart_sender").and_then(|v| v.as_bool()) == Some(true);
+        let mut applied: Vec<String> = Vec::new();
+        let mut live_bitrate_kbps: Option<u32> = None;
+
+        if let Some(kbps) = obj.get("bitrate_kbps").and_then(|v| v.as_u64()) {
+            let clamped = kbps.clamp(5_000, 80_000) as u32;
+            self.settings.bitrate_mbps = (clamped + 500) / 1000;
+            live_bitrate_kbps = Some(clamped);
+            applied.push(format!("bitrate={} Mbps", self.settings.bitrate_mbps));
+        }
+        if let Some(fps) = obj.get("fps").and_then(|v| v.as_u64()) {
+            let clamped = fps.clamp(30, 120) as u32;
+            if self.settings.fps != clamped {
+                self.settings.fps = clamped;
+                need_enc_restart = true;
+            }
+            applied.push(format!("fps={clamped}"));
+        }
+        if let Some(res) = obj.get("resolution").and_then(|v| v.as_str()) {
+            let trimmed = res.trim();
+            if !trimmed.is_empty() && self.settings.resolution != trimmed {
+                self.settings.resolution = trimmed.to_owned();
+                need_enc_restart = true;
+                applied.push(format!("res={trimmed}"));
+            }
+        }
+        if let Some(codec) = obj.get("codec").and_then(|v| v.as_str()) {
+            let norm = if codec.eq_ignore_ascii_case("hevc") || codec.eq_ignore_ascii_case("h265") || codec.eq_ignore_ascii_case("h.265") {
+                "HEVC"
+            } else {
+                "H.264"
+            };
+            if self.settings.video_codec != norm {
+                self.settings.video_codec = norm.to_owned();
+                need_enc_restart = true;
+            }
+            applied.push(format!("codec={norm}"));
+        }
+        if let Some(disp) = obj.get("display").and_then(|v| v.as_str()) {
+            let trimmed = disp.trim();
+            if self.settings.output_name != trimmed {
+                self.settings.output_name = trimmed.to_owned();
+                need_enc_restart = true;
+                applied.push(format!("display={}", if trimmed.is_empty() { "auto" } else { trimmed }));
+            }
+        }
+        if let Some(gpu) = obj.get("encoder_gpu").and_then(|v| v.as_str()) {
+            let trimmed = gpu.trim();
+            if self.settings.encoder_gpu != trimmed {
+                self.settings.encoder_gpu = trimmed.to_owned();
+                need_enc_restart = true;
+                applied.push(format!("gpu={}", if trimmed.is_empty() { "auto" } else { trimmed }));
+            }
+        }
+        if let Some(w_on) = obj.get("webcam").and_then(|v| v.as_bool()) {
+            self.settings.webcam_overlay = w_on;
+            if w_on {
+                let _ = self.start_webcam_server();
+            } else {
+                self.stop_webcam_server();
+            }
+            applied.push(format!("webcam={}", if w_on { "on" } else { "off" }));
+        }
+        if let Some(cam) = obj.get("webcam_device").and_then(|v| v.as_str()) {
+            let trimmed = cam.trim().to_owned();
+            if self.settings.webcam_device != trimmed {
+                self.settings.webcam_device = trimmed;
+                if self.webcam_server.is_some() {
+                    self.stop_webcam_server();
+                    let _ = self.start_webcam_server();
+                }
+                applied.push("webcam_device".to_owned());
+            }
+        }
+        let mut audio_changed = false;
+        if let Some(mode) = obj.get("audio_mode").and_then(|v| v.as_str()) {
+            if matches!(mode, "system" | "app") && self.settings.audio_send_mode != mode {
+                self.settings.audio_send_mode = mode.to_owned();
+                audio_changed = true;
+                applied.push(format!("audio_mode={mode}"));
+            }
+        }
+        if let Some(app_exe) = obj.get("audio_app").and_then(|v| v.as_str()) {
+            let trimmed = app_exe.trim().to_owned();
+            if self.settings.audio_app_exe != trimmed {
+                self.settings.audio_app_exe = trimmed;
+                audio_changed = true;
+                applied.push("audio_app".to_owned());
+            }
+        }
+        if audio_changed || obj.get("restart_sender").and_then(|v| v.as_bool()) == Some(true) {
+            self.apply_audio_selection();
+        }
+        save_settings(&self.settings);
+
+        if need_enc_restart && self.direct_server.is_some() {
+            self.restart_direct_encoder_in_place();
+        } else if let Some(kbps) = live_bitrate_kbps {
+            if let Some(ref enc) = self.direct_encoder {
+                enc.set_bitrate_kbps(kbps);
+            }
+            self.push_sender_state();
+        } else {
+            self.push_sender_state();
+        }
+        if !applied.is_empty() {
+            self.push_log(format!("Điều khiển từ xa từ Máy 2: {}", applied.join(", ")));
         }
     }
 
@@ -1690,31 +2015,40 @@ impl LanStreamApp {
     }
 
     /// Starts the certificate-free direct video channel on Máy 2: TCP client to
-    /// `host:48300` -> FFmpeg decode -> Video_v1 SHM. No Moonlight, no certificate pairing.
+    /// `host:48300` -> Native Media Foundation decode -> Video_v2 & Packet_v2 SHM.
+    /// Zero Moonlight, zero FFmpeg, zero certificate pairing.
     #[cfg(feature = "receiver")]
     fn start_direct_receiver(&mut self, host: String, direct_port: u16) -> Result<(), String> {
         self.stop_direct_receiver();
-        let ffmpeg_exe = direct_decoder::resolve_ffmpeg_exe(&self.vendor.app_exe).ok_or_else(|| {
-            "Không tìm thấy ffmpeg.exe để giải mã video trực tiếp (đặt cạnh LANStream trong thư mục ffmpeg hoặc biến LANSTREAM_FFMPEG).".to_owned()
-        })?;
         let tx = self.tx.clone();
         let on_log: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |m| {
             let _ = tx.send(UiEvent::Log(m));
         });
         let (w, h) = resolution_dims(&self.settings.resolution);
         let fps = self.settings.fps;
+        let codec = if self.settings.video_codec.eq_ignore_ascii_case("hevc") {
+            "hevc"
+        } else {
+            "h264"
+        };
+        let kf_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let kf_for_dec = Arc::clone(&kf_flag);
         let decoder = Arc::new(direct_decoder::DirectDecoder::start(
-            &ffmpeg_exe,
-            "h264",
+            codec,
             w,
             h,
             fps,
+            self.settings.gpu_hardware_decode,
+            Arc::new(move || {
+                kf_for_dec.store(true, std::sync::atomic::Ordering::Release);
+            }),
             Arc::clone(&on_log),
         )?);
         let dec_for_au = Arc::clone(&decoder);
-        let client = direct::DirectClient::start(
+        let client = direct::DirectClient::start_with_keyframe_flag(
             host,
             direct_port,
+            kf_flag,
             Arc::new(move |au: direct::VideoAu| {
                 dec_for_au.feed(&au);
             }),
@@ -1727,13 +2061,14 @@ impl LanStreamApp {
     #[cfg(feature = "receiver")]
     fn stop_direct_receiver(&mut self) {
         self.direct_active = false;
+        self.direct_host_id.clear();
+        self.direct_port = 0;
+        self.receiver_connected = false;
         if let Some(cli) = self.direct_client.take() {
             cli.stop();
         }
         if let Some(dec) = self.direct_decoder.take() {
-            if let Ok(mut d) = Arc::try_unwrap(dec) {
-                d.stop();
-            }
+            dec.stop();
         }
     }
 
@@ -1769,7 +2104,7 @@ impl LanStreamApp {
 
     #[cfg(feature = "receiver")]
     fn start_receiver(&mut self) {
-        if self.receiver_busy || self.receiver_session.is_some() {
+        if self.receiver_busy || self.receiver_session.is_some() || self.direct_active {
             return;
         }
         self.resume_host=None;
@@ -1824,17 +2159,37 @@ impl LanStreamApp {
             match self.start_direct_receiver(remote_webcam_ip.clone(), direct_port) {
                 Ok(()) => {
                     self.direct_active = true;
+                    self.direct_port = direct_port;
+                    self.direct_host_id = host_opt
+                        .as_ref()
+                        .map(|h| h.host_id.clone())
+                        .unwrap_or_default();
                     self.receiver_busy = false;
                     self.receiver_connected = true;
-                    self.receiver_status_detail = format!("Đang thu trực tiếp · {remote_webcam_ip}:{direct_port}");
+                    self.receiver_status_detail = format!("Đang thu trực tiếp (UDP+FEC) · {remote_webcam_ip}:{direct_port}");
+                    if let Some(ref h) = host_opt {
+                        if !h.host_id.is_empty() {
+                            let _ = std::fs::write(
+                                get_app_data_dir().join("last-connected-host.txt"),
+                                &h.host_id,
+                            );
+                        }
+                    }
                     self.push_log(format!(
-                        "Đang thu video trực tiếp từ Máy 1 ({}:{}) — không cần chứng chỉ, không dùng Moonlight.",
+                        "Đang thu video trực tiếp từ Máy 1 ({}:{}) — UDP+FEC / tự dự phòng TCP, không cần chứng chỉ, không dùng Moonlight/FFmpeg.",
                         remote_webcam_ip, direct_port
                     ));
                     return;
                 }
                 Err(e) => {
+                    self.banner_error = Some(format!(
+                        "Máy 1 dùng kênh video trực tiếp nhưng không giải mã được: {e}"
+                    ));
                     self.push_log(format!("Không khởi động được kênh video trực tiếp: {e}"));
+                    self.receiver_busy = false;
+                    self.receiver_status_detail = "Lỗi bộ giải mã Media Foundation".to_owned();
+                    self.record_error_telemetry("DirectReceiverFailed", &e);
+                    return;
                 }
             }
         }
@@ -1883,6 +2238,10 @@ impl LanStreamApp {
                     }
                 },
             };
+            if target_host.direct_port != 0 {
+                let _ = tx.send(UiEvent::ManualDirectHostReady(target_host));
+                return;
+            }
 
             let nics = win_native::list_lan_interfaces();
             let local_kind = discovery::classify_ip_nic_kind(&target_host.ip, &nics);
@@ -2029,7 +2388,7 @@ impl LanStreamApp {
         // The receiver reported it lost the stream; finalize the current segment immediately
         // rather than waiting for the recorder's own SHM timeout, then keep waiting for the
         // receiver's auto-reconnect to report `connected` again.
-        if self.receiver_session.is_some()
+        if (self.receiver_session.is_some() || self.direct_active)
             && !self.receiver_connected
             && st.recording
             && !st.finalizing
@@ -2181,6 +2540,10 @@ impl LanStreamApp {
                     self.paired_count += 1;
                     self.last_paired_client = who;
                 }
+                #[cfg(feature = "sender")]
+                UiEvent::RemoteConfig(cfg) => {
+                    self.apply_remote_config(cfg);
+                }
                 #[cfg(feature = "receiver")]
                 UiEvent::ManualHostFound(host) => {
                     self.selected_host_key = format!("{}:{}", host.ip, host.stream_port);
@@ -2200,6 +2563,60 @@ impl LanStreamApp {
                         .any(|h| h.host_id == host.host_id)
                     {
                         self.discovered_hosts.push(host);
+                    }
+                }
+                #[cfg(feature = "receiver")]
+                UiEvent::ManualDirectHostReady(host) => {
+                    if let Some(slot) = self.discovered_hosts.iter_mut().find(|h| {
+                        h.host_id == host.host_id
+                            || (h.ip == host.ip && h.stream_port == host.stream_port)
+                    }) {
+                        *slot = host.clone();
+                    } else {
+                        self.discovered_hosts.push(host.clone());
+                    }
+                    self.selected_host_key = format!("{}:{}", host.ip, host.stream_port);
+                    if host.ip != self.remote_host_ip {
+                        self.remote_host_ip = host.ip.clone();
+                        self.stop_receiver_audio();
+                        self.start_receiver_audio(host.ip.clone());
+                        self.stop_webcam_feed();
+                        if self.settings.webcam_overlay {
+                            let (w, ht) = resolution_dims(&self.settings.resolution);
+                            self.start_remote_webcam_feed(host.ip.clone(), w, ht);
+                        }
+                    }
+                    match self.start_direct_receiver(host.ip.clone(), host.direct_port) {
+                        Ok(()) => {
+                            self.direct_active = true;
+                            self.direct_port = host.direct_port;
+                            self.direct_host_id = host.host_id.clone();
+                            self.receiver_busy = false;
+                            self.receiver_connected = true;
+                            self.receiver_status_detail = format!(
+                                "Đang thu trực tiếp (UDP+FEC) · {}:{}",
+                                host.ip, host.direct_port
+                            );
+                            if !host.host_id.is_empty() {
+                                let _ = std::fs::write(
+                                    get_app_data_dir().join("last-connected-host.txt"),
+                                    &host.host_id,
+                                );
+                            }
+                            self.push_log(format!(
+                                "Kết nối IP thủ công vào kênh trực tiếp {}:{} — không dùng Moonlight/FFmpeg.",
+                                host.ip, host.direct_port
+                            ));
+                        }
+                        Err(e) => {
+                            self.receiver_busy = false;
+                            self.receiver_connected = false;
+                            self.receiver_status_detail = "Lỗi bộ giải mã Media Foundation".to_owned();
+                            self.banner_error = Some(format!(
+                                "Máy 1 dùng kênh video trực tiếp nhưng không giải mã được: {e}"
+                            ));
+                            self.record_error_telemetry("DirectReceiverFailed", &e);
+                        }
                     }
                 }
                 #[cfg(feature = "receiver")]
@@ -2425,6 +2842,7 @@ pub(crate) struct HostRow {
 }
 
 #[derive(Clone)]
+#[allow(dead_code)]
 pub(crate) struct DisplayRow {
     pub device_name: String,
     pub label: String,
@@ -2434,6 +2852,7 @@ pub(crate) struct DisplayRow {
 }
 
 #[derive(Clone)]
+#[allow(dead_code)]
 pub(crate) struct GpuRow {
     pub name: String,
     pub backend_label: String,
@@ -2441,6 +2860,7 @@ pub(crate) struct GpuRow {
 }
 
 #[derive(Clone)]
+#[allow(dead_code)]
 pub(crate) struct AudioAppRow {
     pub pid: u32,
     pub exe: String,
@@ -2468,6 +2888,7 @@ pub(crate) enum UpdateView {
 }
 
 /// Everything the GPUI front-end draws, captured once per frame from the controller.
+#[allow(dead_code)]
 pub(crate) struct ViewModel {
     pub mode: TabMode,
     pub slot: u8,
@@ -2531,6 +2952,8 @@ pub(crate) struct ViewModel {
     pub last_paired_client: String,
     pub display_summary: String,
     pub pipeline_summary: String,
+    #[allow(dead_code)]
+    pub sender_live_detail: String,
 
     // receiver
     pub hosts: Vec<HostRow>,
@@ -2539,6 +2962,14 @@ pub(crate) struct ViewModel {
     pub receiver_busy: bool,
     pub receiver_connected: bool,
     pub receiver_status_detail: String,
+    #[allow(dead_code)]
+    pub direct_mode_active: bool,
+    #[allow(dead_code)]
+    pub direct_udp_active: bool,
+    #[allow(dead_code)]
+    pub remote_sender_state: Option<serde_json::Value>,
+    #[allow(dead_code)]
+    pub remote_input_pad: bool,
     pub vcam_active: bool,
     pub vcam_text: String,
 
@@ -2552,6 +2983,7 @@ pub(crate) struct ViewModel {
 }
 
 #[derive(Clone)]
+#[allow(dead_code)]
 pub(crate) enum UiAction {
     SetMode(TabMode),
     DownloadUpdate,
@@ -2592,6 +3024,18 @@ pub(crate) enum UiAction {
     OpenRecordFolder,
 
     RegisterVcam,
+    #[allow(dead_code)]
+    DirectRequestKeyframe,
+    #[allow(dead_code)]
+    DirectSetTransport(bool),
+    #[allow(dead_code)]
+    DirectRemoteConfig(serde_json::Value),
+    #[allow(dead_code)]
+    DirectRemoteInput(direct::RemoteInputEvent),
+    #[allow(dead_code)]
+    DirectRemoteInputs(Vec<direct::RemoteInputEvent>),
+    #[allow(dead_code)]
+    ToggleRemoteInputPad(bool),
 }
 
 impl LanStreamApp {
@@ -2601,6 +3045,78 @@ impl LanStreamApp {
         self.drain_events();
         #[cfg(feature = "receiver")]
         {
+            if self.direct_active {
+                // 1. Auto-retarget all 3 channels (Video + Audio + Webcam) if sender IP/port changes.
+                if !self.direct_host_id.is_empty() {
+                    if let Some(h) = self
+                        .discovered_hosts
+                        .iter()
+                        .find(|h| h.host_id == self.direct_host_id && h.direct_port != 0)
+                        .cloned()
+                    {
+                        if h.ip != self.remote_host_ip || h.direct_port != self.direct_port {
+                            let new_ip = h.ip.clone();
+                            let new_port = h.direct_port;
+                            let saved_id = self.direct_host_id.clone();
+                            self.push_log(format!(
+                                "Máy 1 đổi địa chỉ -> {new_ip}:{new_port}; tự đồng bộ lại cả 3 kênh (Video/Audio/Webcam)."
+                            ));
+                            self.remote_host_ip = new_ip.clone();
+                            self.selected_host_key = format!("{}:{}", h.ip, h.stream_port);
+                            let (w, ht) = resolution_dims(&self.settings.resolution);
+                            if self.start_direct_receiver(new_ip.clone(), new_port).is_ok() {
+                                self.direct_active = true;
+                                self.direct_host_id = saved_id;
+                                self.direct_port = new_port;
+                            }
+                            self.stop_receiver_audio();
+                            self.start_receiver_audio(new_ip.clone());
+                            self.stop_webcam_feed();
+                            if self.settings.webcam_overlay {
+                                self.start_remote_webcam_feed(new_ip, w, ht);
+                            }
+                        }
+                    }
+                }
+                // 2. Self-heal missing side channels (Audio 48210 & Webcam 48197).
+                if !self.remote_host_ip.is_empty() {
+                    let ip = self.remote_host_ip.clone();
+                    if self.audio_client.is_none() {
+                        self.start_receiver_audio(ip.clone());
+                    }
+                    if self.settings.webcam_overlay && self.webcam_feed.is_none() {
+                        let (w, ht) = resolution_dims(&self.settings.resolution);
+                        self.start_remote_webcam_feed(ip, w, ht);
+                    }
+                }
+                // 3. Reflect live connection, transport mode (UDP+FEC vs TCP), RTT, and FEC recoveries.
+                let (conn, udp_on, rtt_ms, fec_rec) = self
+                    .direct_client
+                    .as_ref()
+                    .map(|c| (c.is_connected(), c.is_udp_active(), c.rtt_ms(), c.fec_recovered()))
+                    .unwrap_or((false, false, 0, 0));
+                self.receiver_connected = conn;
+                let ip = &self.remote_host_ip;
+                let port = self.direct_port;
+                self.receiver_status_detail = if conn {
+                    let mode = if udp_on { "UDP+FEC" } else { "TCP" };
+                    if fec_rec > 0 {
+                        format!("Đang thu trực tiếp ({mode} · {rtt_ms} ms · FEC {fec_rec}) · {ip}:{port}")
+                    } else {
+                        format!("Đang thu trực tiếp ({mode} · {rtt_ms} ms) · {ip}:{port}")
+                    }
+                } else {
+                    format!("Đang chờ Máy 1 kết nối lại · {ip}:{port}")
+                };
+                if self.settings.auto_record_fhd
+                    && conn
+                    && self.vcam_telemetry.active
+                    && self.recorder_session.is_none()
+                    && !self.recorder_stopping
+                {
+                    self.start_recorder();
+                }
+            }
             self.tick_recorder_watchdog();
             if self.settings.mode == TabMode::Receiver {
                 if let Some(ref reader) = self.shm_reader {
@@ -2625,7 +3141,7 @@ impl LanStreamApp {
                     let op = cmd["op"].as_str().unwrap_or_default();
                     let v=&cmd["value"];
                     let text=v.as_str().unwrap_or_default();
-                    let idle=!self.receiver_busy && self.receiver_session.is_none();
+                    let idle=!self.receiver_busy && self.receiver_session.is_none() && !self.direct_active;
                     let action=match op{
                         "scan"=>Some(UiAction::ScanNetwork),
                         "probe" if text.parse::<std::net::Ipv4Addr>().is_ok()=>Some(UiAction::ProbeManualIp(text.into())),
@@ -2648,6 +3164,43 @@ impl LanStreamApp {
                         "disconnect" => { self.resume_host=None; self.stop_receiver(); true },
                         "record" if self.receiver_connected => { self.start_recorder(); true },
                         "finish_record" => { self.stop_recorder(); true },
+                        "idr" => {
+                            if let Some(ref c) = self.direct_client {
+                                c.request_keyframe();
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        "transport" if matches!(text, "udp" | "tcp") => {
+                            if let Some(ref c) = self.direct_client {
+                                c.set_transport_mode(text == "udp");
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        "remote_config" if v.is_object() => {
+                            if let Some(ref c) = self.direct_client {
+                                c.send_remote_config(v.clone());
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        "remote_input" if v.is_object() => {
+                            if let Some(ref c) = self.direct_client {
+                                let evs = direct::RemoteInputEvent::from_json(v);
+                                if !evs.is_empty() {
+                                    c.send_inputs(&evs);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        }
                         _ => false,
                     }};
                     let reply = serde_json::json!({"id":cmd["id"],"ok":ok});
@@ -2678,13 +3231,44 @@ impl LanStreamApp {
                 if std::fs::write(&tmp,state.to_string()).is_ok(){let _=std::fs::rename(tmp,out);}
             }
             let t=&self.vcam_telemetry;
+            let (transport_mode, rtt_ms, fec_rec, nacks_sent, sender_state) =
+                if let Some(ref c) = self.direct_client {
+                    (
+                        if c.is_udp_active() { "udp-fec" } else { "tcp" },
+                        c.rtt_ms(),
+                        c.fec_recovered(),
+                        c.nacks_sent(),
+                        c.sender_state(),
+                    )
+                } else {
+                    ("legacy", 0, 0, 0, None)
+                };
+            let (active_codec, active_decoder, decode_ms) =
+                if let Some(ref d) = self.direct_decoder {
+                    let raw_name = d.decoder_name();
+                    let dec_kind = if raw_name.starts_with("d3d11va:") {
+                        "d3d11va"
+                    } else if raw_name.starts_with("hw:") {
+                        "hw"
+                    } else {
+                        "sw"
+                    };
+                    let dms = ((d.decode_us() as f64) / 100.0).round() / 10.0;
+                    (d.codec_label(), dec_kind, dms)
+                } else {
+                    ("", "legacy", 0.0)
+                };
             quality::publish("lan",serde_json::json!({"pid":std::process::id(),"version":env!("CARGO_PKG_VERSION"),"role":"lan",
                 "recording":self.recorder_session.as_ref().is_some_and(|r|r.status().recording),
                 "hosts":self.discovered_hosts.iter().take(32).map(|h|serde_json::json!({"id":h.host_id,"name":h.host_name})).collect::<Vec<_>>(),
                 "video":t.active,"width":t.width,"height":t.height,
                 "fps":self.received_rate.measured,"audio":self.audio_client.as_ref().is_some_and(|c|c.is_connected()),
                 "sourceWidth":t.source_width,"motion":t.motion,"reserveFrames":t.reserve,
-                "gpuScale":t.gpu_scale,"connected":self.receiver_connected}));
+                "gpuScale":t.gpu_scale,"connected":self.receiver_connected,
+                "transport":transport_mode,"rttMs":rtt_ms,"fecRecovered":fec_rec,
+                "nacks":nacks_sent,"decodeMs":decode_ms,
+                "codec":active_codec,"decoder":active_decoder,
+                "senderState":sender_state}));
         }
         if let Some(notice) = &self.report_notice {
             if notice.expires_at_ms != 0 && now_ms >= notice.expires_at_ms {
@@ -2718,6 +3302,9 @@ impl LanStreamApp {
                 } else if self.sender_session.is_some() && !self.sender_busy {
                     if let Ok(source) = self.resolve_audio_source() { let _ = self.start_sender_audio(source); }
                 }
+                if self.direct_server.is_some() {
+                    self.push_sender_state();
+                }
             }
             if !self.smoke_mode && !profile::is_scoped() {
                 let manual_now = crate::tray::take_update_now_request();
@@ -2750,6 +3337,7 @@ impl LanStreamApp {
         #[cfg(feature = "receiver")]
         {
             self.stop_recorder_blocking();
+            self.stop_direct_receiver();
             self.stop_webcam_feed();
             self.stop_receiver_audio();
             if let Some(sess) = self.receiver_session.take() {
@@ -2779,7 +3367,7 @@ impl LanStreamApp {
         #[cfg(feature = "receiver")]
         {
             self.sync_discovered_hosts();
-            if self.settings.mode==TabMode::Receiver && !self.receiver_busy && self.receiver_session.is_none() {
+            if self.settings.mode==TabMode::Receiver && !self.receiver_busy && self.receiver_session.is_none() && !self.direct_active {
                 if let Some(id)=self.resume_host.as_ref() {
                     if let Some(h)=self.discovered_hosts.iter().find(|h|h.host_id==*id){
                         self.selected_host_key=format!("{}:{}",h.ip,h.stream_port);
@@ -3105,12 +3693,75 @@ impl LanStreamApp {
             last_paired_client: self.last_paired_client.clone(),
             display_summary,
             pipeline_summary,
+            sender_live_detail: {
+                #[cfg(feature = "sender")]
+                {
+                    if let (Some(ref enc), Some(ref srv)) = (&self.direct_encoder, &self.direct_server) {
+                        let mbps = (enc.current_bitrate_kbps() + 500) / 1000;
+                        let total = srv.active_clients();
+                        let udp = srv.udp_clients();
+                        let clients = if total == 0 {
+                            "Đang chờ máy nhận".to_owned()
+                        } else if udp > 0 {
+                            format!("{total} máy nhận (UDP+FEC)")
+                        } else {
+                            format!("{total} máy nhận (TCP)")
+                        };
+                        let fps_str = if enc.measured_fps() > 0.0 {
+                            format!("{:.1} fps", enc.measured_fps())
+                        } else {
+                            format!("{} fps", enc.fps())
+                        };
+                        format!(
+                            "{}×{} · {} · {} · {} Mbps · {}",
+                            enc.width(),
+                            enc.height(),
+                            fps_str,
+                            enc.codec_label(),
+                            mbps,
+                            clients
+                        )
+                    } else {
+                        String::new()
+                    }
+                }
+                #[cfg(not(feature = "sender"))]
+                {
+                    String::new()
+                }
+            },
             hosts,
             selected_host_key: self.selected_host_key.clone(),
             receiver_active: self.receiver_session.is_some() || self.direct_active,
             receiver_busy: self.receiver_busy,
             receiver_connected: self.receiver_connected,
             receiver_status_detail: self.receiver_status_detail.clone(),
+            direct_mode_active: self.direct_active,
+            direct_udp_active: {
+                #[cfg(feature = "receiver")]
+                {
+                    self.direct_client
+                        .as_ref()
+                        .is_some_and(|c| c.is_udp_active())
+                }
+                #[cfg(not(feature = "receiver"))]
+                {
+                    false
+                }
+            },
+            remote_sender_state: {
+                #[cfg(feature = "receiver")]
+                {
+                    self.direct_client
+                        .as_ref()
+                        .and_then(|c| c.sender_state())
+                }
+                #[cfg(not(feature = "receiver"))]
+                {
+                    None
+                }
+            },
+            remote_input_pad: self.remote_input_pad,
             vcam_active: self.vcam_telemetry.active,
             vcam_text: if self.vcam_telemetry.active {
                 format!(
@@ -3215,7 +3866,7 @@ impl LanStreamApp {
                     self.settings.webcam_overlay = v;
                     save_settings(&self.settings);
                     if self.settings.webcam_overlay {
-                        if self.receiver_session.is_some() && self.webcam_feed.is_none() {
+                        if (self.receiver_session.is_some() || self.direct_active) && self.webcam_feed.is_none() {
                             let ip = if !self.remote_host_ip.is_empty() {
                                 self.remote_host_ip.clone()
                             } else {
@@ -3397,6 +4048,46 @@ impl LanStreamApp {
 
             #[cfg(feature = "receiver")]
             UiAction::RegisterVcam => self.spawn_register_vcam(false),
+            #[cfg(feature = "receiver")]
+            UiAction::DirectRequestKeyframe => {
+                if let Some(ref c) = self.direct_client {
+                    c.request_keyframe();
+                    self.push_log("Đã yêu cầu Máy 1 làm mới hình (IDR).".to_owned());
+                }
+            }
+            #[cfg(feature = "receiver")]
+            UiAction::DirectSetTransport(prefer_udp) => {
+                if let Some(ref c) = self.direct_client {
+                    c.set_transport_mode(prefer_udp);
+                    self.push_log(format!(
+                        "Chuyển kênh video trực tiếp -> {}.",
+                        if prefer_udp { "UDP+FEC" } else { "TCP" }
+                    ));
+                }
+            }
+            #[cfg(feature = "receiver")]
+            UiAction::DirectRemoteConfig(cfg) => {
+                if let Some(ref c) = self.direct_client {
+                    c.send_remote_config(cfg);
+                    self.push_log("Đã gửi cấu hình điều khiển sang Máy 1.".to_owned());
+                }
+            }
+            #[cfg(feature = "receiver")]
+            UiAction::DirectRemoteInput(ev) => {
+                if let Some(ref c) = self.direct_client {
+                    c.send_input(&ev);
+                }
+            }
+            #[cfg(feature = "receiver")]
+            UiAction::DirectRemoteInputs(evs) => {
+                if let Some(ref c) = self.direct_client {
+                    c.send_inputs(&evs);
+                }
+            }
+            #[cfg(feature = "receiver")]
+            UiAction::ToggleRemoteInputPad(on) => {
+                self.remote_input_pad = on;
+            }
             #[cfg(not(all(feature = "sender", feature = "receiver")))]
             _ => {}
         }

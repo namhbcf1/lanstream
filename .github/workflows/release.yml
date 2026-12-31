@@ -22,12 +22,6 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Fetch vendor binaries
-        shell: pwsh
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: pwsh -File scripts/fetch-vendor.ps1
-
       - name: Run tests
         shell: pwsh
         run: cargo test --workspace
@@ -98,7 +92,7 @@ jobs:
             url     = "https://github.com/namhbcf1/lanstream/releases/download/v$version/LANStream-Setup-$version.exe"
             sha256  = $sha256
             size    = $size
-            notes   = "LANStream v$version - Zero-Auth Dual-PC 420Hz LAN Screen & Audio Bridge"
+            notes   = "LANStream v$version - Native GPU Direct Bridge (no Sunshine, no Moonlight, no FFmpeg)"
           } | ConvertTo-Json -Compress
 
           $utf8NoBom = New-Object System.Text.UTF8Encoding($false)

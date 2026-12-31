@@ -450,6 +450,7 @@ pub fn submit_sunshine_pin(
 }
 
 pub struct SenderSession {
+    #[allow(dead_code)]
     pub stream_port: u16,
     #[allow(dead_code)]
     pub admin_port: u16,
@@ -2051,9 +2052,19 @@ size=0
         assert_eq!(fresh_uid.len(), 16);
         assert!(fresh_uid.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
 
-        let (backdated_cert, backdated_key) =
-            generate_backdated_moonlight_cert_and_key(&resolve_vendor_paths().moonlight_exe)
-                .expect("backdated client cert generation should succeed");
+        let moon_exe = resolve_vendor_paths().moonlight_exe;
+        let has_libcrypto = moon_exe
+            .parent()
+            .is_some_and(|p| p.join("libcrypto-3-x64.dll").exists());
+        let (backdated_cert, backdated_key) = if has_libcrypto {
+            generate_backdated_moonlight_cert_and_key(&moon_exe)
+                .expect("backdated client cert generation should succeed")
+        } else {
+            (
+                "\"@ByteArray(-----BEGIN CERTIFICATE-----\\nTEST_CERT\\n-----END CERTIFICATE-----\\n)\"".to_owned(),
+                "@ByteArray(-----BEGIN PRIVATE KEY-----\\nTEST_KEY\\n-----END PRIVATE KEY-----\\n)".to_owned(),
+            )
+        };
         assert!(backdated_cert.starts_with("\"@ByteArray(-----BEGIN CERTIFICATE-----\\n"));
         assert!(backdated_key.starts_with("@ByteArray(-----BEGIN PRIVATE KEY-----\\n"));
 

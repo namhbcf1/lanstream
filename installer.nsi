@@ -4,7 +4,7 @@ SetCompressor /SOLID lzma
 !include "MUI2.nsh"
 
 !ifndef APP_VERSION
-!define APP_VERSION "2.6.0"
+!define APP_VERSION "3.0.0"
 !endif
 
 Name "LANStream v${APP_VERSION}"
@@ -26,24 +26,17 @@ RequestExecutionLevel highest
 Section "LANStream" SecMain
   SetOutPath "$INSTDIR"
 
-  ; Public LANStream app is sender-only (May 1). The receiver is a separate worker
-  ; (LANStreamReceiver.exe) deployed and updated by TP Live Farm.
+  ; Public LANStream app is sender-only (Máy 1) with native DXGI + Media Foundation
+  ; hardware encoding. No Sunshine, no Moonlight, no FFmpeg bundled.
   nsExec::ExecToLog 'taskkill /IM LANStream.exe /F'
   nsExec::ExecToLog 'taskkill /IM sunshine.exe /F'
 
+  ; Clean up legacy vendor directories from older 2.x installations on upgrade.
+  RMDir /r "$INSTDIR\vendor\streamer"
+  RMDir /r "$INSTDIR\ffmpeg"
+
   File "target\release\LANStream.exe"
   File "assets\lanstream.ico"
-
-  SetOutPath "$INSTDIR\vendor\streamer"
-  File "scripts\abr\LICENSE"
-  File "scripts\abr\README.txt"
-  File "scripts\abr\sunshine.patch"
-  File "scripts\abr\test.cpp"
-  File /r /x "sunshinesvc.exe" "vendor\streamer\*.*"
-
-  ; Certificate-free direct channel uses bundled FFmpeg for gdigrab capture + NVENC encode.
-  SetOutPath "$INSTDIR\ffmpeg"
-  File /r "vendor\ffmpeg\*.*"
 
   SetOutPath "$INSTDIR"
   WriteRegStr HKCU "Software\LANStream" "InstallDir" "$INSTDIR"
@@ -60,14 +53,22 @@ Section "LANStream" SecMain
   CreateShortcut "$DESKTOP\LANStream.lnk" "$INSTDIR\LANStream.exe" "" "$INSTDIR\lanstream.ico"
   CreateShortcut "$SMPROGRAMS\LANStream.lnk" "$INSTDIR\LANStream.exe" "" "$INSTDIR\lanstream.ico"
 
-  ; Best-effort firewall rules for sender app and its Sunshine streamer.
+  ; Best-effort firewall rules for sender app and certificate-free direct video channel (TCP + UDP 48300).
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LANStream App"'
   nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LANStream App" dir=in action=allow program="$INSTDIR\LANStream.exe" enable=yes profile=any'
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LANStream Engine"'
-  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LANStream Engine" dir=in action=allow program="$INSTDIR\vendor\streamer\sunshine.exe" enable=yes profile=any'
-  ; Certificate-free direct video channel (TCP 48300).
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LANStream Direct"'
   nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LANStream Direct" dir=in action=allow protocol=TCP localport=48300 enable=yes profile=any'
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LANStream Direct UDP"'
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LANStream Direct UDP" dir=in action=allow protocol=UDP localport=48300 enable=yes profile=any'
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LANStream Discovery"'
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LANStream Discovery" dir=in action=allow protocol=UDP localport=48195 enable=yes profile=any'
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LANStream Pair"'
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LANStream Pair" dir=in action=allow protocol=TCP localport=48196 enable=yes profile=any'
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LANStream Webcam"'
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LANStream Webcam" dir=in action=allow protocol=TCP localport=48197 enable=yes profile=any'
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LANStream Audio"'
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LANStream Audio" dir=in action=allow protocol=TCP localport=48210 enable=yes profile=any'
 
   IfSilent +2 0
     Exec '"$INSTDIR\LANStream.exe"'
@@ -76,6 +77,11 @@ SectionEnd
 Section "Uninstall"
   nsExec::ExecToLog 'taskkill /IM LANStream.exe /F'
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LANStream Direct"'
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LANStream Direct UDP"'
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LANStream Discovery"'
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LANStream Pair"'
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LANStream Webcam"'
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LANStream Audio"'
   nsExec::ExecToLog 'taskkill /IM sunshine.exe /F'
 
   Delete "$DESKTOP\LANStream.lnk"
