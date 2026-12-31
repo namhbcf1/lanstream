@@ -406,8 +406,29 @@ fn acquire_listener(port: u16) -> Result<TcpListener, String> {
             .try_clone()
             .map_err(|e| format!("Không nhân bản được cổng {port} cho webcam: {e}"));
     }
-    let listener = TcpListener::bind(("0.0.0.0", port))
-        .map_err(|e| format!("Không mở được cổng {port} cho webcam: {e}"))?;
+    let mut last_err = None;
+    let mut listener_opt = None;
+    let max_attempts = if port == 0 { 1 } else { 5 };
+    for attempt in 0..max_attempts {
+        match TcpListener::bind(("0.0.0.0", port)) {
+            Ok(l) => {
+                listener_opt = Some(l);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt + 1 < max_attempts => {
+                last_err = Some(e);
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    let listener = listener_opt.ok_or_else(|| {
+        let e = last_err.unwrap();
+        format!("Không mở được cổng {port} cho webcam: {e}")
+    })?;
     let accept_clone = listener
         .try_clone()
         .map_err(|e| format!("Không nhân bản được cổng {port} cho webcam: {e}"))?;

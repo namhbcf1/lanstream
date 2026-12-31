@@ -649,11 +649,13 @@ fn save_settings(cfg: &AppSettings) {
 
 fn resolve_target_install_dir(app_exe: &Path) -> PathBuf {
     if let Some(parent) = app_exe.parent() {
-        if parent
-            .join("vendor")
-            .join("streamer")
-            .join("sunshine.exe")
-            .exists()
+        if parent.join("Uninstall.exe").exists()
+            || parent.join("lanstream.ico").exists()
+            || parent
+                .join("vendor")
+                .join("streamer")
+                .join("sunshine.exe")
+                .exists()
         {
             return parent.to_path_buf();
         }
@@ -674,6 +676,16 @@ pub(crate) struct LanStreamApp {
     sender_session: Option<SenderSession>,
     sender_busy: bool,
     sender_port: u16,
+    #[cfg(feature = "sender")]
+    sender_wanted: bool,
+    #[cfg(feature = "sender")]
+    last_sender_retry_ms: u64,
+    #[cfg(feature = "sender")]
+    last_webcam_retry_ms: u64,
+    #[cfg(feature = "sender")]
+    last_audio_retry_ms: u64,
+    #[cfg(feature = "sender")]
+    last_mic_retry_ms: u64,
     webcam_server: Option<webcam::WebcamStreamServer>,
     webcam_feed: Option<webcam::WebcamFeed>,
     /// Sender: certificate-free direct video server (LANStream-owned, no Sunshine/Moonlight).
@@ -812,6 +824,16 @@ impl LanStreamApp {
             sender_session: None,
             sender_busy: false,
             sender_port: 47989,
+            #[cfg(feature = "sender")]
+            sender_wanted: false,
+            #[cfg(feature = "sender")]
+            last_sender_retry_ms: 0,
+            #[cfg(feature = "sender")]
+            last_webcam_retry_ms: 0,
+            #[cfg(feature = "sender")]
+            last_audio_retry_ms: 0,
+            #[cfg(feature = "sender")]
+            last_mic_retry_ms: 0,
             webcam_server: None,
             webcam_feed: None,
             #[cfg(feature = "sender")]
@@ -829,7 +851,7 @@ impl LanStreamApp {
             direct_display_rect: Arc::new(Mutex::new(None)),
             remote_input_pad: false,
             webcams: webcam::list_webcams(),
-            last_webcam_scan_ms: 0,
+            last_webcam_scan_ms: now_epoch_ms(),
             #[cfg(feature = "sender")]
             audio_session: None,
             audio_client: None,
@@ -956,7 +978,9 @@ impl LanStreamApp {
                 {
                     app.spawn_update_check(false);
                 }
-                if app.settings.mode == TabMode::Sender && app.settings.auto_start_sender {
+                if app.settings.mode == TabMode::Sender {
+                    app.settings.auto_start_sender = true;
+                    app.sender_wanted = true;
                     app.start_sender();
                 }
             }
@@ -1280,6 +1304,7 @@ impl LanStreamApp {
             self.receiver_connected = false;
             self.receiver_status_detail = "Sẵn sàng".to_owned();
         }
+        self.stop_direct_stream();
         self.stop_webcam_server();
         self.stop_sender_audio();
 
@@ -1329,14 +1354,6 @@ impl LanStreamApp {
             .unwrap_or_default()
     }
 
-    /// `(encoder_mode, adapter_name)` for Sunshine. Rejects a GPU that does not own the
-    /// captured display so Sunshine cannot silently fall back to another encoder.
-    #[cfg(feature = "sender")]
-    fn resolve_sender_encoder(&self) -> Result<(String, String), String> {
-        let target = self.sender_target_display();
-        engine::resolve_encoder_for_output(&self.caps.hw.gpus, &self.settings.encoder_gpu, &target)
-    }
-
     #[cfg(feature = "sender")]
     fn selected_webcam_name(&self) -> Option<String> {
         let sel = self.settings.webcam_device.trim();
@@ -1353,28 +1370,25 @@ impl LanStreamApp {
     }
 
     /// Resolves the sender audio source (all system audio or one application's process tree).
+    /// Falls back to `System` if `app` mode has no executable selected so sending is never blocked.
     #[cfg(feature = "sender")]
-    fn resolve_audio_source(&self) -> Result<sender_audio::AudioSource, String> {
+    fn resolve_audio_source(&self) -> sender_audio::AudioSource {
         if self.settings.audio_send_mode == "app" {
             let exe = self.settings.audio_app_exe.trim();
-            if exe.is_empty() {
-                return Err(
-                    "Chưa chọn phần mềm để lấy tiếng. Chọn một app trong thẻ Âm thanh gửi hoặc chuyển về Cả máy."
-                        .to_owned(),
-                );
+            if !exe.is_empty() {
+                return sender_audio::AudioSource::App {
+                    exe: exe.to_owned(),
+                };
             }
-            Ok(sender_audio::AudioSource::App {exe:exe.to_owned()})
-        } else {
-            Ok(sender_audio::AudioSource::System)
         }
+        sender_audio::AudioSource::System
     }
 
     #[cfg(feature = "sender")]
     fn apply_audio_selection(&mut self) {
         save_settings(&self.settings);
         if self.sender_session.is_some() {
-            let source = sender_audio::AudioSource::App { exe:self.settings.audio_app_exe.clone() };
-            let source = if self.settings.audio_send_mode == "app" {source} else {sender_audio::AudioSource::System};
+            let source = self.resolve_audio_source();
             if let Some(session) = &self.audio_session {
                 session.select_source(source);
             } else {
@@ -1445,16 +1459,18 @@ impl LanStreamApp {
     /// P1's desktop). Receivers connect to it over TCP 48197 and bake the camera into
     /// their received video frames.
     #[cfg(feature = "sender")]
-    fn start_webcam_server(&mut self) -> Result<(), String> {
+    fn start_webcam_server(&mut self) -> Result<bool, String> {
         if self.webcam_server.is_some() {
-            return Ok(());
+            return Ok(true);
         }
-        // Re-scan at start so a webcam plugged in after the app launched is picked up.
-        self.webcams = webcam::list_webcams();
+        // Re-scan when the cached list is stale so a webcam plugged in after launch is picked up.
+        let now_ms = now_epoch_ms();
+        if now_ms.saturating_sub(self.last_webcam_scan_ms) >= 2000 {
+            self.last_webcam_scan_ms = now_ms;
+            self.webcams = webcam::list_webcams();
+        }
         if self.webcams.is_empty() {
-            return Err(
-                "Bắt buộc bật webcam nhưng không phát hiện webcam trên Máy 1.".to_owned(),
-            );
+            return Ok(false);
         }
         let chosen = if self.settings.webcam_device.trim().is_empty() {
             None
@@ -1469,11 +1485,9 @@ impl LanStreamApp {
         match webcam::start_server(chosen, webcam::WEBCAM_TCP_PORT, on_log) {
             Ok(Some(server)) => {
                 self.webcam_server = Some(server);
-                Ok(())
+                Ok(true)
             }
-            Ok(None) => Err(
-                "Bắt buộc bật webcam nhưng không phát hiện webcam trên Máy 1.".to_owned(),
-            ),
+            Ok(None) => Ok(false),
             Err(e) => Err(format!("Không bật được webcam Máy 1: {e}")),
         }
     }
@@ -1574,80 +1588,45 @@ impl LanStreamApp {
             return;
         }
 
-        // Keep validating the selected encoder so a stale/broken GPU choice is reported early
-        // (the direct channel currently encodes with FFmpeg's own encoder selection).
-        if let Err(e) = self.resolve_sender_encoder() {
-            self.banner_error = Some(e);
-            return;
-        }
+        self.sender_wanted = true;
         let display = self.sender_target_display();
         let ultra = self.caps.hw.displays.iter().any(|d| d.device_name == display
             && d.width >= 2560 && d.height >= 1440 && d.refresh_hz >= 59);
         quality::QHD.store(ultra, std::sync::atomic::Ordering::Release);
-        let audio_source = match self.resolve_audio_source() {
-            Ok(s) => s,
-            Err(e) => {
-                self.banner_error = Some(e);
-                return;
-            }
-        };
+        let audio_source = self.resolve_audio_source();
 
-        // Webcam + webcam audio are mandatory on Máy 1: no UI/action may turn them off.
-        // (LANSTREAM_DIRECT_ALLOW_NO_WEBCAM=1 is a headless dev/test escape hatch for CI
-        // boxes without a physical camera; production builds never set it.)
-        let allow_no_webcam = std::env::var("LANSTREAM_DIRECT_ALLOW_NO_WEBCAM").as_deref() == Ok("1");
         self.settings.webcam_overlay = true;
         self.settings.webcam_mic_enabled = true;
-        self.webcams = webcam::list_webcams();
-        let has_webcam = !self.webcams.is_empty();
-        if !has_webcam && !allow_no_webcam {
-            self.banner_error = Some(
-                "Bắt buộc bật webcam nhưng không phát hiện webcam trên Máy 1.".to_owned(),
-            );
-            return;
-        }
         self.banner_error = None;
-        // Webcam is captured on Máy 1 and served to receivers over LAN; no window is
-        // created on P1's desktop. Audio is captured/mixed separately by sender_audio.
+
+        // Webcam + webcam mic are best-effort: a missing/busy camera or missing mic
+        // never blocks screen/audio sending and never shows an error banner.
         self.stop_webcam_server();
-        if has_webcam {
-            if let Err(e) = self.start_webcam_server() {
-                self.banner_error = Some(e);
-                return;
-            }
+        match self.start_webcam_server() {
+            Ok(_) => {}
+            Err(e) => self.push_log(format!("Bỏ qua webcam Máy 1: {e}")),
         }
-        if has_webcam {
-            if let Err(e) = self.start_sender_audio(audio_source) {
-                self.stop_webcam_server();
-                self.banner_error = Some(e);
-                return;
-            }
-        } else {
-            self.push_log("Chế độ kiểm thử không có webcam: bỏ qua webcam/tiếng webcam.".to_owned());
-        }
-        // Certificate-free direct channel: LANStream-owned TCP video server + FFmpeg encode.
-        // No Sunshine, no Moonlight, no X.509 pairing.
+        let _ = self.start_sender_audio(audio_source);
+
+        // Certificate-free direct channel: LANStream-owned TCP+UDP video server + native MF encode.
+        // No Sunshine, no Moonlight, no FFmpeg, no X.509 pairing.
         if let Err(e) = self.start_direct_stream() {
             self.stop_sender_audio();
             self.stop_webcam_server();
+            self.last_sender_retry_ms = now_epoch_ms();
+            self.record_error_telemetry("SenderFailed", &e);
             self.banner_error = Some(e);
             return;
         }
-        self.sender_busy = true;
+        self.sender_busy = false;
         self.sender_port = transport::DIRECT_STREAM_PORT;
+        self.sender_session = Some(SenderSession::direct_marker());
         save_settings(&self.settings);
-
-        // Direct stream replaces Sunshine: no SenderSession / Sunshine process is spawned.
-        // (Sunshine historically produced SenderStarted with its stream_port; the direct
-        // server is already running so the UI transitions immediately.)
-        let _ = self.tx.send(UiEvent::SenderStarted(
-            transport::DIRECT_STREAM_PORT,
-            SenderSession::direct_marker(),
-        ));
     }
 
     #[cfg(feature = "sender")]
     fn stop_sender(&mut self) {
+        self.sender_wanted = false;
         self.stop_sender_audio();
         self.stop_webcam_server();
         #[cfg(feature = "sender")]
@@ -2779,7 +2758,7 @@ impl LanStreamApp {
                     if self.pending_recorder_restart {
                         self.pending_recorder_restart = false;
                         if self.settings.auto_record_fhd
-                            && self.receiver_session.is_some()
+                            && (self.receiver_session.is_some() || self.direct_active)
                             && self.receiver_connected
                             && self.recorder_session.is_none()
                         {
@@ -3286,6 +3265,16 @@ impl LanStreamApp {
         }
         #[cfg(feature = "sender")]
         {
+            if !self.smoke_mode
+                && self.settings.mode == TabMode::Sender
+                && self.sender_wanted
+                && self.sender_session.is_none()
+                && !self.sender_busy
+                && now_ms.saturating_sub(self.last_sender_retry_ms) >= 5000
+            {
+                self.last_sender_retry_ms = now_ms;
+                self.start_sender();
+            }
             if self.settings.mode == TabMode::Sender
                 && now_ms.saturating_sub(self.last_webcam_scan_ms) >= 2000
             {
@@ -3299,11 +3288,37 @@ impl LanStreamApp {
                 self.audio_apps = audio_capture::list_audio_apps();
                 if let Some(session) = &self.audio_session {
                     session.update_metadata();
-                } else if self.sender_session.is_some() && !self.sender_busy {
-                    if let Ok(source) = self.resolve_audio_source() { let _ = self.start_sender_audio(source); }
+                } else if self.sender_session.is_some()
+                    && !self.sender_busy
+                    && now_ms.saturating_sub(self.last_audio_retry_ms) >= 6000
+                {
+                    self.last_audio_retry_ms = now_ms;
+                    let source = self.resolve_audio_source();
+                    let _ = self.start_sender_audio(source);
                 }
                 if self.direct_server.is_some() {
                     self.push_sender_state();
+                }
+            }
+            if self.sender_session.is_some() && !self.sender_busy {
+                if self.settings.webcam_overlay
+                    && self.webcam_server.is_none()
+                    && !self.webcams.is_empty()
+                    && now_ms.saturating_sub(self.last_webcam_retry_ms) >= 10_000
+                {
+                    self.last_webcam_retry_ms = now_ms;
+                    if matches!(self.start_webcam_server(), Ok(true)) {
+                        let webcam = self.selected_webcam_name();
+                        if let Some(sess) = self.audio_session.as_mut() {
+                            sess.set_webcam_source(webcam, true);
+                        }
+                    }
+                }
+                if now_ms.saturating_sub(self.last_mic_retry_ms) >= 10_000 {
+                    self.last_mic_retry_ms = now_ms;
+                    if let Some(session) = self.audio_session.as_mut() {
+                        session.try_attach_mic_silently();
+                    }
                 }
             }
             if !self.smoke_mode && !profile::is_scoped() {
@@ -3857,7 +3872,7 @@ impl LanStreamApp {
                     save_settings(&self.settings);
                     if self.sender_session.is_some() && self.webcam_server.is_none() {
                         if let Err(e) = self.start_webcam_server() {
-                            self.banner_error = Some(e);
+                            self.push_log(format!("Bỏ qua webcam Máy 1: {e}"));
                         }
                     }
                 }
@@ -3900,7 +3915,7 @@ impl LanStreamApp {
                     if self.sender_session.is_some() {
                         self.stop_webcam_server();
                         if let Err(e) = self.start_webcam_server() {
-                            self.banner_error = Some(e);
+                            self.push_log(format!("Bỏ qua webcam Máy 1: {e}"));
                         }
                     }
                     if self.audio_session.is_some() {
@@ -3989,7 +4004,7 @@ impl LanStreamApp {
             UiAction::StartReceiver => self.start_receiver(),
             #[cfg(feature = "receiver")]
             UiAction::StopReceiver => {
-                if self.receiver_session.is_some() {
+                if self.receiver_session.is_some() || self.direct_active {
                     self.stop_receiver();
                 }
             }
@@ -4393,5 +4408,20 @@ mod tests {
         assert!(!saved.contains("wifi_zero_lag_spool"));
         assert!(saved.contains(r#""mode":"receiver""#));
         assert!(saved.contains(r#""video_codec":"HEVC""#));
+    }
+
+    #[test]
+    fn resolve_target_install_dir_detects_v3_layout_without_sunshine() {
+        let root = std::env::temp_dir().join(format!("lanstream_install_dir_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let fake_exe = root.join("LANStream.exe");
+        std::fs::write(&fake_exe, b"").unwrap();
+        std::fs::write(root.join("Uninstall.exe"), b"").unwrap();
+        assert_eq!(resolve_target_install_dir(&fake_exe), root);
+        let _ = std::fs::remove_file(root.join("Uninstall.exe"));
+        std::fs::write(root.join("lanstream.ico"), b"").unwrap();
+        assert_eq!(resolve_target_install_dir(&fake_exe), root);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

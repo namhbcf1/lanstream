@@ -48,10 +48,17 @@ impl SenderAudioSession {
         mic_enabled: bool,
         on_log: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<Self, String> {
-        let server = Arc::new(AudioStreamServer::start(
-            AUDIO_TCP_PORT,
-            Arc::clone(&on_log),
-        )?);
+        Self::start_on_port(AUDIO_TCP_PORT, source, webcam_name, mic_enabled, on_log)
+    }
+
+    pub(crate) fn start_on_port(
+        port: u16,
+        source: AudioSource,
+        webcam_name: Option<String>,
+        mic_enabled: bool,
+        on_log: Arc<dyn Fn(String) + Send + Sync>,
+    ) -> Result<Self, String> {
+        let server = Arc::new(AudioStreamServer::start(port, Arc::clone(&on_log))?);
         let mixer_stop = Arc::new(AtomicBool::new(false));
         let mic_enabled_shared = Arc::new(AtomicBool::new(mic_enabled));
 
@@ -101,17 +108,7 @@ impl SenderAudioSession {
             on_log,
         };
         if session.mic_enabled {
-            session.start_mic();
-            if session.mic.is_none() {
-                let reason = match session.webcam_name.clone() {
-                    Some(name) => format!(
-                        "Bắt buộc lấy tiếng webcam nhưng không tìm thấy micro của webcam {name}."
-                    ),
-                    None => "Bắt buộc lấy tiếng webcam nhưng chưa chọn webcam.".to_owned(),
-                };
-                session.stop();
-                return Err(reason);
-            }
+            session.start_mic(false);
         }
         session.update_metadata();
         Ok(session)
@@ -121,7 +118,7 @@ impl SenderAudioSession {
         self.mic_enabled = enabled;
         self.mic_enabled_shared.store(enabled, Ordering::Release);
         if enabled {
-            self.start_mic();
+            self.start_mic(false);
         } else if let Some(mut mic) = self.mic.take() {
             mic.stop();
         }
@@ -144,12 +141,24 @@ impl SenderAudioSession {
         self.mic_enabled_shared
             .store(mic_enabled, Ordering::Release);
         if mic_enabled {
-            self.start_mic();
+            self.start_mic(false);
         }
         self.update_metadata();
     }
 
-    fn start_mic(&mut self) {
+    /// Silently tries to attach a matching webcam mic when one wasn't present at start.
+    /// Does not emit any log or notification if the webcam has no mic.
+    pub fn try_attach_mic_silently(&mut self) {
+        if !self.mic_enabled || self.mic.is_some() || self.webcam_name.is_none() {
+            return;
+        }
+        self.start_mic(false);
+        if self.mic.is_some() {
+            self.update_metadata();
+        }
+    }
+
+    fn start_mic(&mut self, log_missing: bool) {
         if self.mic.is_some() {
             return;
         }
@@ -169,12 +178,16 @@ impl SenderAudioSession {
                 self.mic = Some(mic);
             }
             Ok(None) => {
-                log(format!(
-                    "Không tìm thấy mic của webcam {webcam} — bỏ qua tiếng webcam."
-                ));
+                if log_missing {
+                    log(format!(
+                        "Không tìm thấy mic của webcam {webcam} — bỏ qua tiếng webcam."
+                    ));
+                }
             }
             Err(e) => {
-                log(format!("Không bật được mic webcam: {e}"));
+                if log_missing {
+                    log(format!("Không bật được mic webcam: {e}"));
+                }
             }
         }
     }
@@ -430,6 +443,32 @@ mod tests {
             assert!(s >= i16::MIN && s <= i16::MAX);
         }
         assert_eq!(FRAME_SAMPLES * FRAMES_PER_TICK, 960);
+    }
+
+    #[test]
+    fn sender_audio_starts_without_matching_webcam_mic() {
+        let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&logs);
+        let log: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |m| {
+            if let Ok(mut g) = sink.lock() {
+                g.push(m);
+            }
+        });
+        let mut sess = SenderAudioSession::start_on_port(
+            0,
+            AudioSource::System,
+            Some("NoSuchCamera 9999".to_owned()),
+            true,
+            log,
+        )
+        .expect("missing webcam mic must never abort sender audio");
+        assert!(sess.mic_device().is_none());
+        let logged = logs.lock().map(|g| g.clone()).unwrap_or_default();
+        assert!(
+            !logged.iter().any(|m| m.contains("Bắt buộc") || m.contains("Không tìm thấy mic")),
+            "missing webcam mic should stay silent, got logs={logged:?}"
+        );
+        sess.stop();
     }
 
     #[test]

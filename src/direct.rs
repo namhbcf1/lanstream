@@ -1109,6 +1109,44 @@ impl DirectPublisher {
     }
 }
 
+#[cfg(any(feature = "sender", test))]
+fn bind_tcp_retry(port: u16) -> Result<TcpListener, String> {
+    let mut last_err = None;
+    let max_attempts = if port == 0 { 1 } else { 6 };
+    for attempt in 0..max_attempts {
+        match TcpListener::bind(("0.0.0.0", port)) {
+            Ok(l) => return Ok(l),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt + 1 < max_attempts => {
+                last_err = Some(e);
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    Err(format!(
+        "Không mở được cổng video trực tiếp {port}: {}",
+        last_err.unwrap()
+    ))
+}
+
+#[cfg(any(feature = "sender", test))]
+fn bind_udp_retry(port: u16) -> Option<UdpSocket> {
+    let max_attempts = if port == 0 { 1 } else { 6 };
+    for attempt in 0..max_attempts {
+        match UdpSocket::bind(("0.0.0.0", port)) {
+            Ok(s) => return Some(s),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt + 1 < max_attempts => {
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 /// Sender-side broadcast server (TCP + UDP + XOR FEC + NACK). One instance per sender session.
 #[cfg(any(feature = "sender", test))]
 pub struct DirectServer {
@@ -1155,8 +1193,7 @@ impl DirectServer {
         on_remote_input: Arc<dyn Fn(RemoteInputEvent) + Send + Sync>,
         on_log: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<Self, String> {
-        let listener = TcpListener::bind(("0.0.0.0", port))
-            .map_err(|e| format!("Không mở được cổng video trực tiếp {port}: {e}"))?;
+        let listener = bind_tcp_retry(port)?;
         let actual_port = listener
             .local_addr()
             .map_err(|e| format!("Không đọc được cổng video trực tiếp: {e}"))?
@@ -1165,7 +1202,7 @@ impl DirectServer {
             .set_nonblocking(true)
             .map_err(|e| format!("Không đặt được nonblocking cho cổng {actual_port}: {e}"))?;
 
-        let udp_sock = UdpSocket::bind(("0.0.0.0", actual_port)).ok().map(|s| {
+        let udp_sock = bind_udp_retry(actual_port).map(|s| {
             let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
             let _ = s.set_write_timeout(Some(Duration::from_millis(100)));
             Arc::new(s)

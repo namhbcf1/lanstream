@@ -1834,11 +1834,29 @@ impl MfVideoEncoder {
                         is_hw,
                         use_mgr,
                         friendly.clone(),
-                        label,
+                        label.clone(),
                     ) {
                         Ok(enc) => return Ok(enc),
                         Err(e) => {
-                            last_err = format!("{friendly}: {e}");
+                            if use_mgr.is_some() {
+                                match activate_and_configure_encoder(
+                                    &act,
+                                    opts,
+                                    out_subtype,
+                                    codec_id,
+                                    is_hw,
+                                    None,
+                                    friendly.clone(),
+                                    label,
+                                ) {
+                                    Ok(enc) => return Ok(enc),
+                                    Err(e2) => {
+                                        last_err = format!("{friendly}: {e} (CPU retry: {e2})");
+                                    }
+                                }
+                            } else {
+                                last_err = format!("{friendly}: {e}");
+                            }
                         }
                     }
                 }
@@ -2142,9 +2160,14 @@ unsafe fn activate_and_configure_encoder(
         }
     }
 
+    let mut eff_bitrate_kbps = if is_hw {
+        opts.bitrate_kbps
+    } else {
+        opts.bitrate_kbps.min(20_000)
+    };
     let codec_api = mft.cast::<ICodecAPI>().ok();
     if let Some(ref api) = codec_api {
-        let bps = opts.bitrate_kbps.saturating_mul(1000);
+        let bps = eff_bitrate_kbps.saturating_mul(1000);
         let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
         let _ = api.SetValue(
             &CODECAPI_AVEncCommonRateControlMode,
@@ -2162,7 +2185,7 @@ unsafe fn activate_and_configure_encoder(
     out_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;
     out_mt.SetGUID(&MF_MT_SUBTYPE, &out_subtype).map_err(|e| e.to_string())?;
     out_mt
-        .SetUINT32(&MF_MT_AVG_BITRATE, opts.bitrate_kbps.saturating_mul(1000))
+        .SetUINT32(&MF_MT_AVG_BITRATE, eff_bitrate_kbps.saturating_mul(1000))
         .map_err(|e| e.to_string())?;
     out_mt
         .SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(opts.width, opts.height))
@@ -2179,8 +2202,21 @@ unsafe fn activate_and_configure_encoder(
     if codec_id == CODEC_H264 {
         let _ = out_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32);
     }
-    mft.SetOutputType(0, &out_mt, 0)
-        .map_err(|e| format!("SetOutputType: {e}"))?;
+    if let Err(e) = mft.SetOutputType(0, &out_mt, 0) {
+        if eff_bitrate_kbps > 20_000 {
+            eff_bitrate_kbps = 20_000;
+            let bps = eff_bitrate_kbps.saturating_mul(1000);
+            if let Some(ref api) = codec_api {
+                let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bps));
+                let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(bps));
+            }
+            let _ = out_mt.SetUINT32(&MF_MT_AVG_BITRATE, bps);
+            mft.SetOutputType(0, &out_mt, 0)
+                .map_err(|e2| format!("SetOutputType: {e} (20 Mbps retry: {e2})"))?;
+        } else {
+            return Err(format!("SetOutputType: {e}"));
+        }
+    }
 
     let in_mt: IMFMediaType = MFCreateMediaType().map_err(|e| format!("in MFCreateMediaType: {e}"))?;
     in_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;

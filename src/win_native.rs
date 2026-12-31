@@ -2586,7 +2586,7 @@ pub fn register_vcam_dll(dll_path: &Path, elevated: bool) -> Result<bool, String
 
 pub fn check_firewall_ready() -> bool {
     let out = Command::new("netsh")
-        .args(["advfirewall", "firewall", "show", "rule", "name=LANStream Engine"])
+        .args(["advfirewall", "firewall", "show", "rule", "name=LANStream Direct"])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
     match out {
@@ -2594,7 +2594,7 @@ pub fn check_firewall_ready() -> bool {
             o.status.success()
                 && String::from_utf8_lossy(&o.stdout)
                     .to_ascii_lowercase()
-                    .contains("lanstream engine")
+                    .contains("lanstream direct")
         }
         Err(_) => false,
     }
@@ -2620,10 +2620,14 @@ pub fn install_firewall_rules(
     add_program_rule(&mut cmds, "LANStream App", app_exe);
     add_program_rule(&mut cmds, "LANStream Engine", sunshine_exe);
     add_program_rule(&mut cmds, "LANStream Client", moonlight_exe);
+    cmds.push("netsh advfirewall firewall delete rule name=\"LANStream Direct\" >nul 2>&1".to_owned());
+    cmds.push("netsh advfirewall firewall add rule name=\"LANStream Direct\" dir=in action=allow protocol=TCP localport=48300 enable=yes profile=any".to_owned());
+    cmds.push("netsh advfirewall firewall delete rule name=\"LANStream Direct UDP\" >nul 2>&1".to_owned());
+    cmds.push("netsh advfirewall firewall add rule name=\"LANStream Direct UDP\" dir=in action=allow protocol=UDP localport=48300 enable=yes profile=any".to_owned());
     cmds.push("netsh advfirewall firewall delete rule name=\"LANStream UDP\" >nul 2>&1".to_owned());
-    cmds.push("netsh advfirewall firewall add rule name=\"LANStream UDP\" dir=in action=allow protocol=UDP localport=48195,47998-48010,48198-48210 enable=yes profile=any".to_owned());
+    cmds.push("netsh advfirewall firewall add rule name=\"LANStream UDP\" dir=in action=allow protocol=UDP localport=48195,48300,47998-48010,48198-48210 enable=yes profile=any".to_owned());
     cmds.push("netsh advfirewall firewall delete rule name=\"LANStream TCP\" >nul 2>&1".to_owned());
-    cmds.push("netsh advfirewall firewall add rule name=\"LANStream TCP\" dir=in action=allow protocol=TCP localport=48196,48197,47984,47989,47990,48010,48184,48189,48190,48210 enable=yes profile=any".to_owned());
+    cmds.push("netsh advfirewall firewall add rule name=\"LANStream TCP\" dir=in action=allow protocol=TCP localport=48196,48197,48300,47984,47989,47990,48010,48184,48189,48190,48210 enable=yes profile=any".to_owned());
 
     let joined = cmds.join(" & ");
     if elevated {

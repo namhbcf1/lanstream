@@ -113,8 +113,29 @@ impl SenderHub {
         on_pair: PairCallback,
         on_log: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<Self, String> {
-        let listener = TcpListener::bind(("0.0.0.0", pair_port))
-            .map_err(|e| format!("Không mở được cổng LAN /auto-pair {pair_port}: {e}"))?;
+        let mut last_tcp_err = None;
+        let mut listener_opt = None;
+        let max_attempts = if pair_port == 0 { 1 } else { 6 };
+        for attempt in 0..max_attempts {
+            match TcpListener::bind(("0.0.0.0", pair_port)) {
+                Ok(l) => {
+                    listener_opt = Some(l);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt + 1 < max_attempts => {
+                    last_tcp_err = Some(e);
+                    thread::sleep(Duration::from_millis(100));
+                }
+                Err(e) => {
+                    last_tcp_err = Some(e);
+                    break;
+                }
+            }
+        }
+        let listener = listener_opt.ok_or_else(|| {
+            let e = last_tcp_err.unwrap();
+            format!("Không mở được cổng LAN /auto-pair {pair_port}: {e}")
+        })?;
         listener
             .set_nonblocking(true)
             .map_err(|e| format!("set_nonblocking failed: {e}"))?;
@@ -123,14 +144,39 @@ impl SenderHub {
             .map_err(|e| format!("local_addr failed: {e}"))?
             .port();
 
-        let udp = UdpSocket::bind(("0.0.0.0", discovery_port))
-            .map_err(|e| format!("Không mở được cổng UDP dò LAN {discovery_port}: {e}"))?;
-        let _ = udp.set_broadcast(true);
-        let _ = udp.set_read_timeout(Some(Duration::from_millis(250)));
-        let actual_discovery_port = udp
-            .local_addr()
-            .map_err(|e| format!("udp local_addr failed: {e}"))?
-            .port();
+        let mut last_udp_err = None;
+        let mut udp_opt = None;
+        let udp_attempts = if discovery_port == 0 { 1 } else { 6 };
+        for attempt in 0..udp_attempts {
+            match UdpSocket::bind(("0.0.0.0", discovery_port)) {
+                Ok(s) => {
+                    udp_opt = Some(s);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt + 1 < udp_attempts => {
+                    last_udp_err = Some(e);
+                    thread::sleep(Duration::from_millis(100));
+                }
+                Err(e) => {
+                    last_udp_err = Some(e);
+                    break;
+                }
+            }
+        }
+        let actual_discovery_port = if let Some(ref udp) = udp_opt {
+            let _ = udp.set_broadcast(true);
+            let _ = udp.set_read_timeout(Some(Duration::from_millis(250)));
+            udp.local_addr()
+                .map_err(|e| format!("udp local_addr failed: {e}"))?
+                .port()
+        } else {
+            if let Some(e) = last_udp_err {
+                on_log(format!(
+                    "Cổng UDP dò LAN {discovery_port} đang bận ({e}) — vẫn giữ cổng HTTP {actual_pair_port}."
+                ));
+            }
+            discovery_port
+        };
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let shared_meta = Arc::new(Mutex::new(metadata));
@@ -160,47 +206,51 @@ impl SenderHub {
             }
         });
 
-        let udp_meta = Arc::clone(&shared_meta);
-        let udp_stop = Arc::clone(&stop_flag);
-        let udp_thread = thread::spawn(move || {
-            let mut buf = [0u8; 2048];
-            let mut last_bcast = now_epoch_ms().saturating_sub(2000);
-            while !udp_stop.load(Ordering::Relaxed) {
-                let now = now_epoch_ms();
-                if now.saturating_sub(last_bcast) >= 1400 {
-                    last_bcast = now;
-                    let meta = udp_meta.lock().map(|g| g.clone()).unwrap();
-                    let packet = build_wire_json(&meta, actual_pair_port, "ANNOUNCE");
-                    let mut targets: HashSet<Ipv4Addr> = HashSet::new();
-                    targets.insert(Ipv4Addr::new(255, 255, 255, 255));
-                    for nic in list_lan_interfaces() {
-                        targets.insert(nic.broadcast);
+        let mut threads = vec![http_thread];
+        if let Some(udp) = udp_opt {
+            let udp_meta = Arc::clone(&shared_meta);
+            let udp_stop = Arc::clone(&stop_flag);
+            let udp_thread = thread::spawn(move || {
+                let mut buf = [0u8; 2048];
+                let mut last_bcast = now_epoch_ms().saturating_sub(2000);
+                while !udp_stop.load(Ordering::Relaxed) {
+                    let now = now_epoch_ms();
+                    if now.saturating_sub(last_bcast) >= 1400 {
+                        last_bcast = now;
+                        let meta = udp_meta.lock().map(|g| g.clone()).unwrap();
+                        let packet = build_wire_json(&meta, actual_pair_port, "ANNOUNCE");
+                        let mut targets: HashSet<Ipv4Addr> = HashSet::new();
+                        targets.insert(Ipv4Addr::new(255, 255, 255, 255));
+                        for nic in list_lan_interfaces() {
+                            targets.insert(nic.broadcast);
+                        }
+                        for target in targets {
+                            let _ = udp.send_to(packet.as_bytes(), SocketAddr::from((target, actual_discovery_port)));
+                        }
                     }
-                    for target in targets {
-                        let _ = udp.send_to(packet.as_bytes(), SocketAddr::from((target, actual_discovery_port)));
-                    }
-                }
 
-                if let Ok((n, src)) = udp.recv_from(&mut buf) {
-                    if crate::quality::echo(&udp,src,&buf[..n]) {continue;}
-                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf[..n]) {
-                        let proto = val.get("proto").and_then(|v| v.as_str()).unwrap_or("");
-                        let typ = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                        if proto == DISCOVERY_PROTO && typ == "DISCOVER" {
-                            let meta = udp_meta.lock().map(|g| g.clone()).unwrap();
-                            let reply = build_wire_json(&meta, actual_pair_port, "ANNOUNCE");
-                            let _ = udp.send_to(reply.as_bytes(), src);
+                    if let Ok((n, src)) = udp.recv_from(&mut buf) {
+                        if crate::quality::echo(&udp,src,&buf[..n]) {continue;}
+                        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf[..n]) {
+                            let proto = val.get("proto").and_then(|v| v.as_str()).unwrap_or("");
+                            let typ = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                            if proto == DISCOVERY_PROTO && typ == "DISCOVER" {
+                                let meta = udp_meta.lock().map(|g| g.clone()).unwrap();
+                                let reply = build_wire_json(&meta, actual_pair_port, "ANNOUNCE");
+                                let _ = udp.send_to(reply.as_bytes(), src);
+                            }
                         }
                     }
                 }
-            }
-        });
+            });
+            threads.push(udp_thread);
+        }
 
         Ok(Self {
             pair_port: actual_pair_port,
             discovery_port: actual_discovery_port,
             stop_flag,
-            threads: vec![http_thread, udp_thread],
+            threads,
         })
     }
 

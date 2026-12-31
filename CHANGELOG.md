@@ -1,5 +1,17 @@
 # Changelog
 
+## v3.0.1 — 2026-12-31 — Bỏ qua mic webcam thiếu âm thầm, tự bật gửi khi mở app & vá hàng loạt lỗi thực tế
+
+- **Sửa lỗi báo cáo trên Cloudflare (`DESKTOP-S0CA04B`, `v3.0.0`):** `SenderAudioSession::start()` trước đây chặn toàn bộ luồng gửi nếu webcam không có micro tương ứng (ví dụ `OBSBOT Meet SE StreamCamera` không khớp mic trong Windows). Nay bỏ qua mic webcam **âm thầm** (không báo lỗi, không hiện thông báo/banner), giữ nguyên âm thanh hệ thống/ứng dụng và tự gắn lại mic nếu xuất hiện sau.
+- **Tự bật gửi ngay khi mở `LANStream.exe` & tự thử lại:** luôn ép `auto_start_sender = true` trên bản Gửi, đặt `sender_wanted = true` khi mở app (bất kể `settings.json` cũ) và tự thử lại trong nền mỗi 5 s nếu gặp lỗi tạm thời khi khởi động máy/GPU; tự gắn lại webcam (10 s), âm thanh (6 s) và mic webcam (10 s) khi cắm lại.
+- **Webcam & âm thanh không còn chặn phát hình:** bỏ chặn cứng khi thiếu/bận webcam hoặc thiếu thiết bị âm thanh; gỡ cổng kiểm tra GPU kiểu Sunshine cũ (`resolve_sender_encoder`) để `DirectEncoder` tự chọn NVIDIA/AMD/Intel/SW natively; `resolve_audio_source` tự rơi về `AudioSource::System` khi chế độ `app` chưa chọn file `.exe`.
+- **Sửa kiểm tra & quy tắc tường lửa (`win_native.rs`):** `check_firewall_ready()` kiểm tra quy tắc `"LANStream Direct"` thay vì `"LANStream Engine"` cũ; `install_firewall_rules()` mở đầy đủ TCP/UDP `48300` cùng các cổng LAN `48195/48196/48197/48210`.
+- **Tăng độ bền khởi động & cập nhật:**
+  - Thêm retry khi bind cổng (`AddrInUse`) cho `DirectServer` (`48300` TCP/UDP), `SenderHub` (`48195`/`48196`), `AudioStreamServer` (`48210`) và `WebcamStreamServer` (`48197`); nếu UDP dò LAN bận vẫn giữ HTTP pair port.
+  - `DirectEncoder` (`direct_encoder.rs`): thử lại MFT phần cứng ở chế độ CPU NV12 nếu `SET_D3D_MANAGER` bị driver từ chối; giới hạn bitrate khởi tạo cho MFT phần mềm (20 Mbps) và tự hạ về 20 Mbps nếu `SetOutputType` thất bại.
+  - Tự cập nhật (`apply_downloaded_update`): dừng `direct_stream` trước khi chạy installer để giải phóng cổng/DXGI/MF; `resolve_target_install_dir()` nhận diện đúng thư mục cài v3.0+ (dựa trên `Uninstall.exe`/`lanstream.ico`, không phụ thuộc `sunshine.exe` cũ).
+  - Phía Nhận: sửa `UiAction::StopReceiver` và `RecorderStopped` kiểm tra cả `direct_active` (không chỉ `receiver_session.is_some()`).
+
 ## v3.0.0 — 2026-12-31 — Engine GPU Rust gốc, UDP+FEC+Pacing & điều khiển Máy 1 toàn diện (bỏ Sunshine, Moonlight & FFmpeg)
 
 - **Hoàn toàn tự chủ bằng Rust + Windows GPU API:**

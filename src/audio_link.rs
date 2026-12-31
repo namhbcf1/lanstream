@@ -39,8 +39,29 @@ fn acquire_listener(port: u16) -> Result<TcpListener, String> {
             .try_clone()
             .map_err(|e| format!("Không nhân bản được cổng âm thanh {port}: {e}"));
     }
-    let listener = TcpListener::bind(("0.0.0.0", port))
-        .map_err(|e| format!("Không mở được cổng âm thanh {port}: {e}"))?;
+    let mut last_err = None;
+    let mut listener_opt = None;
+    let max_attempts = if port == 0 { 1 } else { 5 };
+    for attempt in 0..max_attempts {
+        match TcpListener::bind(("0.0.0.0", port)) {
+            Ok(l) => {
+                listener_opt = Some(l);
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::AddrInUse && attempt + 1 < max_attempts => {
+                last_err = Some(e);
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    let listener = listener_opt.ok_or_else(|| {
+        let e = last_err.unwrap();
+        format!("Không mở được cổng âm thanh {port}: {e}")
+    })?;
     let _ = listener.set_nonblocking(true);
     let cloned = listener
         .try_clone()
