@@ -230,7 +230,7 @@ pub(crate) fn run(title: &str, cli: CliArgs) {
             let controller = Rc::new(RefCell::new(LanStreamApp::new(cli)));
             #[cfg(all(feature = "sender", not(feature = "receiver")))]
             let options = {
-                let bounds = Bounds::centered(None, gpui_kit::size(px(380.), px(190.)), cx);
+                let bounds = Bounds::centered(None, gpui_kit::size(px(380.), px(236.)), cx);
                 WindowOptions {
                     titlebar: Some(TitlebarOptions {
                         title: Some(title.clone().into()),
@@ -1548,6 +1548,51 @@ impl LanStreamView {
                     ),
             )
             .child(div().w(px(250.)).child(button));
+        #[cfg(feature = "sender")]
+        match &m.update {
+            UpdateView::Available(ver) => {
+                let app = self.app.clone();
+                root = root.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(c(ACCENT))
+                                .child(format!("Có bản mới v{ver}")),
+                        )
+                        .child(
+                            Button::new("mini-update")
+                                .label("Cập nhật")
+                                .small()
+                                .primary()
+                                .rounded(px(7.))
+                                .on_click(move |_, _, _cx| {
+                                    app.borrow_mut().apply_action(UiAction::DownloadUpdate);
+                                }),
+                        ),
+                );
+            }
+            UpdateView::Downloading(ver, pct) => {
+                root = root.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(c(ACCENT))
+                        .child(format!("Đang tải v{ver} · {pct}%")),
+                );
+            }
+            UpdateView::Applying => {
+                root = root.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(c(ACCENT))
+                        .child("Đang cài đặt bản mới..."),
+                );
+            }
+            _ => {}
+        }
         if let Some(err) = m.banner_error.as_ref().filter(|e| !e.trim().is_empty()) {
             root = root.child(
                 div()

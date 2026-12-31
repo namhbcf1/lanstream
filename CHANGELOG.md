@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.5.2 — 2026-12-31 — Sửa tự cập nhật: app 2.5.x không thấy bản mới
+
+- **Nguyên nhân:** từ v2.5.0, bước kiểm tra cập nhật khi mở app bị chặn sau biến môi trường `TP_ALLOW_GITHUB_CHECK=1`, biến này chỉ có trong môi trường test nên bản cài thật **không bao giờ tự kiểm tra GitHub**. Ngoài ra giao diện 1 nút của v2.5.1 không còn vùng thông báo nên có bản mới cũng không hiện gì.
+- **Sửa:** bản Gửi tự kiểm tra cập nhật ngay khi mở và kiểm tra lại mỗi 6 giờ trong lúc chạy; chỉ tắt khi đặt rõ `TP_ALLOW_GITHUB_CHECK=0` (farm/receiver).
+- **Thông báo:** cửa sổ 1 nút hiện dòng `Có bản mới vX.Y.Z` kèm nút **Cập nhật** (và tiến trình tải/cài); icon khay đổi tooltip thành `LANStream - có bản cập nhật vX.Y.Z` và menu chuột phải có thêm mục **Cập nhật vX.Y.Z ngay**.
+- **Lưu ý:** máy đang chạy 2.5.0/2.5.1 vẫn phải cài 2.5.2 **một lần** bằng tay (bản cũ không có mã kiểm tra cập nhật); từ 2.5.2 trở đi mọi bản mới sẽ tự hiện thông báo.
+
 ## v2.5.1 — 2026-12-31 — Giao diện Gửi tối giản, tự bật khi mở, thu nhỏ vào khay hệ thống
 
 - **LANStream.exe (Máy 1) chỉ còn 1 nút BẬT/TẮT:** toàn bộ thẻ cài đặt, nguồn, hướng dẫn, nhật ký, IP/GPU, báo lỗi… được ẩn/xóa khỏi giao diện; chỉ còn nút Bật/Tắt lớn, dòng trạng thái ngắn (Đang gửi / Đang khởi động… / Đang dừng… / Đã tắt) và thông báo lỗi nếu có. Toàn bộ chức năng gửi, webcam bắt buộc, âm thanh, Sunshine, cập nhật… giữ nguyên.

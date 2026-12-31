@@ -248,6 +248,9 @@ impl SystemSnapshot {
     }
 }
 
+/// Sender: re-check GitHub Releases every 6 hours while the app runs (2.5.0 never re-checked).
+const UPDATE_RECHECK_MS: u64 = 6 * 60 * 60 * 1000;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum UpdateUiState {
     Idle,
@@ -699,6 +702,8 @@ pub(crate) struct LanStreamApp {
     /// Inline feedback for the "Báo lỗi" button shown in the notice bar.
     report_notice: Option<ReportNotice>,
     last_status_push_ms: u64,
+    /// Sender: time of the last periodic GitHub update check.
+    last_update_check_ms: u64,
     smoke_mode: bool,
     status_file: Option<PathBuf>,
     smoke_frames: u8,
@@ -810,6 +815,7 @@ impl LanStreamApp {
             report_inflight: false,
             report_notice: None,
             last_status_push_ms: 0,
+            last_update_check_ms: now_epoch_ms(),
             smoke_mode: cli.smoke_test,
             status_file: cli.status_file,
             smoke_frames: 0,
@@ -880,7 +886,12 @@ impl LanStreamApp {
             }
             #[cfg(feature = "sender")]
             {
-                if !profile::is_scoped() && std::env::var("TP_ALLOW_GITHUB_CHECK").as_deref() == Ok("1") {
+                // Keep the previous opt-out for farm/receiver launches, but never require an env
+                // value for the normal Máy 1 app: without this, installed 2.4.2/2.5.0 never saw a
+                // newer release. The receiver build does not compile this block at all.
+                if !profile::is_scoped()
+                    && std::env::var("TP_ALLOW_GITHUB_CHECK").as_deref() != Ok("0")
+                {
                     app.spawn_update_check(false);
                 }
                 if app.settings.mode == TabMode::Sender && app.settings.auto_start_sender {
@@ -2115,6 +2126,8 @@ impl LanStreamApp {
                     match outcome {
                         updater::UpdateCheckOutcome::Offline(_reason) => {
                             self.update_state = UpdateUiState::Idle;
+                            #[cfg(feature = "sender")]
+                            crate::tray::set_update_available(None);
                             if manual {
                                 self.push_log(
                                     "Không có kết nối Internet để kiểm tra bản mới (Chế độ Local LAN vẫn hoạt động bình thường)."
@@ -2124,6 +2137,8 @@ impl LanStreamApp {
                         }
                         updater::UpdateCheckOutcome::UpToDate(v) => {
                             self.update_state = UpdateUiState::UpToDate;
+                            #[cfg(feature = "sender")]
+                            crate::tray::set_update_available(None);
                             if manual {
                                 let ver = v.trim_start_matches(['v', 'V']);
                                 self.push_log(format!("Đã ở phiên bản mới nhất v{ver}."));
@@ -2132,6 +2147,8 @@ impl LanStreamApp {
                         updater::UpdateCheckOutcome::Available(info) => {
                             let ver = info.version.trim_start_matches(['v', 'V']).to_owned();
                             self.update_state = UpdateUiState::Available(info);
+                            #[cfg(feature = "sender")]
+                            crate::tray::set_update_available(Some(ver.clone()));
                             self.push_log(format!(
                                 "Có bản cập nhật mới v{ver} trên GitHub Releases."
                             ));
@@ -2157,6 +2174,8 @@ impl LanStreamApp {
                 #[cfg(feature = "sender")]
                 UiEvent::UpdateFailed(e) => {
                     self.update_state = UpdateUiState::Idle;
+                    #[cfg(feature = "sender")]
+                    crate::tray::set_update_available(None);
                     self.record_error_telemetry("UpdateFailed", &e);
                     self.banner_error = Some(e.clone());
                     self.push_log(format!("Cập nhật thất bại: {e}"));
@@ -2558,6 +2577,17 @@ impl LanStreamApp {
                     session.update_metadata();
                 } else if self.sender_session.is_some() && !self.sender_busy {
                     if let Ok(source) = self.resolve_audio_source() { let _ = self.start_sender_audio(source); }
+                }
+            }
+            if !self.smoke_mode && !profile::is_scoped() {
+                let manual_now = crate::tray::take_update_now_request();
+                if manual_now
+                    || now_ms.saturating_sub(self.last_update_check_ms) >= UPDATE_RECHECK_MS
+                {
+                    self.last_update_check_ms = now_ms;
+                    if std::env::var("TP_ALLOW_GITHUB_CHECK").as_deref() != Ok("0") {
+                        self.spawn_update_check(manual_now);
+                    }
                 }
             }
         }

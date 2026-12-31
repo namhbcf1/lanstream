@@ -9,6 +9,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
@@ -19,7 +20,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     ExtractIconExW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NOTIFYICONDATAW, NOTIFY_ICON_DATA_FLAGS,
+    NIM_MODIFY, NOTIFYICONDATAW, NOTIFY_ICON_DATA_FLAGS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -36,10 +37,15 @@ const TRAY_CLASS: &str = "LANStreamTrayHost";
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 const CMD_SHOW: usize = 1;
 const CMD_EXIT: usize = 2;
+const CMD_UPDATE: usize = 3;
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+static UPDATE_NOW: AtomicBool = AtomicBool::new(false);
+/// Version of the release the tray advertises, or `None` when up to date / unknown.
+static UPDATE_VERSION: Mutex<Option<String>> = Mutex::new(None);
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -60,6 +66,70 @@ pub fn start() {
 
 pub fn quit_requested() -> bool {
     QUIT_REQUESTED.load(Ordering::Acquire)
+}
+
+/// True once when the user picked "Cập nhật" in the tray menu.
+pub fn take_update_now_request() -> bool {
+    UPDATE_NOW.swap(false, Ordering::AcqRel)
+}
+
+/// Advertises (or clears, with `None`) an available update in the tray tooltip and menu.
+pub fn set_update_available(version: Option<String>) {
+    let changed = {
+        let mut slot = match UPDATE_VERSION.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if *slot == version {
+            false
+        } else {
+            *slot = version;
+            true
+        }
+    };
+    if changed {
+        update_tray_tip();
+    }
+}
+
+fn current_update_version() -> Option<String> {
+    match UPDATE_VERSION.lock() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+fn tray_tip_text() -> String {
+    match current_update_version() {
+        Some(version) => format!("LANStream - có bản cập nhật v{version}"),
+        None => "LANStream - Bật/Tắt gửi".to_owned(),
+    }
+}
+
+fn fill_tip(nid: &mut NOTIFYICONDATAW) {
+    for unit in nid.szTip.iter_mut() {
+        *unit = 0;
+    }
+    let tip = wide(&tray_tip_text());
+    for (slot, unit) in nid.szTip.iter_mut().take(127).zip(tip.iter()) {
+        *slot = *unit;
+    }
+}
+
+fn update_tray_tip() {
+    let raw = TRAY_HWND.load(Ordering::Acquire);
+    if raw == 0 {
+        return;
+    }
+    unsafe {
+        let mut nid = NOTIFYICONDATAW::default();
+        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = HWND(raw as *mut c_void);
+        nid.uID = 1;
+        nid.uFlags = NIF_TIP;
+        fill_tip(&mut nid);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
 }
 
 /// Hide the main LANStream window to the notification area (keeps sender running).
@@ -160,7 +230,11 @@ unsafe fn show_menu(hwnd: HWND) {
     };
     let show_label = wide("Hiện LANStream");
     let exit_label = wide("Thoát");
+    let update_label = current_update_version().map(|v| wide(&format!("Cập nhật v{v} ngay")));
     let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW, PCWSTR(show_label.as_ptr()));
+    if let Some(ref label) = update_label {
+        let _ = AppendMenuW(menu, MF_STRING, CMD_UPDATE, PCWSTR(label.as_ptr()));
+    }
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR(std::ptr::null()));
     let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, PCWSTR(exit_label.as_ptr()));
     let mut pt = POINT::default();
@@ -177,12 +251,17 @@ unsafe fn show_menu(hwnd: HWND) {
     );
     let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
     let _ = DestroyMenu(menu);
-    let chosen = cmd.0 as usize;
-    if chosen == CMD_SHOW {
-        show_main_window();
-    } else if chosen == CMD_EXIT {
-        QUIT_REQUESTED.store(true, Ordering::Release);
+    match cmd.0 as usize {
+        CMD_SHOW => show_main_window(),
+        CMD_UPDATE => on_update_clicked(),
+        CMD_EXIT => QUIT_REQUESTED.store(true, Ordering::Release),
+        _ => {}
     }
+}
+
+fn on_update_clicked() {
+    UPDATE_NOW.store(true, Ordering::Release);
+    show_main_window();
 }
 
 unsafe extern "system" fn tray_wnd_proc(
@@ -203,10 +282,11 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         WM_COMMAND => {
             let cmd = wparam.0 & 0xFFFF;
-            if cmd == CMD_SHOW {
-                show_main_window();
-            } else if cmd == CMD_EXIT {
-                QUIT_REQUESTED.store(true, Ordering::Release);
+            match cmd {
+                CMD_SHOW => show_main_window(),
+                CMD_UPDATE => on_update_clicked(),
+                CMD_EXIT => QUIT_REQUESTED.store(true, Ordering::Release),
+                _ => {}
             }
             LRESULT(0)
         }
@@ -250,6 +330,7 @@ unsafe fn tray_thread() {
         Err(_) => return,
     };
 
+    TRAY_HWND.store(hwnd.0 as isize, Ordering::Release);
     let hicon = load_app_icon();
     let mut nid = NOTIFYICONDATAW::default();
     nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -258,10 +339,7 @@ unsafe fn tray_thread() {
     nid.uFlags = NOTIFY_ICON_DATA_FLAGS(NIF_MESSAGE.0 | NIF_ICON.0 | NIF_TIP.0);
     nid.uCallbackMessage = WM_TRAY_ICON;
     nid.hIcon = hicon;
-    let tip = wide("LANStream - Bật/Tắt gửi");
-    for (slot, unit) in nid.szTip.iter_mut().take(127).zip(tip.iter()) {
-        *slot = *unit;
-    }
+    fill_tip(&mut nid);
     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
     let mut msg: MSG = std::mem::zeroed();
@@ -289,5 +367,6 @@ unsafe fn tray_thread() {
     }
 
     let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    TRAY_HWND.store(0, Ordering::Release);
     let _ = DestroyWindow(hwnd);
 }
