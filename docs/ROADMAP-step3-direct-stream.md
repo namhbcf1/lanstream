@@ -160,3 +160,11 @@ Máy 1 (LANStream.exe, sender)                Máy 2 (LANStreamReceiver.exe) / T
 
 ---
 *Ghi chú: tài liệu không chứa bí mật; không thay đổi bản cài/worker đang chạy trên farm.*
+## 9. Trạng thái triển khai (cập nhật 2026-12-31)
+
+- ✅ **A1/A2/A3**: `direct.rs` DirectServer/DirectClient TCP 48300, không X.509; `transport.rs` DIRECT_STREAM_PORT + DirectFrame; `discovery.rs` quảng bá `directPort`.
+- ✅ **B1..B4 (FFmpeg subprocess)**: `direct_encoder.rs` gdigrab → scale 1080p → h264_nvenc p1/ll/cbr 20 Mbps (fallback amf/qsv/libx264) → tách AU Annex-B → publish; đo thật 482 frame/8s ≈ 60 FPS, 4 keyframe.
+- ✅ **C1..C2**: `direct_decoder.rs` FFmpeg decode (`-flags low_delay -f h264 -i pipe:0`, NV12) → `ShmVideoWriter::write_nv12_planes` Video_v1; `start_receiver` tự dùng kênh trực tiếp khi `direct_port ≠ 0`; UI hiển thị Đang thu/Dừng (`direct_active`).
+- ✅ **Đóng gói**: `fetch-vendor.ps1` tải FFmpeg 8.1 shared (BtbN) vào `vendor/ffmpeg`; `installer.nsi` chép `$INSTDIR\ffmpeg`, thêm firewall TCP 48300; `direct_encoder/decoder` tự tìm `vendor/ffmpeg`.
+- ✅ **Kiểm thử E2E (máy dev, 2 tiến trình harness + FFmpeg thật)**: sender direct server + receiver P2 qua discovery nội bộ; receiver TPHealth `video=true, 1920x1080, fps=59.7, connected=true`; không còn Moonlight.
+- ⏳ **Còn lại**: test 2 máy thật (Máy 1 chạy bản cài mới), latency/240 Hz tuning, bỏ Sunshine/Moonlight khỏi installer khi ổn định, bump version + release v2.6.0, cập nhật TP Farm `Install-Workers.ps1` dùng kênh trực tiếp.
