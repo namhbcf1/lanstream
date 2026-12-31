@@ -2,6 +2,104 @@ use crate::discovery::DiscoveredHost;
 use serde::{Deserialize, Serialize};
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 
+/// Flow-control windows (frames) for the LANStream direct stream channel.
+pub const DIRECT_STREAM_WINDOW: u32 = 16;
+/// Default connection-id used by the direct stream handshake.
+pub const DIRECT_DEFAULT_CONN_ID: u16 = 0x4C53;
+
+/// Application-level framed message kinds carried over TCP for the receiver -> sender
+/// screen/audio link.  The receiver never authenticates certificates: the sender simply
+/// streams to whoever completes the plain handshake on the LAN (LAN-only, opt-in by design).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DirectMsg {
+    Hello = 1,
+    HelloAck = 2,
+    RequestKeyframe = 3,
+    VideoFrame = 4,
+    AudioPcm = 5,
+    Ping = 6,
+    Pong = 7,
+    Quit = 8,
+}
+
+impl DirectMsg {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        Some(match v {
+            1 => Self::Hello,
+            2 => Self::HelloAck,
+            3 => Self::RequestKeyframe,
+            4 => Self::VideoFrame,
+            5 => Self::AudioPcm,
+            6 => Self::Ping,
+            7 => Self::Pong,
+            8 => Self::Quit,
+            _ => return None,
+        })
+    }
+
+    pub fn to_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectFrame {
+    pub kind: DirectMsg,
+    pub payload: Vec<u8>,
+}
+
+/// Encodes a direct-stream frame: `[u32 len_be][kind][payload]`.
+pub fn encode_direct_frame(kind: DirectMsg, payload: &[u8]) -> Vec<u8> {
+    let total = (4usize + 1 + payload.len()) as u32;
+    let mut out = Vec::with_capacity(total as usize);
+    out.extend_from_slice(&total.to_be_bytes());
+    out.push(kind.to_u8());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Reads a single direct-stream frame from a byte slice.  Returns `(frame, consumed)` on
+/// success or `Ok(None)` when more bytes are needed.
+pub fn decode_direct_frame(buf: &[u8]) -> Result<Option<(DirectFrame, usize)>, String> {
+    if buf.len() < 4 {
+        return Ok(None);
+    }
+    let total = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    if !(5..=64 * 1024 * 1024).contains(&total) {
+        return Err(format!("direct frame size không hợp lệ: {total}"));
+    }
+    if buf.len() < total {
+        return Ok(None);
+    }
+    let kind = DirectMsg::from_u8(buf[4]).ok_or_else(|| format!("direct frame kind lạ: {}", buf[4]))?;
+    Ok(Some((
+        DirectFrame {
+            kind,
+            payload: buf[5..total].to_vec(),
+        },
+        total,
+    )))
+}
+
+/// Sender-side acceptance policy for the direct channel.  Security is deliberately
+/// certificate-free (trusting the local LAN): any client on the LAN may connect and
+/// request video/audio, because this is a closed LAN bridge between Máy 1 and Máy 2.
+/// `controls_input` stays false: the link is view-only.
+pub struct DirectSessionPolicy {
+    pub accept_anyone: bool,
+    pub controls_input: bool,
+}
+
+impl Default for DirectSessionPolicy {
+    fn default() -> Self {
+        Self {
+            accept_anyone: true,
+            controls_input: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TransportMode {
@@ -155,5 +253,25 @@ mod tests {
         assert!(resolve_host_and_port("192.168.1.50:0", 48196).is_err());
         assert!(resolve_host_and_port("192.168.1.50:99999", 48196).is_err());
         assert!(resolve_host_and_port("192.168.1.50:abc", 48196).is_err());
+    }
+
+    #[test]
+    fn direct_frame_roundtrip_and_length_prefix() {
+        let frame = encode_direct_frame(DirectMsg::Hello, b"m2-live-pc-01");
+        assert_eq!(u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize, frame.len());
+        assert_eq!(frame[4], DirectMsg::Hello.to_u8());
+        let (decoded, used) = decode_direct_frame(&frame).unwrap().unwrap();
+        assert_eq!(used, frame.len());
+        assert_eq!(decoded.kind, DirectMsg::Hello);
+        assert_eq!(decoded.payload, b"m2-live-pc-01");
+        assert!(decode_direct_frame(&frame[..2]).unwrap().is_none());
+        assert!(decode_direct_frame(&[0, 0, 0, 1, 9]).is_err());
+    }
+
+    #[test]
+    fn direct_policy_is_certificate_free_and_view_only() {
+        let policy = DirectSessionPolicy::default();
+        assert!(policy.accept_anyone);
+        assert!(!policy.controls_input);
     }
 }

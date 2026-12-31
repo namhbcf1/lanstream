@@ -1435,7 +1435,10 @@ fn log_panel(&self, m: &ViewModel) -> Div {
 impl Render for LanStreamView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let m = self.app.borrow_mut().view_model();
-        #[cfg(feature = "sender")]
+        // Only the sender-only build (LANStream.exe on Máy 1) collapses to the one-button view.
+        // LANStreamReceiver.exe also compiles the sender feature (tray, updater, sender audio),
+        // so gating on the feature alone made the receiver worker draw the sender window.
+        #[cfg(all(feature = "sender", not(feature = "receiver")))]
         if m.mode == crate::TabMode::Sender {
             return self.minimal_sender_view(&m);
         }
