@@ -2,6 +2,9 @@ use crate::discovery::DiscoveredHost;
 use serde::{Deserialize, Serialize};
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 
+/// TCP port of the LANStream certificate-free direct video channel (sender server, receiver client).
+pub const DIRECT_STREAM_PORT: u16 = 48300;
+
 /// Flow-control windows (frames) for the LANStream direct stream channel.
 pub const DIRECT_STREAM_WINDOW: u32 = 16;
 /// Default connection-id used by the direct stream handshake.
@@ -221,6 +224,7 @@ mod tests {
             encoder_method: "nvenc".to_owned(),
             view_only: true,
             last_seen_ms: 1000,
+            direct_port: 48300,
         };
         let target = StreamTarget::from(&host);
         assert_eq!(target.host_id, "pc1-id");

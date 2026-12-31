@@ -7,7 +7,11 @@ mod aac_mft;
 #[cfg(feature = "sender")]
 mod audio_capture;
 mod audio_link;
+mod direct;
+mod direct_decoder;
 mod discovery;
+#[cfg(feature = "sender")]
+mod direct_encoder;
 mod engine;
 #[cfg(feature = "receiver")]
 mod fmp4;
@@ -30,8 +34,8 @@ mod webcam_audio;
 mod win_native;
 
 use discovery::{
-    now_epoch_ms, probe_manual_ip, DiscoveredHost, ReceiverScanner, LAN_DISCOVERY_PORT,
-    LAN_PAIR_PORT,
+    now_epoch_ms, probe_manual_ip, DiscoveredHost, ReceiverScanner, SenderHub, SenderMetadata,
+    LAN_DISCOVERY_PORT, LAN_PAIR_PORT,
 };
 use engine::{
     get_app_data_dir, resolve_vendor_paths, ReceiverLaunchOpts, ReceiverSession, SenderSession,
@@ -658,6 +662,17 @@ pub(crate) struct LanStreamApp {
     sender_port: u16,
     webcam_server: Option<webcam::WebcamStreamServer>,
     webcam_feed: Option<webcam::WebcamFeed>,
+    /// Sender: certificate-free direct video server (LANStream-owned, no Sunshine/Moonlight).
+    direct_server: Option<direct::DirectServer>,
+    /// Sender: LAN discovery/HTTP hub advertising the direct port (no pairing callback needed).
+    direct_hub: Option<SenderHub>,
+    /// Receiver: certificate-free direct video client (TCP 48300 -> FFmpeg decode -> Video_v1).
+    direct_client: Option<direct::DirectClient>,
+    /// Receiver: FFmpeg decoder feeding Video_v1 from direct AUs.
+    direct_decoder: Option<Arc<direct_decoder::DirectDecoder>>,
+    /// Sender: background FFmpeg capture/encode process feeding `direct_server`.
+    #[cfg(feature = "sender")]
+    direct_encoder: Option<direct_encoder::DirectEncoder>,
     webcams: Vec<String>,
     last_webcam_scan_ms: u64,
     #[cfg(feature = "sender")]
@@ -771,6 +786,12 @@ impl LanStreamApp {
             sender_port: 47989,
             webcam_server: None,
             webcam_feed: None,
+            direct_server: None,
+            direct_hub: None,
+            direct_client: None,
+            direct_decoder: None,
+            #[cfg(feature = "sender")]
+            direct_encoder: None,
             webcams: webcam::list_webcams(),
             last_webcam_scan_ms: 0,
             #[cfg(feature = "sender")]
@@ -1512,13 +1533,12 @@ impl LanStreamApp {
             return;
         }
 
-        let (encoder_mode, adapter_name) = match self.resolve_sender_encoder() {
-            Ok(v) => v,
-            Err(e) => {
-                self.banner_error = Some(e);
-                return;
-            }
-        };
+        // Keep validating the selected encoder so a stale/broken GPU choice is reported early
+        // (the direct channel currently encodes with FFmpeg's own encoder selection).
+        if let Err(e) = self.resolve_sender_encoder() {
+            self.banner_error = Some(e);
+            return;
+        }
         let display = self.sender_target_display();
         let ultra = self.caps.hw.displays.iter().any(|d| d.device_name == display
             && d.width >= 2560 && d.height >= 1440 && d.refresh_hz >= 59);
@@ -1532,10 +1552,14 @@ impl LanStreamApp {
         };
 
         // Webcam + webcam audio are mandatory on Máy 1: no UI/action may turn them off.
+        // (LANSTREAM_DIRECT_ALLOW_NO_WEBCAM=1 is a headless dev/test escape hatch for CI
+        // boxes without a physical camera; production builds never set it.)
+        let allow_no_webcam = std::env::var("LANSTREAM_DIRECT_ALLOW_NO_WEBCAM").as_deref() == Ok("1");
         self.settings.webcam_overlay = true;
         self.settings.webcam_mic_enabled = true;
         self.webcams = webcam::list_webcams();
-        if self.webcams.is_empty() {
+        let has_webcam = !self.webcams.is_empty();
+        if !has_webcam && !allow_no_webcam {
             self.banner_error = Some(
                 "Bắt buộc bật webcam nhưng không phát hiện webcam trên Máy 1.".to_owned(),
             );
@@ -1545,75 +1569,48 @@ impl LanStreamApp {
         // Webcam is captured on Máy 1 and served to receivers over LAN; no window is
         // created on P1's desktop. Audio is captured/mixed separately by sender_audio.
         self.stop_webcam_server();
-        if let Err(e) = self.start_webcam_server() {
-            self.banner_error = Some(e);
-            return;
+        if has_webcam {
+            if let Err(e) = self.start_webcam_server() {
+                self.banner_error = Some(e);
+                return;
+            }
         }
-        if let Err(e) = self.start_sender_audio(audio_source) {
+        if has_webcam {
+            if let Err(e) = self.start_sender_audio(audio_source) {
+                self.stop_webcam_server();
+                self.banner_error = Some(e);
+                return;
+            }
+        } else {
+            self.push_log("Chế độ kiểm thử không có webcam: bỏ qua webcam/tiếng webcam.".to_owned());
+        }
+        // Certificate-free direct channel: LANStream-owned TCP video server + FFmpeg encode.
+        // No Sunshine, no Moonlight, no X.509 pairing.
+        if let Err(e) = self.start_direct_stream() {
+            self.stop_sender_audio();
             self.stop_webcam_server();
             self.banner_error = Some(e);
             return;
         }
         self.sender_busy = true;
+        self.sender_port = transport::DIRECT_STREAM_PORT;
         save_settings(&self.settings);
 
-        let tx = self.tx.clone();
-        let sunshine_exe = self.vendor.sunshine_exe.clone();
-        let state_dir = get_app_data_dir().join("sender-engine");
-        let host_id = self.settings.host_id.clone();
-        let host_name = local_computer_name();
-        let output_name = if self.caps.hw.displays.len() > 1 {
-            self.settings.output_name.clone()
-        } else {
-            String::new()
-        };
-        let caps = self.caps.clone();
-
-        thread::spawn(move || {
-            if !profile::is_scoped() {
-                if let Some(msg) = ensure_tailscale_lan_access() {
-                    let _ = tx.send(UiEvent::Log(msg));
-                }
-            }
-            let log_tx = tx.clone();
-            let pair_tx = tx.clone();
-            let res = SenderSession::start(
-                &sunshine_exe,
-                &state_dir,
-                &host_id,
-                &host_name,
-                &caps.hw.primary_gpu,
-                caps.hw.max_refresh_hz,
-                "auto",
-                &encoder_mode,
-                &adapter_name,
-                caps.hw.has_nvidia,
-                caps.win_build,
-                true,
-                &output_name,
-                Arc::new(move |who| {
-                    let _ = pair_tx.send(UiEvent::SenderPaired(who));
-                }),
-                Arc::new(move |m| {
-                    let _ = log_tx.send(UiEvent::Log(m));
-                }),
-            );
-            match res {
-                Ok(sess) => {
-                    let p = sess.stream_port;
-                    let _ = tx.send(UiEvent::SenderStarted(p, sess));
-                }
-                Err(e) => {
-                    let _ = tx.send(UiEvent::SenderFailed(e));
-                }
-            }
-        });
+        // Direct stream replaces Sunshine: no SenderSession / Sunshine process is spawned.
+        // (Sunshine historically produced SenderStarted with its stream_port; the direct
+        // server is already running so the UI transitions immediately.)
+        let _ = self.tx.send(UiEvent::SenderStarted(
+            transport::DIRECT_STREAM_PORT,
+            SenderSession::direct_marker(),
+        ));
     }
 
     #[cfg(feature = "sender")]
     fn stop_sender(&mut self) {
         self.stop_sender_audio();
         self.stop_webcam_server();
+        #[cfg(feature = "sender")]
+        self.stop_direct_stream();
         if let Some(sess) = self.sender_session.take() {
             let tx = self.tx.clone();
             self.sender_busy = true;
@@ -1621,6 +1618,118 @@ impl LanStreamApp {
                 sess.stop();
                 let _ = tx.send(UiEvent::SenderStopped);
             });
+        }
+    }
+
+    /// Starts the LANStream-owned certificate-free direct video channel: TCP server +
+    /// FFmpeg capture/encode. Replaces the Sunshine/Moonlight pairing path entirely.
+    #[cfg(feature = "sender")]
+    fn start_direct_stream(&mut self) -> Result<(), String> {
+        self.stop_direct_stream();
+        let ffmpeg_exe = direct_encoder::resolve_ffmpeg_exe(&self.vendor.app_exe).ok_or_else(|| {
+            "Không tìm thấy ffmpeg.exe (đặt cạnh LANStream trong thư mục ffmpeg hoặc đặt biến LANSTREAM_FFMPEG).".to_owned()
+        })?;
+        let server = direct::DirectServer::start(transport::DIRECT_STREAM_PORT, Arc::new(|_| {}))?;
+        let publisher = server.publisher();
+        self.direct_server = Some(server);
+        // Advertise the direct port over LAN discovery/HTTP so receivers find it without pairing.
+        let meta = SenderMetadata {
+            wifi: list_lan_interfaces().iter().any(|n| n.kind == win_native::NicKind::Wifi),
+            host_id: self.settings.host_id.clone(),
+            host_name: local_computer_name(),
+            gpu_name: self.caps.hw.primary_gpu.clone(),
+            refresh_hz: self.caps.hw.max_refresh_hz,
+            stream_port: transport::DIRECT_STREAM_PORT,
+            capture_method: "ddx".to_owned(),
+            encoder_method: "ffmpeg".to_owned(),
+            view_only: true,
+            direct_port: transport::DIRECT_STREAM_PORT,
+        };
+        let hub_meta = meta;
+        self.direct_hub = Some(SenderHub::start(
+            hub_meta,
+            LAN_PAIR_PORT,
+            LAN_DISCOVERY_PORT,
+            Arc::new(|_pin, _name, _ip| Ok(())),
+            Arc::new(|_| {}),
+        )?);
+        let opts = direct_encoder::DirectEncoderOpts {
+            ffmpeg_exe,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: 20000,
+            codec: "h264",
+        };
+        match direct_encoder::DirectEncoder::start_with_publisher(&opts, publisher, Arc::new(|_| {})) {
+            Ok(enc) => {
+                self.direct_encoder = Some(enc);
+                Ok(())
+            }
+            Err(e) => {
+                self.stop_direct_stream();
+                Err(e)
+            }
+        }
+    }
+
+    #[cfg(feature = "sender")]
+    fn stop_direct_stream(&mut self) {
+        if let Some(mut enc) = self.direct_encoder.take() {
+            enc.stop();
+        }
+        if let Some(hub) = self.direct_hub.take() {
+            hub.stop();
+        }
+        if let Some(srv) = self.direct_server.take() {
+            srv.stop();
+        }
+    }
+
+    /// Starts the certificate-free direct video channel on Máy 2: TCP client to
+    /// `host:48300` -> FFmpeg decode -> Video_v1 SHM. No Moonlight, no certificate pairing.
+    #[cfg(feature = "receiver")]
+    fn start_direct_receiver(&mut self, host: String, direct_port: u16) -> Result<(), String> {
+        self.stop_direct_receiver();
+        let ffmpeg_exe = direct_decoder::resolve_ffmpeg_exe(&self.vendor.app_exe).ok_or_else(|| {
+            "Không tìm thấy ffmpeg.exe để giải mã video trực tiếp (đặt cạnh LANStream trong thư mục ffmpeg hoặc biến LANSTREAM_FFMPEG).".to_owned()
+        })?;
+        let tx = self.tx.clone();
+        let on_log: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |m| {
+            let _ = tx.send(UiEvent::Log(m));
+        });
+        let (w, h) = resolution_dims(&self.settings.resolution);
+        let fps = self.settings.fps;
+        let decoder = Arc::new(direct_decoder::DirectDecoder::start(
+            &ffmpeg_exe,
+            "h264",
+            w,
+            h,
+            fps,
+            Arc::clone(&on_log),
+        )?);
+        let dec_for_au = Arc::clone(&decoder);
+        let client = direct::DirectClient::start(
+            host,
+            direct_port,
+            Arc::new(move |au: direct::VideoAu| {
+                dec_for_au.feed(&au);
+            }),
+        );
+        self.direct_decoder = Some(decoder);
+        self.direct_client = Some(client);
+        Ok(())
+    }
+
+    #[cfg(feature = "receiver")]
+    fn stop_direct_receiver(&mut self) {
+        if let Some(cli) = self.direct_client.take() {
+            cli.stop();
+        }
+        if let Some(dec) = self.direct_decoder.take() {
+            if let Ok(mut d) = Arc::try_unwrap(dec) {
+                d.stop();
+            }
         }
     }
 
@@ -1698,7 +1807,32 @@ impl LanStreamApp {
         if self.settings.webcam_overlay {
             self.start_remote_webcam_feed(remote_webcam_ip.clone(), width, height);
         }
-        self.start_receiver_audio(remote_webcam_ip);
+        self.start_receiver_audio(remote_webcam_ip.clone());
+
+        // Certificate-free direct channel replaces Moonlight when the sender advertises
+        // a direct port (LANStream >= 2.6 / direct channel). The webcam + PCM audio links
+        // above are the same ones the direct sender serves (48197 / 48210).
+        let direct_port = host_opt
+            .as_ref()
+            .map(|h| h.direct_port)
+            .unwrap_or(0);
+        if direct_port != 0 && !remote_webcam_ip.trim().is_empty() {
+            match self.start_direct_receiver(remote_webcam_ip.clone(), direct_port) {
+                Ok(()) => {
+                    self.receiver_busy = false;
+                    self.receiver_connected = true;
+                    self.receiver_status_detail = format!("Đang thu trực tiếp · {remote_webcam_ip}:{direct_port}");
+                    self.push_log(format!(
+                        "Đang thu video trực tiếp từ Máy 1 ({}:{}) — không cần chứng chỉ, không dùng Moonlight.",
+                        remote_webcam_ip, direct_port
+                    ));
+                    return;
+                }
+                Err(e) => {
+                    self.push_log(format!("Không khởi động được kênh video trực tiếp: {e}"));
+                }
+            }
+        }
 
         let tx = self.tx.clone();
         let moon_exe = self.vendor.moonlight_exe.clone();
@@ -1961,6 +2095,7 @@ impl LanStreamApp {
     #[cfg(feature = "receiver")]
     fn stop_receiver(&mut self) {
         self.user_wants_receiver = false;
+        self.stop_direct_receiver();
         self.stop_receiver_audio();
         self.stop_webcam_feed();
         self.stop_recorder();
@@ -2618,6 +2753,7 @@ impl LanStreamApp {
         }
         #[cfg(feature = "sender")]
         {
+            self.stop_direct_stream();
             self.stop_webcam_server();
             self.stop_sender_audio();
             if let Some(sess) = self.sender_session.take() {

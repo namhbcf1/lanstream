@@ -35,6 +35,9 @@ pub struct DiscoveredHost {
     pub view_only: bool,
     #[serde(default)]
     pub last_seen_ms: u64,
+    /// Certificate-free direct video TCP port advertised by the sender (0 = legacy).
+    #[serde(default)]
+    pub direct_port: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,6 +66,9 @@ struct WireInfo {
     encoder_method: String,
     #[serde(rename = "viewOnly")]
     view_only: bool,
+    /// Certificate-free direct video TCP port (LANStream direct channel).
+    #[serde(rename = "directPort", default)]
+    direct_port: u16,
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,6 +89,8 @@ pub struct SenderMetadata {
     pub capture_method: String,
     pub encoder_method: String,
     pub view_only: bool,
+    /// Certificate-free direct video TCP port advertised in discovery.
+    pub direct_port: u16,
 }
 
 pub type PairCallback =
@@ -219,6 +227,7 @@ fn build_wire_json(meta: &SenderMetadata, pair_port: u16, msg_type: &str) -> Str
         capture_method: meta.capture_method.clone(),
         encoder_method: meta.encoder_method.clone(),
         view_only: meta.view_only,
+        direct_port: meta.direct_port,
     })
     .unwrap_or_default()
 }
@@ -610,6 +619,7 @@ fn insert_discovered_host_with_nics(
         encoder_method: wire.encoder_method,
         view_only: wire.view_only,
         last_seen_ms: now_ms,
+        direct_port: wire.direct_port,
     };
     upsert_discovered_host(&mut map, incoming, nics, now_ms);
 }
@@ -693,6 +703,7 @@ fn probe_host_info_tcp(
         encoder_method: wire.encoder_method,
         view_only: wire.view_only,
         last_seen_ms: now_epoch_ms(),
+        direct_port: wire.direct_port,
     })
 }
 
@@ -810,6 +821,7 @@ mod tests {
             capture_method: "ddx".to_owned(),
             encoder_method: "nvenc".to_owned(),
             view_only: true,
+            direct_port: 0,
         };
 
         let hub = SenderHub::start(
@@ -906,6 +918,7 @@ mod tests {
             capture_method: "ddx".to_owned(),
             encoder_method: "nvenc".to_owned(),
             view_only: true,
+            direct_port: 0,
         };
 
         // 1. Ethernet arrives at t=10_000, Wi-Fi arrives at t=12_500 (<5000ms): Ethernet must win.
@@ -950,6 +963,7 @@ mod tests {
             capture_method: "ddx".to_owned(),
             encoder_method: "nvenc".to_owned(),
             view_only: true,
+            direct_port: 0,
         };
 
         let hub = SenderHub::start(

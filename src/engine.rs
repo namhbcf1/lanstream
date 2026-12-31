@@ -456,9 +456,25 @@ pub struct SenderSession {
     child: Option<Child>,
     hub: Option<SenderHub>,
     _job: Option<JobGuard>,
+    /// True when this session is only a UI marker for the certificate-free direct stream
+    /// (no Sunshine child, no SenderHub): stopping it must not touch the direct server.
+    direct: bool,
 }
 
 impl SenderSession {
+    /// Marker session used when the LANStream-owned direct video channel replaces Sunshine.
+    /// `direct_server` / `direct_encoder` on the app own the actual transport.
+    pub fn direct_marker() -> Self {
+        Self {
+            stream_port: crate::transport::DIRECT_STREAM_PORT,
+            admin_port: 0,
+            child: None,
+            hub: None,
+            _job: None,
+            direct: true,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         sunshine_exe: &Path,
@@ -657,6 +673,7 @@ impl SenderSession {
                 resolved_enc.to_owned()
             },
             view_only,
+            direct_port: crate::transport::DIRECT_STREAM_PORT,
         };
 
         let pin_user = auth.username.clone();
@@ -680,10 +697,14 @@ impl SenderSession {
             child: Some(child),
             hub: Some(hub),
             _job: job,
+            direct: false,
         })
     }
 
     fn stop_inner(&mut self) {
+        if self.direct {
+            return;
+        }
         if let Some(hub) = self.hub.take() {
             hub.stop();
         }
