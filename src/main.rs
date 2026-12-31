@@ -687,6 +687,8 @@ pub(crate) struct LanStreamApp {
     discovered_hosts: Vec<DiscoveredHost>,
     selected_host_key: String,
     receiver_session: Option<ReceiverSession>,
+    /// True while the certificate-free direct channel (TCP 48300) is carrying the stream.
+    direct_active: bool,
     receiver_busy: bool,
     receiver_connected: bool,
     receiver_status_detail: String,
@@ -806,6 +808,7 @@ impl LanStreamApp {
             discovered_hosts: Vec::new(),
             selected_host_key: String::new(),
             receiver_session: None,
+            direct_active: false,
             receiver_busy: false,
             receiver_connected: false,
             receiver_status_detail: "Sẵn sàng".to_owned(),
@@ -1723,6 +1726,7 @@ impl LanStreamApp {
 
     #[cfg(feature = "receiver")]
     fn stop_direct_receiver(&mut self) {
+        self.direct_active = false;
         if let Some(cli) = self.direct_client.take() {
             cli.stop();
         }
@@ -1819,6 +1823,7 @@ impl LanStreamApp {
         if direct_port != 0 && !remote_webcam_ip.trim().is_empty() {
             match self.start_direct_receiver(remote_webcam_ip.clone(), direct_port) {
                 Ok(()) => {
+                    self.direct_active = true;
                     self.receiver_busy = false;
                     self.receiver_connected = true;
                     self.receiver_status_detail = format!("Đang thu trực tiếp · {remote_webcam_ip}:{direct_port}");
@@ -3102,7 +3107,7 @@ impl LanStreamApp {
             pipeline_summary,
             hosts,
             selected_host_key: self.selected_host_key.clone(),
-            receiver_active: self.receiver_session.is_some(),
+            receiver_active: self.receiver_session.is_some() || self.direct_active,
             receiver_busy: self.receiver_busy,
             receiver_connected: self.receiver_connected,
             receiver_status_detail: self.receiver_status_detail.clone(),

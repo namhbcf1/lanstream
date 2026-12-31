@@ -41,6 +41,10 @@ Section "LANStream" SecMain
   File "scripts\abr\test.cpp"
   File /r /x "sunshinesvc.exe" "vendor\streamer\*.*"
 
+  ; Certificate-free direct channel uses bundled FFmpeg for gdigrab capture + NVENC encode.
+  SetOutPath "$INSTDIR\ffmpeg"
+  File /r "vendor\ffmpeg\*.*"
+
   SetOutPath "$INSTDIR"
   WriteRegStr HKCU "Software\LANStream" "InstallDir" "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
@@ -61,6 +65,9 @@ Section "LANStream" SecMain
   nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LANStream App" dir=in action=allow program="$INSTDIR\LANStream.exe" enable=yes profile=any'
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LANStream Engine"'
   nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LANStream Engine" dir=in action=allow program="$INSTDIR\vendor\streamer\sunshine.exe" enable=yes profile=any'
+  ; Certificate-free direct video channel (TCP 48300).
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LANStream Direct"'
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LANStream Direct" dir=in action=allow protocol=TCP localport=48300 enable=yes profile=any'
 
   IfSilent +2 0
     Exec '"$INSTDIR\LANStream.exe"'
@@ -68,12 +75,14 @@ SectionEnd
 
 Section "Uninstall"
   nsExec::ExecToLog 'taskkill /IM LANStream.exe /F'
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LANStream Direct"'
   nsExec::ExecToLog 'taskkill /IM sunshine.exe /F'
 
   Delete "$DESKTOP\LANStream.lnk"
   Delete "$SMPROGRAMS\LANStream.lnk"
 
   RMDir /r "$INSTDIR\vendor\streamer"
+  RMDir /r "$INSTDIR\ffmpeg"
   Delete "$INSTDIR\LANStream.exe"
   Delete "$INSTDIR\lanstream.ico"
   Delete "$INSTDIR\Uninstall.exe"

@@ -34,6 +34,7 @@ pub fn resolve_ffmpeg_exe(app_exe: &Path) -> Option<std::path::PathBuf> {
         }
         for anc in dir.ancestors().take(6) {
             candidates.push(anc.join("ffmpeg").join("ffmpeg.exe"));
+            candidates.push(anc.join("vendor").join("ffmpeg").join("ffmpeg.exe"));
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
@@ -73,14 +74,8 @@ impl DirectDecoder {
             "-hide_banner".into(),
             "-loglevel".into(),
             "error".into(),
-            "-fflags".into(),
-            "nobuffer".into(),
             "-flags".into(),
             "low_delay".into(),
-            "-probesize".into(),
-            "32".into(),
-            "-analyzeduration".into(),
-            "0".into(),
             "-f".into(),
             input_fmt.into(),
             "-i".into(),
@@ -89,7 +84,7 @@ impl DirectDecoder {
             "-sn".into(),
             "-dn".into(),
             "-pix_fmt".into(),
-            "yuv420p".into(),
+            "nv12".into(),
             "-f".into(),
             "rawvideo".into(),
             "pipe:1".into(),

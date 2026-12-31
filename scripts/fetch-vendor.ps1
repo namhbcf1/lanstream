@@ -25,7 +25,36 @@ function Install-LiveEncoder {
     }
 }
 
+$ffmpegDir = Join-Path $repoRoot 'vendor\ffmpeg'
+function Install-FFmpeg {
+    $ffExe = Join-Path $ffmpegDir 'ffmpeg.exe'
+    $needed = @('ffmpeg.exe','avcodec-62.dll','avformat-62.dll','avfilter-11.dll','avutil-60.dll','swscale-9.dll','swresample-6.dll','avdevice-62.dll')
+    $complete = (Test-Path -LiteralPath $ffExe) -and -not ($needed | Where-Object { -not (Test-Path -LiteralPath (Join-Path $ffmpegDir $_)) })
+    if ($complete) { return }
+    Write-Output 'Downloading FFmpeg 8.1 shared build (BtbN)...'
+    $zipPath = Join-Path $tempRoot 'ffmpeg-shared.zip'
+    $extractDir = Join-Path $tempRoot 'ffmpeg-shared'
+    Invoke-WebRequest -Uri 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-gpl-shared-8.1.zip' -OutFile $zipPath -UseBasicParsing
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
+    $bin = Get-ChildItem -LiteralPath $extractDir -Recurse -Directory -Filter bin | Select-Object -First 1
+    if (-not $bin) { throw 'FFmpeg bin directory not found after extraction.' }
+    if (Test-Path -LiteralPath $ffmpegDir) { Remove-Item -LiteralPath $ffmpegDir -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $ffmpegDir | Out-Null
+    foreach ($f in $needed) {
+        $src = Join-Path $bin.FullName $f
+        if (-not (Test-Path -LiteralPath $src)) { throw "FFmpeg file missing: $f" }
+        Copy-Item -LiteralPath $src -Destination (Join-Path $ffmpegDir $f) -Force
+    }
+    $lic = Get-ChildItem -LiteralPath $extractDir -Recurse -File -Filter 'LICENSE*' | Select-Object -First 1
+    if ($lic) { Copy-Item -LiteralPath $lic.FullName -Destination (Join-Path $ffmpegDir 'LICENSE.txt') -Force }
+    Write-Output 'FFmpeg ready in vendor\ffmpeg.'
+}
 if (-not $needMoonlight -and -not $needStreamer) {
+    if (-not (Test-Path -LiteralPath (Join-Path $repoRoot 'vendor\ffmpeg\ffmpeg.exe'))) {
+        $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('lanstream-vendor-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
+        try { Install-FFmpeg } finally { Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue }
+    }
     Install-LiveEncoder
     Write-Output "Vendor binaries already present; skipping download."
     exit 0
@@ -95,6 +124,7 @@ function Install-GitHubReleaseVendor {
     }
 }
 
+
 $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("lanstream-vendor-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
 
@@ -135,6 +165,7 @@ try {
         }
     }
 
+    Install-FFmpeg
     Install-LiveEncoder
     Write-Output "Vendor binaries ready."
 }

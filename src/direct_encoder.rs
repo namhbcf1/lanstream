@@ -47,6 +47,7 @@ pub fn resolve_ffmpeg_exe(app_exe: &Path) -> Option<std::path::PathBuf> {
         }
         for anc in dir.ancestors().take(6) {
             candidates.push(anc.join("ffmpeg").join("ffmpeg.exe"));
+            candidates.push(anc.join("vendor").join("ffmpeg").join("ffmpeg.exe"));
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
