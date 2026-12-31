@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.6.0 — 2026-12-31 — Kênh video trực tiếp LANStream (không chứng chỉ, không Sunshine/Moonlight)
+
+- **Kênh video trực tiếp riêng của LANStream:** Máy 1 mở TCP 48300 (direct.rs) phát access-unit H.264/HEVC tới bất kỳ client LAN nào, **không xác thực X.509, không PIN, không cặp Moonlight**. Máy 2 kết nối TCP 48300, decode và ghi thẳng vào Video_v1 (NV12) — đúng contract Capture Card ảo/TP Farm.
+- **Bỏ Sunshine khỏi đường phát:** start_sender dùng FFmpeg (gdigrab 2560x1440 → scale 1080p → h264_nvenc p1/ll/cbr 20 Mbps, fallback AMF/QSV/libx264) do direct_encoder.rs điều khiển; không spawn sunshine.exe / Moonlight khi máy gửi mới. Discovery UDP 48195 + HTTP 48196 quảng bá thêm directPort; receiver cũ (2.4.x) vẫn fallback Moonlight.
+- **Giao diện Nhận:** hiển thị Đang thu/Dừng khi kênh trực tiếp chạy (direct_active), bỏ báo lỗi Moonlight khi dùng kênh mới.
+- **Đóng gói:** etch-vendor.ps1 tải FFmpeg 8.1 shared (BtbN) vào endor/ffmpeg; installer chép vào $INSTDIR\\ffmpeg, thêm firewall TCP 48300; gỡ cài xóa thư mục ffmpeg.
+- **Đo thực tế (máy dev):** sender-only 482 frame/8 s (~60 FPS), 1920x1080, ~20 Mbps; E2E sender+receiver: TPHealth ideo=true, fps=59.7, connected=true.\n\n
 ## v2.5.2 — 2026-12-31 — Sửa tự cập nhật: app 2.5.x không thấy bản mới
 
 - **Nguyên nhân:** từ v2.5.0, bước kiểm tra cập nhật khi mở app bị chặn sau biến môi trường `TP_ALLOW_GITHUB_CHECK=1`, biến này chỉ có trong môi trường test nên bản cài thật **không bao giờ tự kiểm tra GitHub**. Ngoài ra giao diện 1 nút của v2.5.1 không còn vùng thông báo nên có bản mới cũng không hiện gì.
